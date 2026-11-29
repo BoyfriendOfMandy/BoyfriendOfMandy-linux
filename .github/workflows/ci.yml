@@ -24,6 +24,12 @@ jobs:
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Save even when a step fails, so the next run starts warm (by
+          # default a failed run saves nothing). Only main saves; pull
+          # requests restore main's cache.
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
