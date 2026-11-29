@@ -46,6 +46,9 @@ Every commit hash below was named in those notes; re-check each against the code
   roughly 60.
 
 ## 3. Base decision
+**State (2026-11-29):** the owner accepted VIctory-NVIDIA as the base; collaborator confirmation is pending in
+`confirmations/`.
+
 **Base = VIctory-NVIDIA `d4b5d51` (foxhound line).** It is the only tree with:
 - DLSS SR, DLSS FG 2x-6x and Reflex via Streamline;
 - the frame-interval uncap (`frame_rate.rs`, PR #269);

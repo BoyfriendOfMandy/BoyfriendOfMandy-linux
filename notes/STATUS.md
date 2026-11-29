@@ -1,0 +1,66 @@
+# Status: start here (2026-11-29)
+
+A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
+per-fork notes.
+
+## Decisions so far
+| Decision | State |
+|---|---|
+| Base tree | **VIctory-NVIDIA `d4b5d51`** (trustno1, foxhound line). Proposed in `MERGE-PLAN.md` §3; the owner said "use victory as the base" on 2026-11-29. **Awaiting collaborator confirmation in `confirmations/`.** |
+| Repo content policy | Code and notes only: no game files, no game code bytes (so RTX3090's `submit_merge.rs` stays out), no assets |
+| Method | One change per measurement. New behaviour behind a `VICTORY_*` switch, default off until an A/B on real hardware. Numbers from logs via `victory-analyse.py` / `ab-table.py` |
+| Linux runtime | Proton + vkd3d-proton + DXVK dxgi + dxvk-nvapi (required; the layer is a Windows PE) |
+
+## Verified facts that drive the next steps (each checked in code or git)
+1. **Wineserver's view list is a large Linux-only cost.**
+   - Vice-Tay `70ac49d8` adds `linux/wineserver/view-tree.patch`: an rb-tree over views in `server/mapping.c`.
+   - Claimed on an RTX 5080, Series S: 2.7-4 → about 20 fps (README, no logs).
+   - GE master carries an equivalent (em-fixups `0078`).
+2. **Wine MR 7871 (UFFD write-watch) was merged on 2025-04-25,** so it is in Wine/Proton 11, likely not in GE 10-34.
+   It speeds up `GetWriteWatch` on private memory (the ~74 ms of asks). It cannot track the guarded section views
+   (`watch.rs:9-15`).
+3. **The guard is a filter, not overhead.** Baseline: 3,935 MB/frame of refreshes requested, 94 MB copied. One
+   182.5 MB buffer is requested 15.5×/frame (`GUARD-HANDOFF-REVIEW.md`).
+4. **The collaborator's RTX3090-based tree has no `VICTORY_BVH_MISS`** (NV turns it on by default). So the title's ray
+   walks read unbuilt memory even with RT off.
+5. **RTX3090's pipelines-from-pieces is off by default.** Only its `.cmd` launchers set `VICTORY_PIPELINE_PIECES=1`.
+6. **The placed-view RAM leak (16.7 GB after 70 min) is already fixed on the base** (NV PR #58 `502f54ce`).
+
+## Review of the collaborator's current plan (GE-Proton11-14-viewtree + Vice-Tay's env profile in one run)
+Agree with the direction: the view-tree is the biggest Linux lead. Four corrections:
+1. **That run changes three things at once:** GE 10 → GE 11 (brings MR 7871), stock → view-tree wineserver, and
+   your env → Vice-Tay's profile.
+   - If it lands, you won't know which part did it.
+   - If one part regresses, the gain hides it. That happened with RTX3090's fast bundle (3.7-6.2 s/frame).
+   - Runs are cheap, so split it:
+     - (a) stock GE-Proton11-14 + your env;
+     - (b) GE-Proton11-14-viewtree + your env;
+     - (c) (b) + env switches **one at a time**.
+2. **Vice-Tay's profile sets `VICTORY_RELAY_COPY=1`** (`linux/play.sh:25`). Your own package measured that slower:
+   240.5 vs 219.8 ms. Leave it out.
+3. **`PROTON_ENABLE_NVAPI=1` does nothing under Vice-Tay's `play.sh`.**
+   - The script runs `$PROTON/files/bin/wine` directly (`play.sh:39-53`), because `proton run` exits 1 for
+     victory.exe. Its DLSS/NVAPI result (19.8 → 22.8 fps) came from a launch through Steam's runtime (README line
+     209).
+   - With `wine` run directly, set `DXVK_ENABLE_NVAPI=1`, put dxvk-nvapi's `nvapi64.dll` in the prefix, set
+     `dxgi.hideNvidiaGpu = False`, and provide the `nvngx` DLLs.
+   - Otherwise DXVK reports the card as AMD.
+4. **Vice-Tay's profile mirrors its Windows `play.ps1`.** It was tuned on a 4090 under Windows and is "kept in sync by
+   hand". Treat each switch as a hypothesis on Linux, not a known win.
+
+## Next tests on the collaborator's box (no code first)
+| # | Run | Compare (via `ab-table.py`) |
+|---|---|---|
+| 1 | stock GE 10-34 (existing baseline) → stock GE-Proton11-14 | p50, `mean_ask_ms` (MR 7871) |
+| 2 | GE-Proton11-14 → GE-Proton11-14-viewtree | p50, copies, guard wait, protections |
+| 3 | + `VICTORY_TITLE_WRITE_RANGE`, then + `VICTORY_UNDER_PARTS` (each alone, with `_CHECK`) | requests/frame on the 182 MB buffer, guard wait |
+| 4 | + Vice-Tay env switches one by one (`LAND_THREADS`, `CARD_STEPS`, `JOIN_COPIES`, `THIN`, `UPLOAD_AHEAD`, `INDIRECT_BATCH`, `MAP_THREADS`) | p50, plus a correctness check (`VICTORY_UPCOPY_CHECK=1` once) |
+| 5 | Port `VICTORY_BVH_MISS` into the RTX3090 tree (or move to the agreed base) | p50, hangs |
+
+Then phase 1 of `MERGE-PLAN.md` on the agreed base.
+
+## Open questions for the collaborators
+- Confirm the base, or argue for keeping the RTX3090 tree with `d937776` and `e04c078` cherry-picked.
+- Which Linux distro and kernel does each tester run? (Thalass reports Vice-Tay's Linux path "doesn't work on my
+  version of Linux"; we need the error.)
+- `53fedb9` (the collaborator's own commit): push it or describe it, so it can be reviewed.

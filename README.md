@@ -20,6 +20,7 @@ Research phase. No code yet: the base tree will be added once the maintainers ag
 ## Where to start
 | File | What it is |
 |---|---|
+| `notes/STATUS.md` | **Start here:** decisions so far, verified facts, next tests, open questions |
 | `notes/MERGE-PLAN.md` | The plan: base choice, phases 0-6, what to take from each fork, the skip list |
 | `notes/PROFILING.md` | How bottlenecks get measured before anything is optimised |
 | `notes/BRIEF.md` | The goals and the template every deep dive follows |
