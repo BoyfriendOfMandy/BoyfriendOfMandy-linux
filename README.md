@@ -60,7 +60,9 @@ exception.
   A/B on real hardware says otherwise.
 - Every number in a report comes from a log or a bench, with the method stated. Rendered frames only; generated
   frames are reported separately.
-- No game binaries, assets, shaders or dumps, and no code that embeds bytes of a game's code.
+- `docs/asset-policy.md` is the rule: no game binaries, assets, shaders, dumps or pieces of its code (for example
+  RTX3090's `submit_merge.rs` stays out). Allowed: build hashes, per-build offsets, and short byte signatures that
+  locate a function before our own bytes are written there. `cargo xtask policy` checks every commit.
 
 ## Credits
 The work studied here belongs to its authors: Marvisak/VIctory and the forks named in each note. Their licences
