@@ -7,8 +7,8 @@ Nothing was built or run. Claims are tagged `[code-verified file:line]`, `[docs-
 ## 0. TL;DR
 
 - **This repo is a history-rewritten republish of Kemerd/VIctory-NVIDIA-RT, plus one day (2026-11-28) of work by Cyphco.**
-  Every commit was rewritten by a text replacement ("Grand Theft Auto VI"/"GTA VI"/"GTA6"/"Leonida" became
-  "Unspecified Xbox Game"/"Game"/"another project", and `play-gta6-framegen.ps1` was renamed). That is why
+  Every commit was rewritten by a text replacement ("the title"/"the title"/"the title"/"the setting" became
+  "Unspecified Xbox Game"/"Game"/"another project", and `play-framegen.ps1` was renamed). That is why
   no hash is shared with NVIDIA. The trees are the same apart from those strings. RTX `99713504` = NV `22c6be2`
   and RTX `2be0a9f6` = NV `64d4931` [code-verified by `git diff`, see §1].
 - **The closest NVIDIA snapshot is NV `8fc22547`** (2026-11-27 18:44 PST). The diff to RTX HEAD is the smallest of
@@ -63,7 +63,7 @@ Nothing was built or run. Claims are tagged `[code-verified file:line]`, `[docs-
 **Why no shared history.** The root commits have the same author and timestamp but different trees (RTX
 `d44f4689` vs NV `f4504f64`). The diff between them is only the title name in six files. In mid-history,
 RTX `99713504` vs NV `22c6be2` and RTX `2be0a9f6` vs NV `64d4931` differ only in scrubbed strings and one file
-rename (`scripts/play-gta6-framegen.ps1` → `scripts/play-framegen.ps1`). So the entire history was passed through a
+rename (`scripts/play-framegen.ps1` → `scripts/play-framegen.ps1`). So the entire history was passed through a
 `git filter-repo --replace-text`-style rewrite. The last commit `5c2301ab` ("scrub title naming") is where Cyphco
 did it. Every hash changed, while authors and dates were kept. Matching commits on (author time, email, subject)
 gives 1,378 of 1,577 RTX commits matched to NVIDIA and 199 unmatched.
@@ -834,7 +834,7 @@ variable, off by default" (`AGENTS.md:97-106`). This fork breaks that rule for `
 - The RT launchers set the dead `VICTORY_BVH_HOOK`.
 - `VICTORY_PRELOAD_JOBS` in the RTX3090 launchers is cleared before use.
 - `VICTORY_HEAP_VIEW` is missing from the shader-cache key.
-- `README.md:10` says "random_xbox_game.exe", a scrub artifact; the launchers want `game_scarlett_master.exe`.
+- `README.md:10` says "random_xbox_game.exe", a scrub artifact; the launchers want `the title's exe`.
 - The `native_rt.rs:4-9` header is stale ("Nothing reads them yet: this is Stage 2").
 - `traverse.rs` has 1 test for 2,430 lines.
 - The `CARD_COALESCE_GAP` default lacks a check mode.
