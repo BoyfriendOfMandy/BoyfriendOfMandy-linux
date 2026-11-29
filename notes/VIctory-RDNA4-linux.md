@@ -477,7 +477,7 @@ Grouped by feature. "Default" is the code default; settings.sh may override it.
 
 ### 3.6 Input, prompts, tooling
 
-39. **KBM GTA-style mapping** (`VICTORY_KBM_GTA`, mouse look F2/~, `VICTORY_MOUSE_SENS`/`_INVERT_Y`;
+39. **KBM action-style mapping** (`VICTORY_KBM_ACTION`, mouse look F2/~, `VICTORY_MOUSE_SENS`/`_INVERT_Y`;
     `gameinput.rs:83-140`, `:1480+`; `ad0e5d5f`, `94606706`, `c485827b`). Opt-in.
 40. **PlayStation prompts** (`victory glyphs` + `VICTORY_FILE_PATCH`): see 4.3.
 41. **Replay and diagnostics additions:** enhanced barriers recorded; other queues recorded; `--reads`, `--images`,
@@ -654,7 +654,7 @@ and DXVK's `dxgi.dll` into the prefix's system32 (play.sh:91-98), sets `VKD3D_SH
   - Rumble goes through `XInputSetState` (`:1463-1470`).
   - Trigger motors are dropped ("XInput has none", `:1131-1135`).
   - Keyboard: `GetAsyncKeyState` while focused.
-  - Optional GTA-style KBM (`VICTORY_KBM_GTA`, `:83-114`).
+  - Optional action-style KBM (`VICTORY_KBM_ACTION`, `:83-114`).
 - **DualSense on Linux.** run.sh:49-50 sets `SDL_JOYSTICK_HIDAPI=1 PROTON_DISABLE_HIDRAW=1`. Proton's winebus then
   presents the pad through SDL as an XInput-compatible gamepad, instead of as a raw PS5 HID that XInput would not
   list [unverified: Wine/Proton internals, and whether winebus reads `PROTON_DISABLE_HIDRAW` when wine is started
@@ -835,7 +835,7 @@ nv/main.
 | `VICTORY_AMBIENT=0.75`, `_AIR=1.5`, `_REFLECT=1.0` | settings.sh | Light stand-in without RT | Keep; no `,floor:` |
 | `VICTORY_TWIN_EXACT`, `VICTORY_STALE_TEXTURES`, `VICTORY_TABLED_LEVELS`, `VICTORY_ROOT_REACH_KB`, `VICTORY_RAW_TYPED_LOADS`, `VICTORY_LDS_FLAGS` | on | Picture fixes | Keep on |
 | `VICTORY_FILE_PATCH` | unset | Serve patched byte ranges (prompts) | Set to the glyphs `patches.txt` |
-| `VICTORY_KBM_GTA`, `VICTORY_MOUSE_SENS`, `_INVERT_Y` | off | KBM mapping | Optional |
+| `VICTORY_KBM_ACTION`, `VICTORY_MOUSE_SENS`, `_INVERT_Y` | off | KBM mapping | Optional |
 | `VICTORY_FULLSCREEN_AT` (play.sh `VICTORY_SCREEN`) | unset | Monitor placement | Optional |
 | `VICTORY_STEP_OVER=63966f,5149aec` | run-logged.sh, diag | Step over the intro pool stop | Keep for diag builds |
 | `VICTORY_KEEP_WATCHDOG` | unset (watchdog patched out) | | Unset |

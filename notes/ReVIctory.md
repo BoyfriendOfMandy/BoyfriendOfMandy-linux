@@ -355,7 +355,7 @@ vendor-neutral, and under Wine they should help at least as much, because Wine's
   NV §4.5).
 
 ### 4.3 Input & controller (brief)
-- Belobug's XInput-based GameInput plus `VICTORY_KBM_GTA` (PR #295).
+- Belobug's XInput-based GameInput plus `VICTORY_KBM_ACTION` (PR #295).
 - The overlay swallows input while the menu is open (`32067822`).
 - No HID DualSense and no prompts. NV is far ahead; nothing to take.
 

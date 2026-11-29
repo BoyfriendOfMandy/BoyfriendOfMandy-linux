@@ -143,7 +143,7 @@ contributions are exactly RTX §3A items 1-18, plus the `neural-rr` commit that 
 - The root trees differ in **7** files (RTX §1 said six): `README.md`, `victory-core/src/config.rs`,
   `victory-formats/src/lib.rs`, `victory-game/Cargo.toml`, `victory-game/src/lib.rs`, `docs/architecture.md`,
   `victory.example.toml`.
-- Files naming the title (`git grep -i 'grand theft auto|gta ?vi|gta6|leonida'`): `origin/main` 0, `rtx/main` 0,
+- Files naming the title (`git grep -i 'the title's names'`): `origin/main` 0, `rtx/main` 0,
   `neural-rr` 0, `rt-native` 14, `nv/main` 10, NV `a0fb040c` 12.
 - **Cyphco's `5c2301ab`** changes `.gitignore` (adds `/local.cmd`) and the five `PLAY-RTX3090*.cmd` files (game path
   from `local.cmd` / `VICTORY_GAME_EXE`). It rewrites nothing [git-verified].
@@ -162,7 +162,7 @@ contributions are exactly RTX §3A items 1-18, plus the `neural-rr` commit that 
   | `the title.exe` | `game.exe` |
   | **env vars `the title_NO_TUNE`, `the title_FRAMEGEN_X`** | **`PLAY_NO_TUNE`, `PLAY_FRAMEGEN_X`** (`scripts/play-framegen.ps1`) |
   | "the setting", "leonida" (incl. `Downloads/leonida/…` in `docs/bug-journal.md`) | "another project" |
-  | file `scripts/play-gta6-framegen.ps1` | `scripts/play-framegen.ps1` |
+  | file `scripts/play-framegen.ps1` | `scripts/play-framegen.ps1` |
 
   The env-var rename means NV instructions using `the title_*` do nothing on Kemerd or RTX trees.
 - **RTX §6 also says** "`README.md:10` says `random_xbox_game.exe`, a scrub artifact". That is wrong: Hinton's

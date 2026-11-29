@@ -15,7 +15,7 @@
 - **Two forks in our lineage have been removed.** Per PortWatch, GitHub removed VIctory-7900XTX and
   VIctory-Belobug-AMD, repositories *and owner accounts*, for ToS violations around 27 Nov. Several others stopped
   answering, reason unknown: Vertex, the console fork, Neptune+GDeflate, Port of the Americas, keylime, CGBJ.
-- **Pressure beyond GitHub.** One private build's developer reported a letter from Rockstar; Discord servers were
+- **Pressure beyond GitHub.** One private build's developer reported a letter from the publisher; Discord servers were
   removed; footage takedowns were reported.
 - **Malware.** Downloads offered as "the title for PC" have carried malware.
 - **The game phones home on crash.** Per one project, its crash reporter sends data to an outside server on each
