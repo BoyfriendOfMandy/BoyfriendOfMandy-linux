@@ -125,7 +125,7 @@ SRV shapes, 64 KiB card threshold); fxceless/victory-fork (DIRTY_4K, parallel re
 rotation via upstream #3111); trustno1 (descriptor reserve `a9632bc8`, wait-once `77e13a97`, loader fix `202d2853`,
 async cancel `4902d456`); realblastex/flamingo (texback, POPS ROV, guard-page VEH); DexNom/VIctory (quad_pick, mask
 copies); Kelvaroq (mesh launcher); vitutu1/victory-perf (scoped budget barrier, rehash gap); ka1qux/BRVIctory-ka1qux
-(exact-byte landing); POMXARK/bcpack-gpu-sdk (GPU BCPack); Ryanabcraft/scarlett-victory-bench (DXGI upload budget);
+(exact-byte landing); POMXARK/bcpack-gpu-sdk (GPU BCPack); Ryanabcraft/console-victory-bench (DXGI upload budget);
 upstream Marvisak #2449, #2462, #2493, `a1a2077`, `286a00e`, `a74a651`, #2143. Licences are cited per commit
 (GPL-3.0; MIT/Apache for BCPack).
 
