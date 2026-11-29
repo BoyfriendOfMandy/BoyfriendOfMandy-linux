@@ -95,8 +95,8 @@ echo "=================================================="
 cd "${REPO_DIR}"
 if [ "${CHECK}" -eq 1 ]; then
     # Both feature sets, as the Windows CI does: the diagnostics-only code is checked too.
-    cargo xwin check --workspace --locked --target "${TARGET}" "${CARGO_ARGS[@]}"
-    cargo xwin check --workspace --locked --all-features --target "${TARGET}" "${CARGO_ARGS[@]}"
+    cargo xwin check --workspace --all-targets --locked --target "${TARGET}" "${CARGO_ARGS[@]}"
+    cargo xwin check --workspace --all-targets --locked --all-features --target "${TARGET}" "${CARGO_ARGS[@]}"
     echo "check passed"
     exit 0
 fi
