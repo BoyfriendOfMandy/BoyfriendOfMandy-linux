@@ -6,7 +6,7 @@
 #   scripts/linux/build-xwin.sh                       # release build
 #   scripts/linux/build-xwin.sh --diag                # diag profile + `diagnostics` feature (logs, panel, replay)
 #   scripts/linux/build-xwin.sh --deploy-dir <dir>    # also copy the exe there (the old one kept as victory.exe.prev)
-#   scripts/linux/build-xwin.sh --check               # type-check the whole workspace, no linking (fast; use before every commit)
+#   scripts/linux/build-xwin.sh --check               # CI's clippy -D warnings, both feature sets, no linking (use before every commit)
 #   scripts/linux/build-xwin.sh [flags] -- <extra cargo args>
 #
 # Environment overrides:
@@ -94,9 +94,10 @@ echo "=================================================="
 
 cd "${REPO_DIR}"
 if [ "${CHECK}" -eq 1 ]; then
-    # Both feature sets, as the Windows CI does: the diagnostics-only code is checked too.
-    cargo xwin check --workspace --all-targets --locked --target "${TARGET}" "${CARGO_ARGS[@]}"
-    cargo xwin check --workspace --all-targets --locked --all-features --target "${TARGET}" "${CARGO_ARGS[@]}"
+    # What .github/workflows/ci.yml runs before its tests: clippy with warnings as
+    # errors, with default and with all features (the diagnostics-only code too).
+    cargo xwin clippy --workspace --all-targets --locked --target "${TARGET}" "${CARGO_ARGS[@]}" -- -D warnings
+    cargo xwin clippy --workspace --all-targets --locked --all-features --target "${TARGET}" "${CARGO_ARGS[@]}" -- -D warnings
     echo "check passed"
     exit 0
 fi
