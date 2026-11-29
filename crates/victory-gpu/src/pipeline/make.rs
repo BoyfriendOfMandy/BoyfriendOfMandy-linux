@@ -196,7 +196,7 @@ fn leave_out() -> &'static [String] {
 }
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
+/// and `_Tiled_LocalLights`, the title 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`victory_shader::emit`, 4 and 7
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
@@ -825,6 +825,18 @@ fn drained() {
         );
     }
     super::library::save(false);
+}
+
+/// Whether the host is Wine (its ntdll says which version). From
+/// anoyarou/VIctory-RDNA4-linux `pipeline/make.rs`.
+pub(crate) fn on_wine() -> bool {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: OnceLock<bool> = OnceLock::new();
+    // SAFETY: plain lookups in ntdll, always loaded.
+    *WINE.get_or_init(|| unsafe {
+        GetModuleHandleA(windows::core::s!("ntdll.dll"))
+            .is_ok_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+    })
 }
 
 #[cfg(test)]
