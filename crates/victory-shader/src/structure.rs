@@ -378,6 +378,74 @@ impl Bools {
         r
     }
 
+    /// Whether no root tells the join `id` apart in a lane of `edge` (see
+    /// [`Structured::unseen`]); `edges` are every join's (join, lanes, mask brought).
+    /// A join that takes `id` into the mask it brings on its own edge is followed: its
+    /// readers are the roots, with that mask in place of the join.
+    fn unobserved(
+        &mut self,
+        roots: &[Bool],
+        edges: &[(Value, Bool, Bool)],
+        id: Value,
+        edge: Bool,
+    ) -> bool {
+        let Some(&v) = self.ids.get(&Atom::Phi(id)) else {
+            return true;
+        };
+        let mut budget = 256;
+        self.unobserved_var(roots.to_vec(), edges.to_vec(), v, edge, &mut budget)
+    }
+
+    fn unobserved_var(
+        &mut self,
+        roots: Vec<Bool>,
+        edges: Vec<(Value, Bool, Bool)>,
+        v: u32,
+        lanes: Bool,
+        budget: &mut usize,
+    ) -> bool {
+        if !roots.iter().all(|&f| self.same_either_way(f, v, lanes)) {
+            return false;
+        }
+        for (k, &(other, e, m)) in edges.iter().enumerate() {
+            if !self.vars(m).contains(&v) {
+                continue;
+            }
+            let Some(&y) = self.ids.get(&Atom::Phi(other)) else {
+                continue;
+            };
+            if y == v || *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let into = self.and(lanes, e);
+            let put = |b: &mut Self, f: Bool| {
+                let f0 = b.restrict(f, y, false, &mut Map::default());
+                let f1 = b.restrict(f, y, true, &mut Map::default());
+                b.ite(m, f1, f0)
+            };
+            let roots: Vec<Bool> = roots.iter().map(|&f| put(self, f)).collect();
+            let rest: Vec<_> = edges
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != k)
+                .map(|(_, &(z, ez, mz))| (z, ez, put(self, mz)))
+                .collect();
+            if !self.unobserved_var(roots, rest, v, into, budget) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `f` does not depend on the variable `v` in any lane of `lanes`.
+    fn same_either_way(&mut self, f: Bool, v: u32, lanes: Bool) -> bool {
+        let f0 = self.restrict(f, v, false, &mut Map::default());
+        let f1 = self.restrict(f, v, true, &mut Map::default());
+        let apart = self.xor(f0, f1);
+        self.and(apart, lanes) == Bool::FALSE
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
@@ -436,6 +504,9 @@ pub struct Structured {
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
     pub phi_masks: HashMap<Value, Vec<Bool>>,
+    /// Per [`Atom::Phi`] id and predecessor edge: the lanes that take the edge, for forward
+    /// edges (see [`Structured::unseen`]).
+    phi_lanes: HashMap<Value, Vec<Option<Bool>>>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
@@ -453,6 +524,31 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// Whether edge `n` of the join `id` is one whose mask [`Self::unseen`] may judge.
+    pub(crate) fn phi_lanes_has(&self, id: Value, n: usize) -> bool {
+        self.phi_lanes.get(&id).is_some_and(|l| l[n].is_some())
+    }
+
+    /// Whether what the joins in `asked` (join, predecessor edge) bring on those edges cannot
+    /// be seen, whatever it is, by any lane that takes the edge, given the masks `roots` that
+    /// the program reads: wherever a root differs for the two values of the join, the lane is
+    /// not on the edge. A join that another takes in on its own edge, as it is, shows it only
+    /// where that one's value is seen. Edges back to a loop header never qualify.
+    pub(crate) fn unseen(&self, roots: &HashSet<Bool>, asked: &[(Value, usize)]) -> bool {
+        let mut b = self.bools.clone();
+        let roots: Vec<Bool> = roots.iter().copied().collect();
+        let mut edges = Vec::new();
+        for (&id, masks) in &self.phi_masks {
+            for (n, &m) in masks.iter().enumerate() {
+                // (a back edge: lanes unknown, all of them)
+                edges.push((id, self.phi_lanes[&id][n].unwrap_or(Bool::TRUE), m));
+            }
+        }
+        asked.iter().all(|&(id, n)| {
+            self.phi_lanes[&id][n].is_some_and(|e| b.unobserved(&roots, &edges, id, e))
+        })
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
@@ -828,19 +924,19 @@ impl<'a> Lanes<'a> {
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_lanes = HashMap::with_capacity(phi_joins.len());
         for pj in phi_joins {
-            let incoming: Vec<Bool> = pj
-                .args
-                .into_iter()
-                .enumerate()
-                .map(|(n, a)| {
-                    let (q, taken) = self.incoming[pj.block][n];
-                    let e = self.edge(cond[q], q, taken);
-                    let m = self.mask(a).0;
-                    self.b.given(m, e)
-                })
-                .collect();
+            let mut incoming = Vec::with_capacity(pj.args.len());
+            let mut lanes = Vec::with_capacity(pj.args.len());
+            for (n, a) in pj.args.into_iter().enumerate() {
+                let (q, taken) = self.incoming[pj.block][n];
+                let e = self.edge(cond[q], q, taken);
+                let m = self.mask(a).0;
+                incoming.push(self.b.given(m, e));
+                lanes.push((self.index[q] < self.index[pj.block]).then_some(e));
+            }
             phi_masks.insert(pj.id, incoming);
+            phi_lanes.insert(pj.id, lanes);
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
@@ -925,6 +1021,7 @@ impl<'a> Lanes<'a> {
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
             phi_masks,
+            phi_lanes,
             bools: self.b,
             exits,
             guards,
@@ -1530,6 +1627,44 @@ mod tests {
     use crate::ir;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A pixel program's last loop that leaves through `s_andn2 X, X, exec`
+    /// and its SCC, to an end with no color output (`exp null done vm`)
+    /// that gives EXEC back the mask saved before the loop: the back edge is
+    /// taken by the lanes not done, not by every lane. Upstream took this
+    /// exit for a discard's and ran every lane to the loop limit, 203 ms a
+    /// draw on an RTX 5090 (Marvisak/VIctory #2306); this tree's structure
+    /// never did, and this keeps it so.
+    #[test]
+    fn a_loop_exit_to_a_null_export_is_taken_by_the_lanes_left() {
+        const EXP_NULL_DONE: [u32; 2] = [0xF800_1890, 0x0000_0000];
+        let mut words = vec![
+            0xBE89_037E, // s_mov_b32 s9, exec_lo
+            0xBE88_037E, // s_mov_b32 s8, exec_lo
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBF82_0001, // s_branch -> body
+            0xBEFE_0308, // header: s_mov_b32 exec_lo, s8
+            0x4A02_0281, // body: v_add_nc_u32 v1, 1, v1
+            0x7DA2_0283, // v_cmpx_lt_u32 exec, 3, v1 (the lanes done)
+            0x8A08_7E08, // s_andn2_b32 s8, s8, exec_lo
+            0xBF85_FFFB, // s_cbranch_scc1 -> header
+            0xBEFE_0309, // s_mov_b32 exec_lo, s9
+        ];
+        words.extend(EXP_NULL_DONE);
+        words.push(S_ENDPGM);
+        let p = build(&words, false);
+        let s = structure(&p).unwrap();
+        let back = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_scc1"))
+            .unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[back] else {
+            panic!("{:?}", s.exits)
+        };
+        assert_ne!(when, Bool::TRUE);
+        assert_ne!(when, Bool::FALSE);
+    }
 
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

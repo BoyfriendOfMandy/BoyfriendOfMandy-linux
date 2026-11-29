@@ -25,6 +25,9 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// `VICTORY_BIG_DIRECT=1`: the process's big blocks outside the heap's lock (the release builds' allocator).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+mod bigalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -38,6 +41,12 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+/// `VICTORY_FRAMETIME` and `VICTORY_FRAMELOG`: CSV logs for benchmarks (the meter in `host.rs` feeds them).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod framelog;
+/// `VICTORY_WINE_COUNT=1`: kernel calls on memory counted, in every build (for the frame log).
+#[cfg(windows)]
+pub mod wincount;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -173,5 +182,6 @@ pub use shadow::title_memory_write_combined;
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    title_memory_written, title_memory_gpu_only, title_view_space, use_lazy_views, use_soft_views,
+    writing as kernel_will_write,
 };
