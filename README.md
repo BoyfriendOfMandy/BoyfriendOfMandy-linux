@@ -44,6 +44,7 @@ exception.
 |---|---|
 | `notes/STATUS.md` | **Start here:** decisions so far, verified facts, next tests, open questions |
 | `notes/MERGE-PLAN.md` | The plan: base choice, phases 0-6, what to take from each fork, the skip list |
+| `notes/UPSTREAM-SYNC.md` | How upstream VIctory-NVIDIA updates are merged without breaking the Linux build |
 | `notes/PROFILING.md` | How bottlenecks get measured before anything is optimised |
 | `notes/BRIEF.md` | The goals and the template every deep dive follows |
 | `notes/<fork>.md` | One deep dive per fork studied: VIctory-NVIDIA, VIctory-RTX3090, VIctory-NVIDIA-RT, VIctory-RDNA4-linux, victory-nvidia-megafork, ai2n-VIctory-NVIDIA, ReVIctory, Vice-Tay |
