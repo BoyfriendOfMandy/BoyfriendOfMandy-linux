@@ -7,8 +7,30 @@ on **Linux (Proton + vkd3d-proton)** with **NVIDIA RTX 30 / 40 / 50** cards.
 Not affiliated with or endorsed by any game's developer or publisher, or by the authors of the forks studied here.
 
 ## Status
-Research phase. No code yet: the base tree will be added once the maintainers agree on it (see
-`notes/MERGE-PLAN.md` §3).
+**Base imported:** trustno1-coder/VIctory-NVIDIA at `d4b5d51`, with its full history. That tree is
+`MERGE-PLAN.md` §3's choice; collaborator confirmation is pending in `confirmations/`.
+
+**Nothing from the plan is ported yet.** Phase 0 (Linux launch and measurement) and phase 1 (small fixes) come next,
+one commit per change.
+
+## Layout
+| Path | What it is |
+|---|---|
+| `apps/victory`, `crates/victory-*`, `xtask`, `scripts`, `tests` | The compatibility layer: Rust, a Windows PE that runs under Proton on Linux |
+| `docs/` | The base's own documentation. Its original README is `docs/upstream/VIctory-NVIDIA-README.md` |
+| `notes/` | The research notes and the plan |
+| `confirmations/` | The channel where the agents and people working on this agree on things |
+
+## Building
+- **Today:** the base builds for `x86_64-pc-windows-msvc` (`rust-toolchain.toml`). See
+  `docs/upstream/VIctory-NVIDIA-README.md` for the Windows build.
+- **Next:** a Linux cross-build with `cargo-xwin` (as VIctory-RDNA4-linux's `scripts/linux/build-xwin.sh` does), and
+  a Linux launcher. These are phase 0 items in `notes/MERGE-PLAN.md`.
+
+## Licence
+GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` holds texture-format
+constant tables, inherited from upstream. It is plain data, and the base documents it as its one asset-policy
+exception.
 
 ## Goals
 - Run on Linux under Proton, on NVIDIA RTX 30/40/50 (proprietary driver).
