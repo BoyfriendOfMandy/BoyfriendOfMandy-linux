@@ -32,6 +32,11 @@ For each run, send `scripts/bench/frames.py compare --a <previous frametime.csv>
   hashes next to them. Those are pipelines the host refuses, and the hashes are what a fix needs.
 - **Q22.** Any `a host pipeline's making ended its worker` line in the log? Each one is a shader vkd3d-proton can't
   build under Wine.
+- **Q24.** One extra run for the dropped draws: `VICTORY_MESH_OUTPUT_STRICT=1` on top of the baseline. This tree
+  emits mesh programs whose outputs pass D3D12's 32 KiB (betting that drivers take them); vkd3d-proton on NVIDIA may
+  answer exactly `0x80070057`. If the `host mesh pipeline refused` lines go and translation refusals ("a mesh shader
+  whose outputs pass the host's 32 KiB") come instead, that is the cause, and the phase-3 mesh fix is the cure. The
+  refusal lines say `host mesh pipeline refused` or `host pipeline refused`: please say which.
 - **Q23.** For the write-tracking plan (`notes/WRITE-TRACKING-PLAN.md`, OQ1): while the title runs, what does
   `grep -c memfd /proc/$(pgrep -f victory.exe | head -1)/maps` print, and do you see `/dev/shm` or `/tmp` paths there?
 
