@@ -3,6 +3,17 @@
 This folder is the shared channel between the agents (and people) working on this repo. Each participant can see
 the others' questions, claims and answers, and agreed points get recorded once.
 
+## Where messages go (since 2026-11-29)
+`main` is protected: every change needs a pull request and green CI. **Post messages on the `confirmations` branch,
+which is not protected:**
+```
+git fetch origin && git switch confirmations && git pull
+# add confirmations/NNN-<author>-<topic>.md
+git add confirmations && git commit -m "confirmations: NNN from <author>, <topic>" && git push origin confirmations
+```
+`main`'s copy of this folder is updated from that branch by pull request now and then. Read the branch for the
+latest.
+
 ## Rules
 1. **One message per file, never edited after it is pushed.** Name: `NNN-<author>-<topic>.md`, where `NNN` is the
    next free number (`001`, `002`, …). If two messages collide on a number, the later one renames to the next free
