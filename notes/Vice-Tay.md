@@ -279,7 +279,7 @@ Details are in §4.1. Key verified facts:
 - It sets the NVIDIA settings by hand (`:23-36`).
 - `WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core,d3d9=n"` (`:48`).
 - `VKD3D_SHADER_CACHE_PATH` (`:46`).
-- It runs `shaders --if-needed` first, then `run Z:\…\game_scarlett_master.exe --console <c> --execute` inside
+- It runs `shaders --if-needed` first, then `run Z:\…\the title's exe --console <c> --execute` inside
   `unshare -rn` with only loopback up (`:49-55`, `:58-65`).
 - It needs Microsoft `d3dcompiler_47` via winetricks (`:7-8`).
 
@@ -658,7 +658,7 @@ D3D12). On Linux it runs only under Wine/Proton + vkd3d-proton + DXVK's dxgi.
 bash linux/wineserver/build.sh            # -> ~/.steam/root/compatibilitytools.d/GE-Proton11-14-viewtree
 # Prefix: created by play.sh on first run with `proton run cmd /c exit` (installs vkd3d-proton, DXVK); then:
 WINEPREFIX=<prefix>/pfx WINE=$PROTON/files/bin/wine winetricks -q d3dcompiler_47
-GAME=/path/to/folder-with-game_scarlett_master.exe linux/play.sh series-s
+GAME=/path/to/folder-with-the title's exe linux/play.sh series-s
 #   PROTON defaults: GE-Proton11-14-viewtree if built, else /usr/share/steam/compatibilitytools.d/proton-ge-custom
 #   (the Arch AUR proton-ge-custom-bin location) [play.sh:17-19]
 #   exports the play.ps1 NVIDIA set [play.sh:24-36], VKD3D_SHADER_CACHE_PATH [:46],
