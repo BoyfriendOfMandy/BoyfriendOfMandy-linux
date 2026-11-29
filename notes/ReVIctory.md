@@ -123,7 +123,7 @@ line each.
 | Uniqueness | Of 343 non-merge subjects, only the rewritten beloooo one occurs in RDNA4/ai2n; 0 in NV and RTX3090 | subject match |
 
 **Line of descent:**
-- Marvisak/VIctory → fxceless victory-gta6 → avatarmanz VIctory-7900XTX `0a43566532` (`e23ba0d`) → Belobug
+- Marvisak/VIctory → fxceless the fork → avatarmanz VIctory-7900XTX `0a43566532` (`e23ba0d`) → Belobug
   a-publier `4eb6cfdf` → squash `1e9d2a82` → zeex64.
 - `docs/README-fxceless.md` and `docs/findings.md` (7900 XTX, i9-12900K) are inherited through that line.
 

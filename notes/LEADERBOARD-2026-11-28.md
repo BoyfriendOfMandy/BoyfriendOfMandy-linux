@@ -1,4 +1,4 @@
-# Port tracker extract (vuyp.github.io/gta6-pc-race)
+# Port tracker extract (vuyp.github.io/port-tracker)
 
 **About the source:**
 - Pasted by the user on 2026-11-29. Last check was 00:17 UTC on 28 Nov; the tracker is no longer updated.
@@ -10,14 +10,14 @@
 - **The files come from a leak.** The projects work from a leaked Xbox build (posted 19 Nov), plus the executable
   (leaked 23 Nov). Take-Two's notice calls the build "stolen game files". It also argues that a project made to run
   it facilitates infringement even when users supply their own files.
-- **A takedown hit Leonida's whole fork network.** GitHub applied Take-Two's notice of 24 Nov to all 3,007
+- **A takedown hit the setting's whole fork network.** GitHub applied Take-Two's notice of 24 Nov to all 3,007
   repositories in it.
 - **Two forks in our lineage have been removed.** Per PortWatch, GitHub removed VIctory-7900XTX and
   VIctory-Belobug-AMD, repositories *and owner accounts*, for ToS violations around 27 Nov. Several others stopped
-  answering, reason unknown: Vertex, the Scarlett fork, Neptune+GDeflate, Port of the Americas, keylime, CGBJ.
+  answering, reason unknown: Vertex, the console fork, Neptune+GDeflate, Port of the Americas, keylime, CGBJ.
 - **Pressure beyond GitHub.** One private build's developer reported a letter from Rockstar; Discord servers were
   removed; footage takedowns were reported.
-- **Malware.** Downloads offered as "GTA VI for PC" have carried malware.
+- **Malware.** Downloads offered as "the title for PC" have carried malware.
 - **The game phones home on crash.** Per one project, its crash reporter sends data to an outside server on each
   crash. Keep the layer's loopback-only network clamp (NV HLE `net.rs`), and consider blocking the prefix's network.
 
@@ -40,7 +40,7 @@
 | **victory-fork** (fxceless) | now based on VIctory-NVIDIA; memory gate keeps the card under budget; own RT | 10-12.6 fps with RT, RTX 4070 |
 | **Kelvaroq** | a claimed memory layer: bookkeeping 18 s → 5 ms per heavy frame; card 22 ms with data in VRAM vs 140 ms copy loop. **Not public.** | — |
 | **victory-rtx3060** | VIctory-NVIDIA on an RTX 3060 12 GB (RTX 30 data point) | 14-17 fps scripted |
-| Linux-only projects: Scarlight, TuxBox, Leonida Continued | AMD/Mesa or early stage | 0.1-3 fps or no world yet |
+| Linux-only projects: Scarlight, TuxBox, the setting Continued | AMD/Mesa or early stage | 0.1-3 fps or no world yet |
 
 ## RTX 30-series data points (for the 30/40/50 goal)
 | Card | Build | fps | Conditions |
@@ -49,4 +49,4 @@
 | RTX 3080 Ti | Victory-United | 10 | half render scale |
 | RTX 3060 12 GB | VIctory-NVIDIA | 14-17 | scripted |
 | RTX 3070 8 GB | victory-unified | 2-3 | 58 min stable |
-| RTX 3060 | ScarlettPort | 7-8 | — |
+| RTX 3060 | a port | 7-8 | — |

@@ -529,7 +529,7 @@ thread [docs-only, pr440.md:595-600].
 
 **Launch** (scripts/linux/run.sh, run-logged.sh):
 ```bash
-TITLE_EXE=/path/game_scarlett_master.exe PROTON_DIR="$HOME/.steam/steam/steamapps/common/Proton - Experimental" \
+TITLE_EXE=/path/the title's exe PROTON_DIR="$HOME/.steam/steam/steamapps/common/Proton - Experimental" \
 WINEPREFIX=~/Games/victory-prefix VICTORY_DIR=~/Games/victory scripts/linux/run-logged.sh play
 # → exports settings.sh, then:
 #   WINEDEBUG=-all

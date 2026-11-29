@@ -78,7 +78,7 @@ upstream Marvisak ... 934e67fb (11-23, ismailchaka1)
 |---|---|---|
 | `7997a203` | more dynamic descriptor slots; Series S interface plane (compose, port of fxceless #1189) | compose.rs (new, 244), queue.rs, host.rs |
 | `a9632bc8` | `VICTORY_DYNAMIC_SLOTS` on a capped view heap | descriptor/host.rs |
-| `afd84de1` | Loader: render scale, own upscaler and watchdog title patches (from vitutu1/victory-perf ← ZigZagBoi1/ScarlettPort) | victory-loader/src/hooks.rs (new, 258), lib.rs, windows.rs |
+| `afd84de1` | Loader: render scale, own upscaler and watchdog title patches (from vitutu1/victory-perf ← ZigZagBoi1/a port) | victory-loader/src/hooks.rs (new, 258), lib.rs, windows.rs |
 | `24a479d3` | `VICTORY_BVH_MISS` | emit/intersect.rs |
 | `a1849fac` | `scripts/play-nvidia.ps1`, Smooth Motion by default | scripts |
 | `77e13a97` | Faces move (fxceless #927, `emit/halves.rs`), ray tracing mostly off (`rt_off_hashes.txt`), intro video fix, NaN scrub, ambient bounds, wait-once | 13+ files |
@@ -317,7 +317,7 @@ Each item lists: what it does mechanically, where it is, its default, the launch
    - The shader cache stores `half_views` (`shader_cache.rs:316-317`).
    - Effect: faces animate instead of being zero-driven on NVIDIA [docs-only].
    - `nv/main` has no `halves.rs` (it has `integer_view`, `nv/main:crates/victory-shader/src/emit/lower.rs:9014`, from VIctory 4243a96a) → see §10.
-9. **ScarlettPort render scale / upscaler / watchdog patches:** items 2-4 above. Provenance per the `hooks.rs:3-4` comment: "copied from vitutu1/victory-perf … which ported it from ZigZagBoi1/ScarlettPort (`runtime/victory`, GPL-3.0-or-later)".
+9. **a port render scale / upscaler / watchdog patches:** items 2-4 above. Provenance per the `hooks.rs:3-4` comment: "copied from vitutu1/victory-perf … which ported it from ZigZagBoi1/a port (`runtime/victory`, GPL-3.0-or-later)".
 10. **7900XTX threading** (README:14-16, 398-403). All present [code-verified]:
     - **THIN:** list calls are written to a word stream; 8 threads (`VICTORY_THIN_THREADS`, `list/thin.rs:302-303`) translate them. Measured 45–60k list calls per frame at 3.5 µs each, 160–190 ms of CPU per frame (`list/thin.rs:4-18`).
     - **Line of submissions:** `queue/behind.rs:635-648` (`VICTORY_ASYNC_SUBMIT`/THIN). `VICTORY_SUBMIT_DEPTH` 64 (`behind.rs:613-616`), `VICTORY_SUBMIT_FRAMES` 1 (`:621`), `JOIN_PARTS` (`host.rs:3066-3093`).

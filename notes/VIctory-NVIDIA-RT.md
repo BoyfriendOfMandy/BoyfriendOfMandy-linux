@@ -121,7 +121,7 @@ eleboucher (16) and the cherry-picked PR authors [git-verified].
 4. **`rt-native-builder-calls`, tip tree.** `git diff 9a9d5158 0549d44c` touches 15 files, and every code
    difference is the scrub map. The rest is:
    - `README.md`: `main` adds Kemerd's fork section plus three paragraphs; `rt-native` has only the upstream README.
-     Its only "own" line is the unscrubbed "Leonida".
+     Its only "own" line is the unscrubbed "the setting".
    - `PLAY.cmd` calls itself "VIctory-NVIDIA" instead of "VIctory-NVIDIA-RT".
 
    Nothing on `rt-native` is absent from `main`.
@@ -156,15 +156,15 @@ contributions are exactly RTX §3A items 1-18, plus the `neural-rr` commit that 
 
   | Original | Replacement |
   |---|---|
-  | "Grand Theft Auto VI", "GTA VI" | "Unspecified Xbox Game" |
-  | "GTA6" | "Game" |
-  | `GTA6.Xbox.v1.0.2.1` | `Game` |
-  | `GTA6.exe` | `game.exe` |
-  | **env vars `GTA6_NO_TUNE`, `GTA6_FRAMEGEN_X`** | **`PLAY_NO_TUNE`, `PLAY_FRAMEGEN_X`** (`scripts/play-framegen.ps1`) |
-  | "Leonida", "leonida" (incl. `Downloads/leonida/…` in `docs/bug-journal.md`) | "another project" |
+  | "the title", "the title" | "Unspecified Xbox Game" |
+  | "the title" | "Game" |
+  | `the title.Xbox.v1.0.2.1` | `Game` |
+  | `the title.exe` | `game.exe` |
+  | **env vars `the title_NO_TUNE`, `the title_FRAMEGEN_X`** | **`PLAY_NO_TUNE`, `PLAY_FRAMEGEN_X`** (`scripts/play-framegen.ps1`) |
+  | "the setting", "leonida" (incl. `Downloads/leonida/…` in `docs/bug-journal.md`) | "another project" |
   | file `scripts/play-gta6-framegen.ps1` | `scripts/play-framegen.ps1` |
 
-  The env-var rename means NV instructions using `GTA6_*` do nothing on Kemerd or RTX trees.
+  The env-var rename means NV instructions using `the title_*` do nothing on Kemerd or RTX trees.
 - **RTX §6 also says** "`README.md:10` says `random_xbox_game.exe`, a scrub artifact". That is wrong: Hinton's
   README edit `d923b914` (unscrubbed twin `e7aadc40`, 05:26) introduced it before the rewrite.
 - **Consequence for BRIEF and MERGE-PLAN.** "VIctory-RTX3090 has no shared git history with NVIDIA" is true, but the
@@ -420,7 +420,7 @@ was **never run**. Only the earlier origin-wait placement ran twice on 11-26 (`d
 
 ### 4.1 Linux / Wine / Proton / vkd3d-proton
 See RTX §4.1; Kemerd adds nothing Linux-specific. Deltas:
-- `rt-native` carries the `GTA6_*` env-var names and the old script name. Linux docs written from NV apply to it
+- `rt-native` carries the `the title_*` env-var names and the old script name. Linux docs written from NV apply to it
   unchanged; on Kemerd/RTX trees those names are `PLAY_*` (§1.3).
 - The minidump (§3 F) goes through Wine's dbghelp [unverified]. The log copy works either way.
 - On Kemerd/RTX trees the missing `BVH_MISS` means title walks read memory by address on non-RT runs, which is the
@@ -564,7 +564,7 @@ should change:
 | `VICTORY_BVH_MISS` (NV only) | **1** in NV `play.rs` | rays miss, nothing read | keep 1; absent in Kemerd/RTX |
 | `VICTORY_BVH_NO_HIT` (NV only) | off | no hit, nothing read or asked | alternative to MISS; A/B for picture |
 | `VICTORY_DLSS_RR`, `VICTORY_RR_GBUFFER`, `_NORMALS`, `_ALBEDO`, `_TARGETS` | off | RR (§4.2) | off |
-| `PLAY_NO_TUNE`, `PLAY_FRAMEGEN_X` (Kemerd/RTX) = NV `GTA6_NO_TUNE`, `GTA6_FRAMEGEN_X` | unset | framegen launcher script tuning | Windows script only |
+| `PLAY_NO_TUNE`, `PLAY_FRAMEGEN_X` (Kemerd/RTX) = NV `the title_NO_TUNE`, `the title_FRAMEGEN_X` | unset | framegen launcher script tuning | Windows script only |
 
 ## 6. Known bugs and open problems (delta)
 - **Missing `BVH_MISS`** in Kemerd and RTX: garbage walks, purple foliage, by-address faults on non-RT runs (§3 B).
@@ -672,7 +672,7 @@ See RTX §7. The toolchain and CI on `rt-native` and `main` are the same as RTX3
    - The rewrite was done by **Kemerd** on his `main` (between 13:49 and 16:07 PST, 11-27). RTX3090 shares all of
      Kemerd's rewritten hashes: Kemerd `main` `2f0bc2d9` is an ancestor of RTX HEAD.
    - `5c2301ab` only changes the launchers' game-path lookup and `.gitignore`.
-   - The map also renamed `GTA6_NO_TUNE`/`GTA6_FRAMEGEN_X` → `PLAY_*`.
+   - The map also renamed `the title_NO_TUNE`/`the title_FRAMEGEN_X` → `PLAY_*`.
    - The roots differ in 7 files, not 6.
    - An unscrubbed copy with real NV hashes is Kemerd's `rt-native-builder-calls` (merge-base NV `0f0ada19`).
 2. **§1 timeline:** Hinton has 28 commits on Kemerd `main`, plus `d5b73040` on `neural-rr`, which Cyphco
