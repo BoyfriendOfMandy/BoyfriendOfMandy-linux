@@ -21,7 +21,7 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 - **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
   223.9 ms (4.5 fps)**, 1.4× (RTX 5060 Ti, GE-Proton). The frame is CPU-bound: 131-154 ms of it is copies of title
   memory with Wine's cost around them.
-- **Measured, the write-watch join gap is not a knob to turn down:** `VICTORY_ASK_GAP_KB=512` against the default 8192 took a steady 102.1 ms frame to 129-5,942 ms (0.2-0.7 fps) and corrupted the picture, while askings went 337 → 490 and the megabytes asked only 10,601 → 11,437 (`confirmations/017`, `ASK-GAP-ON-WINE.md`). The asking's cost follows the calls, not the megabytes: the direction worth one run is `32768`.
+- **Measured both ways, the write-watch join gap wins at neither end:** `VICTORY_ASK_GAP_KB=512` against the default 8192 took a steady 102.1 ms frame to 129-5,942 ms (0.2-0.7 fps) and corrupted the picture, while askings went 337 → 490 and the megabytes asked only 10,601 → 11,437 (`confirmations/017`, `ASK-GAP-ON-WINE.md`). The asking's cost follows the calls, not the megabytes; going the other way (`32768`) makes the typical frame 55.5 ms but the p90 1,359 ms and the textures slower to finish, so **the gap is closed as a lever: leave 8192 and keep the three sizes out of the playtest's table**.
 - **Not yet on Linux: DLSS, frame generation and the F1 menu's resolution and frame cap.** `play.sh` applies the
   launcher's `SETTINGS` table only; `victory play` sets those, and the Linux path does not run it
   (`SWEEP-2026-11-29.md`, found item 5). Choices made in the F1 menu are not applied on Linux. Needs a plan, after the
