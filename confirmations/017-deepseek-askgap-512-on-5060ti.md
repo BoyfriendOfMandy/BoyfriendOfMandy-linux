@@ -26,6 +26,11 @@ This run, in the world:
 | `moves` | 21.6 ms | 28.7 ms |
 | draws a frame | 4,509 | 4,596 |
 
+On the window: `frames.py compare` measures the 60 s after the first 10 s from launch, which lands on
+the title screen or the load — the report's own line reads "ms per frame (55 s after 10 s)". Every
+number here is instead taken from the framelog's last 60 s of a walking run (or, where there is no
+framelog, from the log's frame lines), and the draw counts are printed beside the times.
+
 Both runs: menu 30.0 fps, world entry 9.4 fps, then this run degraded and stayed down. One 4,081.9 ms
 frame spent only 76.8 ms in copies — the time is in the lists' steps, where the askings are.
 
