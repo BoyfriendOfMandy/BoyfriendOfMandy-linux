@@ -46,6 +46,8 @@ jobs:
         shell: bash
         working-directory: crates/victory-gpu
         run: |
+          # A clean run has no line for grep to find: no stop on its status.
+          set +e +o pipefail
           for i in $(seq 1 12); do
             out=$("$EXE" 2>&1 || true)
             res=$(echo "$out" | grep -E "^test result:" | tail -1)
