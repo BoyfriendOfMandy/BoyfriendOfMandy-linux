@@ -1,83 +1,55 @@
 name: CI
 
+# Not for merge: the watch tests' flake bisect (2026-12-01). Four trees, the
+# victory-gpu lib tests of each run 12 times from one build, as CI builds them.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
+  # Named as the real job, so the cache main saved is restored.
   check:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: main
+            ref: e69682ce8c616e1e88fa6c15a40c0e0e847343bc
+          - variant: pre60
+            ref: 234d108dfc841ab58fd337224e80ff4f9402b7db
+          - variant: notests
+            ref: 66975852f28854e4dac3ab56ffe3331931e560b2
+          - variant: revert-trim
+            ref: 43a7a7c162b635d6ec99281d90e04d566d2fae4c
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          ref: ${{ matrix.ref }}
           persist-credentials: false
-      # The tree names no title, executable, dump folder or publisher (decision 5
-      # in confirmations/DECISIONS.md). This file is the only place the words
-      # are written down, so it is excluded; so is Cargo.lock, which is upstream.
-      - name: No title names
-        shell: bash
-        run: |
-          bad=$(git grep -IniE 'gta[ _.-]?(6|vi)|grand[ _-]theft|scarlett|rockstar' -- . \
-                  ':(exclude).github/workflows/ci.yml' ':(exclude)Cargo.lock' || true)
-          if [ -n "$bad" ]; then
-            echo "::error::title names in the tree; use generic terms (see confirmations/DECISIONS.md)"
-            echo "$bad" | head -40
-            exit 1
-          fi
-      # Every PowerShell script in the tree parses: the launchers are not run
-      # here, so a broken one would otherwise show only on someone's machine.
-      - name: PowerShell scripts parse
-        shell: pwsh
-        run: |
-          $bad = 0
-          foreach ($f in Get-ChildItem -Recurse -File -Filter *.ps1 | Where-Object { $_.FullName -notmatch '\\target\\' }) {
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
-            foreach ($e in $errors) {
-              Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
-              $bad++
-            }
-          }
-          if ($bad) { exit 1 }
-      # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Save even when a step fails, so the next run starts warm (by
-          # default a failed run saves nothing). Only main saves; pull
-          # requests restore main's cache.
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked
-      # victory-gpu's tests again in a build with mimalloc linked in, the whole
-      # run on it (VICTORY_HEAP=mi, crates/victory-gpu/src/heap.rs): the two
-      # heaps' own tests, and every other test's blocks from mimalloc.
-      - name: Tests, victory-gpu on mimalloc
-        run: cargo test -p victory-gpu --locked --features mimalloc
-        env:
-          VICTORY_HEAP: mi
-      # The counting allocator of diagnostics builds (what testers run) over
-      # either heap: the allocators' tests alone, the default tests of this
-      # crate do not build its diagnostics code.
-      - name: Tests, the diagnostics allocator on either heap
-        # (A block: "heap:: " in a plain YAML value would read as a key.)
+          save-if: false
+      - name: Build the tests as CI does
+        shell: bash
         run: |
-          cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted
+          cargo test --workspace --locked --no-run --message-format=json > build.json
+          exe=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .target.name=="victory_gpu" and (.target.kind|index("lib"))) | .executable' build.json | head -1)
+          echo "exe: $exe"
+          test -n "$exe"
+          echo "EXE=$exe" >> "$GITHUB_ENV"
+      - name: The victory-gpu lib tests, 12 times
+        shell: bash
+        working-directory: crates/victory-gpu
+        run: |
+          for i in $(seq 1 12); do
+            out=$("$EXE" 2>&1 || true)
+            res=$(echo "$out" | grep -E "^test result:" | tail -1)
+            failed=$(echo "$out" | grep -oE "^test [A-Za-z0-9_:]+ \.\.\. FAILED" | sed 's/^test //; s/ \.\.\. FAILED//' | tr '\n' ' ')
+            echo "RESULT ${{ matrix.variant }} run $i: $res :: $failed"
+            echo "$out" | grep -A3 "panicked at" | head -8
+          done
