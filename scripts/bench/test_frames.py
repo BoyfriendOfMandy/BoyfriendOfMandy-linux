@@ -900,6 +900,24 @@ class Playtest(unittest.TestCase):
             key = switches[0].split("=", 1)[0]
             self.assertIn(f'"{key}"', keyed, name)
             self.assertNotIn(key, linux, "on in the code, not set by play.sh")
+        # The translation switches (the processor profile of 2026-12-04: upstream 9a8249b2 and 426f5764, Darner
+        # 1f84fae and 65fd27b): off in the code, one run each, one with all four, and one that turns inside a run
+        # the three that can (the views table is made split or not once, at its first use).
+        translation = {"viewsplit": ["VICTORY_VIEW_SHAPES_SPLIT=1"], "tablesame": ["VICTORY_TABLE_SAME=1"],
+                       "findindex": ["VICTORY_FIND_INDEX=1"], "keptapart": ["VICTORY_KEPT_APART=1"]}
+        for name, switches in translation.items():
+            self.assertEqual(runs[name], switches, name)
+            key = switches[0].split("=", 1)[0]
+            self.assertIn(f'"{key}"', sources, name)
+            self.assertNotIn(key, linux, "off unless a run asks for it")
+        self.assertEqual(runs["translocks"], [s for switches in translation.values() for s in switches])
+        self.assertEqual(runs["abtransl"], ["VICTORY_AB=10,VICTORY_TABLE_SAME,VICTORY_FIND_INDEX,VICTORY_KEPT_APART"])
+        for turned in runs["abtransl"][0].split("=", 1)[1].split(",")[1:]:
+            self.assertIn(f'asked_for!("{turned}")', sources, turned)
+        self.assertNotIn('asked_for!("VICTORY_VIEW_SHAPES_SPLIT")', sources)
+        for name in list(translation) + ["translocks", "abtransl"]:
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
         for name in ("hostfloat0", "floatshort", "shadowlit", "fenceglobal0", "twinbias0"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
