@@ -290,10 +290,45 @@ mod tests {
                 for writer in writers {
                     writer.join().expect("no writer failed");
                 }
+                // The readers go on until they have read often enough, however the
+                // scheduler shared the processor out while the writers ran.
+                while reads.load(Relaxed) <= 1_000 {
+                    std::thread::yield_now();
+                }
                 done.store(true, Relaxed);
             });
             assert_eq!(*value.read(|_| {}), [WRITERS * CHANGES; 6], "gated {gated}: every change is there");
-            assert!(reads.into_inner() > 1_000 && waits.into_inner() > 0, "gated {gated}");
+            assert!(reads.into_inner() > 1_000, "gated {gated}");
+            // Whether a reader or writer ever found the lock taken is up to the
+            // scheduler (a Windows runner once ran them without overlap); the next
+            // test makes a writer wait on purpose.
+            let _ = waits.into_inner();
+        }
+    }
+
+    /// A writer held back by a reader is told it waited, with the plain lock
+    /// and with gates: the reader holds the value until long after the writer
+    /// asked for it.
+    #[test]
+    fn a_writer_held_back_by_a_reader_is_told_it_waited() {
+        use std::sync::mpsc::channel;
+        for gated in [false, true] {
+            let value = Shared::new(0u64, gated);
+            let waited = AtomicBool::new(false);
+            let (held_tx, held_rx) = channel();
+            std::thread::scope(|scope| {
+                let value = &value;
+                scope.spawn(move || {
+                    let held = value.read(|_| {});
+                    held_tx.send(()).expect("the writer listens");
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    drop(held);
+                });
+                held_rx.recv().expect("the reader holds it");
+                *value.write(|_| waited.store(true, Relaxed)) += 1;
+            });
+            assert!(waited.into_inner(), "gated {gated}: the writer was told it waited");
+            assert_eq!(*value.read(|_| panic!("nobody holds it")), 1, "gated {gated}");
         }
     }
 
