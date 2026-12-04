@@ -62,7 +62,24 @@ re_sync_scripts() {
 # Ghidra headless, inside a network namespace of its own (unshare -rn, as play.sh runs the title) where the kernel
 # allows it. With PYTHON=1 the launcher that runs Python scripts: PyGhidra's (support/pyghidraRun --headless,
 # Ghidra 11.3 and later) unless GHIDRA_PY=jython, else analyzeHeadless with its Jython.
+# Ghidra's headless heap. analyzeHeadless takes 2 GB unless GHIDRA_HEADLESS_MAXMEM says otherwise, too small for
+# the title's image of about 185 MB: the owner's first import crawled at 2 GB and went through in about 20 minutes
+# at 24 GB (2026-12-04). Unless GHIDRA_HEADLESS_MAXMEM is set: half the PC's memory, at least 2 GB, at most 24 GB.
+re_ghidra_heap() {
+    local kb gb
+    kb="$(awk '/^MemTotal:/ { print $2; exit }' "${VL_PROC:-/proc}/meminfo" 2>/dev/null || true)"
+    if ! [[ "$kb" =~ ^[0-9]+$ ]]; then
+        echo 2G
+        return 0
+    fi
+    gb=$((kb / 1024 / 1024 / 2))
+    if [ "$gb" -lt 2 ]; then gb=2; fi
+    if [ "$gb" -gt 24 ]; then gb=24; fi
+    echo "${gb}G"
+}
+
 re_headless() {
+    local heap="${GHIDRA_HEADLESS_MAXMEM:-$(re_ghidra_heap)}"
     local -a launch=("$GHIDRA_HOME/support/analyzeHeadless")
     if [ "${PYTHON:-0}" = 1 ] && [ "${GHIDRA_PY:-pyghidra}" = pyghidra ] && [ -x "$GHIDRA_HOME/support/pyghidraRun" ]; then
         launch=("$GHIDRA_HOME/support/pyghidraRun" --headless)
@@ -76,10 +93,10 @@ re_headless() {
             *[[:space:]]*) echo "note     the home folder's path has a space: Ghidra may not find its settings" >&2 ;;
             *) java_opts="-Duser.home=$HOME${java_opts:+ $java_opts}" ;;
         esac
-        JAVA_TOOL_OPTIONS="$java_opts" unshare -rn "${launch[@]}" "$@"
+        GHIDRA_HEADLESS_MAXMEM="$heap" JAVA_TOOL_OPTIONS="$java_opts" unshare -rn "${launch[@]}" "$@"
     else
         echo "note     unshare -rn is not allowed here: Ghidra runs with the network" >&2
-        "${launch[@]}" "$@"
+        GHIDRA_HEADLESS_MAXMEM="$heap" "${launch[@]}" "$@"
     fi
 }
 

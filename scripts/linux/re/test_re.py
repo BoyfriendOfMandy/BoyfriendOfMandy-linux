@@ -1307,6 +1307,7 @@ class Scripts(unittest.TestCase):
 FAKE_GHIDRA = r"""#!/usr/bin/env bash
 echo "$(basename "$0") $*" >> "$FAKE_ARGS"
 echo "JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS-<unset>}" >> "$FAKE_ARGS.env"
+echo "${GHIDRA_HEADLESS_MAXMEM-<unset>}" >> "$FAKE_ARGS.heap"
 echo "INFO  REPORT: processing the-program-name.exe"
 args=("$@")
 out=""
@@ -1449,6 +1450,22 @@ class GhidraShell(unittest.TestCase):
             self.assertEqual(self.java_options(), [f"-Duser.home={home}", f"-Duser.home={home} -Xmx2g"])
         else:  # no namespace: Java's own user.home is the user's, and nothing is added
             self.assertEqual(self.java_options(), ["<unset>", "-Xmx2g"])
+
+    def test_ghidra_gets_half_the_memory_up_to_24_gb_unless_told(self):
+        # analyzeHeadless takes 2 GB unless told: too small for the title's image (the first import crawled).
+        proc = os.path.join(self.d, "proc")
+        meminfo = lambda kb: write(proc, "meminfo", f"MemTotal:       {kb} kB\nMemFree:  1 kB\n")
+        env = dict(self.env, VL_PROC=proc)
+        env.pop("GHIDRA_HEADLESS_MAXMEM", None)
+        build = self.imported()
+        for kb in (96 * 1024 * 1024, 16 * 1024 * 1024, 3 * 1024 * 1024):
+            meminfo(kb)
+            run(["bash", os.path.join(GHIDRA, "pass.sh"), build, "functions"], env, 0)
+        os.remove(os.path.join(proc, "meminfo"))
+        run(["bash", os.path.join(GHIDRA, "pass.sh"), build, "functions"], env, 0)
+        run(["bash", os.path.join(GHIDRA, "pass.sh"), build, "functions"], dict(env, GHIDRA_HEADLESS_MAXMEM="12G"), 0)
+        with open(self.args + ".heap") as f:
+            self.assertEqual(f.read().splitlines(), ["24G", "8G", "2G", "2G", "12G"])
 
     def test_a_dotted_knowledge_base_reaches_ghidra_through_a_link_without_dots(self):
         # Ghidra 12.2 refuses a project location with an element that starts with a dot (the default under
