@@ -196,14 +196,19 @@ thread_local! {
 }
 
 /// A table entry as [`SameEntries`] knows it: its handle, the heap, read as
-/// what, the record (the slot's 32 bytes), the depth target the draw only
-/// tests, and the frame.
+/// what, the record (the three words that name the slot's view), the depth
+/// target the draw only tests, and the frame.
+///
+/// (Upstream's key holds the 32 bytes at the handle. A sampler's slot is 16
+/// bytes, so that reads the next slot's record with it, and past the heap's
+/// end at its last slot; the three words are what `HostHeap::mirror` reads
+/// of the slot, and what a table made afresh is known by.)
 ///
 /// (The frame is not in upstream's key. Here a texture's slot read through
 /// such a table is also counted once a frame if it shows the grey stand-in,
 /// `HostHeap::texture_slot_read`; a list recorded across a frame's end has
 /// its entries gone through again in the new frame, as without the switch.)
-type SameEntry = (u64, usize, ResourceType, [u64; 4], usize, u64);
+type SameEntry = (u64, usize, ResourceType, [u32; 3], usize, u64);
 
 /// The entries of tables not made afresh that a list brought up to date at
 /// one epoch ([`HostList::epoch`]: nothing changed in the list since), each
@@ -5479,7 +5484,7 @@ impl State {
         // them is noted at every draw.)
         let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
             // SAFETY: a descriptor slot in title memory.
-            let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+            let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0, crate::frame::current())
         });
         brought_once(
@@ -7627,7 +7632,7 @@ mod table_same_tests {
     use std::cell::{Cell, RefCell};
 
     fn key(handle: u64, tested: usize) -> SameEntry {
-        (handle, 0x1000, ResourceType::Srv, [handle, 1, 2, 3], tested, 7)
+        (handle, 0x1000, ResourceType::Srv, [handle as u32, 1, 2], tested, 7)
     }
 
     /// An entry is known at the epoch it was brought up to date at, with
@@ -7645,7 +7650,7 @@ mod table_same_tests {
             (0x60, a.1, a.2, a.3, a.4, a.5),
             (a.0, 0x2000, a.2, a.3, a.4, a.5),
             (a.0, a.1, ResourceType::Cbv, a.3, a.4, a.5),
-            (a.0, a.1, a.2, [a.0, 1, 2, 4], a.4, a.5),
+            (a.0, a.1, a.2, [a.0 as u32, 1, 3], a.4, a.5),
             (a.0, a.1, a.2, a.3, 0x9000, a.5),
             (a.0, a.1, a.2, a.3, a.4, 8),
         ] {
@@ -7669,7 +7674,7 @@ mod table_same_tests {
     #[derive(Default)]
     struct Model {
         epoch: Cell<u64>,
-        slots: RefCell<std::collections::BTreeMap<u64, ([u64; 4], u64)>>,
+        slots: RefCell<std::collections::BTreeMap<u64, ([u32; 3], u64)>>,
         states: RefCell<std::collections::BTreeMap<u64, bool>>,
         brought: Cell<u32>,
     }
@@ -7680,12 +7685,12 @@ mod table_same_tests {
         /// reader needs (both read states if it is the depth target the
         /// draw only tests, which is told in [`TESTED_DEPTH`]); a state
         /// that changes moves the epoch on.
-        fn bring(&self, handle: u64, record: [u64; 4]) -> bool {
+        fn bring(&self, handle: u64, record: [u32; 3]) -> bool {
             self.brought.set(self.brought.get() + 1);
             if record[0] == 0 {
                 return false;
             }
-            let texture = record[0];
+            let texture = u64::from(record[0]);
             let (tested, _) = TESTED_DEPTH.get();
             let both = tested != 0 && tested as u64 == texture;
             if both {
@@ -7720,16 +7725,16 @@ mod table_same_tests {
             seed
         };
         // What the title's slots hold: a texture's number (0: no view).
-        let mut records = [[0u64; 4]; 24];
+        let mut records = [[0u32; 3]; 24];
         for (n, record) in records.iter_mut().enumerate() {
-            *record = [1 + n as u64 % 9, 0, 0, 0];
+            *record = [1 + n as u32 % 9, 0, 0];
         }
         let mut frame = 1;
         let mut depth_told = 0;
         for draw in 0..6_000 {
             match next() % 40 {
                 // The title writes a slot (sometimes with no view at all).
-                0..=2 => records[(next() % 24) as usize] = [next() % 10, next() % 3, 0, 0],
+                0..=2 => records[(next() % 24) as usize] = [(next() % 10) as u32, (next() % 3) as u32, 0],
                 // Something else changes in the list (a barrier, a copy), in both.
                 3 => {
                     plain.epoch.set(plain.epoch.get() + 1);
