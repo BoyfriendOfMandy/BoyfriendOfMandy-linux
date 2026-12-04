@@ -799,7 +799,19 @@ Setup, once: your own Ghidra (11.3 or later runs the passes with PyGhidra; set `
 one's Jython), `GHIDRA_HOME` pointing at it, and the knowledge base. On Arch, `sudo pacman -S ghidra` installs it
 to `/opt/ghidra` with the JDK it needs; anywhere else, unpack the official release and have JDK 21 installed.
 PyGhidra installs itself on its first start, which needs the network once; start
-`$GHIDRA_HOME/support/pyghidraRun` yourself for that.
+`$GHIDRA_HOME/support/pyghidraRun` yourself for that. With `b3sum` installed (Arch: the `b3sum` package),
+`import.sh` hashes the executable at once; without it, in Python, which takes a few minutes.
+
+Two things the scripts handle for you, both first met with Ghidra 12.2 on Arch (2026-12-04):
+- **The home folder.** Ghidra runs without network inside `unshare -rn`, where the user is root and Java takes
+  `/root` for its home: Ghidra then found neither its saved JDK nor PyGhidra's environment and waited on a question
+  nobody saw. `re_headless` tells Java the real home (`JAVA_TOOL_OPTIONS=-Duser.home=$HOME`, before any options of
+  yours).
+- **No dot in the project's path.** Ghidra 12.2 refuses a project location with an element that starts with a dot
+  ("Path element starting with '.' is not permitted"), which the knowledge base's default under `~/.local/share`
+  has. Ghidra is then given a link without dots to the project folder, `$XDG_RUNTIME_DIR/victory-re-ghidra` (or one
+  in a private folder under `$TMPDIR` without a usable runtime folder), made again each run; the project's files
+  stay in `$VL_RE/ghidra`. A knowledge base whose path has no dot is given as it is.
 
 ```sh
 export GHIDRA_HOME=/opt/ghidra                                # Arch's package; else where you unpacked it

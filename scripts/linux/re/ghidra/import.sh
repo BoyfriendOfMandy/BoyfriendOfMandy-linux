@@ -51,7 +51,7 @@ if [ -e "$BUILD/imported" ]; then
 fi
 ln -sfn "$(realpath -- "$EXE")" "$BUILD/$ID.exe"
 LOG="$LOG_DIR/import-$ID.log"
-args=("$PROJECT_DIR" "re/$ID" -import "$BUILD/$ID.exe")
+args=("$GHIDRA_LOCATION" "re/$ID" -import "$BUILD/$ID.exe")
 if [ -n "$TIMEOUT" ]; then args+=(-analysisTimeoutPerFile "$TIMEOUT"); fi
 echo "importing  build $ID (Ghidra's log: $LOG)"
 if ! re_headless "${args[@]}" > "$LOG" 2>&1; then

@@ -12,6 +12,35 @@ re_need_kb() {
     LOG_DIR="$PROJECT_DIR/logs"
     SCRIPTS_DIR="$PROJECT_DIR/scripts"
     mkdir -p "$LOG_DIR" "$SCRIPTS_DIR"
+    # shellcheck disable=SC2034  # read by import.sh and pass.sh
+    GHIDRA_LOCATION="$(re_ghidra_location "$PROJECT_DIR")" || exit 1
+}
+
+# Whether a path has an element that starts with a dot (as ~/.local does).
+re_dotted() { case "/$1/" in */.*) return 0 ;; *) return 1 ;; esac; }
+
+# The project location Ghidra is given for a project folder. Ghidra 12.2 refuses one with an element that starts
+# with a dot ("Path element starting with '.' is not permitted"), as the knowledge base's default under
+# ~/.local/share has, but takes a link to it that has none. So for a dotted folder: a link
+# $XDG_RUNTIME_DIR/victory-re-ghidra (the user's own folder, mode 0700) where that is usable, else one in a private
+# folder made for the run. The project's files stay where they are; the link is made again each run.
+re_ghidra_location() {
+    local real="$1" base link
+    if ! re_dotted "$real"; then
+        printf '%s\n' "$real"
+        return 0
+    fi
+    base="${XDG_RUNTIME_DIR:-}"
+    if [ -z "$base" ] || [ ! -d "$base" ] || [ ! -O "$base" ] || re_dotted "$base"; then
+        base="$(mktemp -d "${TMPDIR:-/tmp}/victory-re.XXXXXX")" || re_fail "could not make a folder for Ghidra's project link"
+    fi
+    re_dotted "$base" && re_fail "no folder without a dot in its path for Ghidra's project link (set TMPDIR to one)"
+    link="$base/victory-re-ghidra"
+    if [ -e "$link" ] && [ ! -L "$link" ]; then
+        re_fail "$link is there and is not a link; move it away"
+    fi
+    ln -sfn -- "$(realpath -- "$real")" "$link" || re_fail "could not make $link"
+    printf '%s\n' "$link"
 }
 
 # Ghidra's own folder (GHIDRA_HOME, the folder that holds support/analyzeHeadless).
@@ -39,7 +68,15 @@ re_headless() {
         launch=("$GHIDRA_HOME/support/pyghidraRun" --headless)
     fi
     if unshare -rn true 2>/dev/null; then
-        unshare -rn "${launch[@]}" "$@"
+        # In that namespace the user is root, so Java takes /root for user.home, and Ghidra looks there for its
+        # settings (the saved JDK, PyGhidra's environment), finds none and asks on a terminal it cannot show. Java
+        # is told the real home (a home with a space in it cannot be told this way).
+        local java_opts="${JAVA_TOOL_OPTIONS:-}"
+        case "$HOME" in
+            *[[:space:]]*) echo "note     the home folder's path has a space: Ghidra may not find its settings" >&2 ;;
+            *) java_opts="-Duser.home=$HOME${java_opts:+ $java_opts}" ;;
+        esac
+        JAVA_TOOL_OPTIONS="$java_opts" unshare -rn "${launch[@]}" "$@"
     else
         echo "note     unshare -rn is not allowed here: Ghidra runs with the network" >&2
         "${launch[@]}" "$@"
