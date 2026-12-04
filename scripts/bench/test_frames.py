@@ -915,7 +915,11 @@ class Playtest(unittest.TestCase):
         for turned in runs["abtransl"][0].split("=", 1)[1].split(",")[1:]:
             self.assertIn(f'asked_for!("{turned}")', sources, turned)
         self.assertNotIn('asked_for!("VICTORY_VIEW_SHAPES_SPLIT")', sources)
-        for name in list(translation) + ["translocks", "abtransl"]:
+        # The views table through gates (gates.rs): our own, for the lock viewsplit is for; off in the code too.
+        self.assertEqual(runs["viewgates"], ["VICTORY_VIEW_GATES=1"])
+        self.assertIn('"VICTORY_VIEW_GATES"', sources)
+        self.assertNotIn("VICTORY_VIEW_GATES", linux)
+        for name in list(translation) + ["translocks", "abtransl", "viewgates"]:
             self.assertNotIn(name, defaults_listed)
             self.assertNotIn(name, second_listed)
         for name in ("hostfloat0", "floatshort", "shadowlit", "fenceglobal0", "twinbias0"):

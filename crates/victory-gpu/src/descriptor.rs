@@ -7,6 +7,7 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use crate::gates::{Shared, SharedRead, SharedWrite};
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -1403,13 +1404,20 @@ impl Views {
 /// - forgetting a resource that has no entries takes the table shared, not
 ///   alone ([`ViewTable::forget`]).
 ///
+/// `VICTORY_VIEW_GATES=1` ([`view_gates`]; off by default): the table's
+/// locks are taken shared through a gate of the reading thread's own
+/// (`crate::gates`), so the threads that read the table do not write one
+/// lock's word in turn; whoever changes the table takes every gate. With or
+/// without the split.
+///
 /// Records' words, the entries' numbers and generations, and the shapes'
-/// numbers are the same either way (`the_split_table_answers_as_the_one_lock`).
+/// numbers are the same in every one of these ways
+/// (`the_split_table_answers_as_the_one_lock`).
 struct ViewTable {
-    views: std::sync::RwLock<Views>,
+    views: Shared<Views>,
     /// The shapes, if they are apart (`split`); else [`Views::placed`] has
     /// them and nothing takes this lock.
-    shapes: std::sync::RwLock<ViewShapes>,
+    shapes: Shared<ViewShapes>,
     split: bool,
 }
 
@@ -1422,42 +1430,36 @@ fn view_shapes_split() -> bool {
     crate::switch::on("VICTORY_VIEW_SHAPES_SPLIT")
 }
 
-static TABLE: std::sync::LazyLock<ViewTable> = std::sync::LazyLock::new(|| ViewTable::new(view_shapes_split()));
+/// Whether the locks of the table of views are taken through gates
+/// ([`ViewTable`], `crate::gates`): `VICTORY_VIEW_GATES=1`, read once when
+/// the table is made. Off by default: plain reader-writer locks, as before.
+fn view_gates() -> bool {
+    crate::switch::on("VICTORY_VIEW_GATES")
+}
+
+static TABLE: std::sync::LazyLock<ViewTable> =
+    std::sync::LazyLock::new(|| ViewTable::new(view_shapes_split(), view_gates()));
 
 /// A lock of the table of views taken shared: at once, or after a wait
 /// that is counted ([`waited`]).
-fn shared<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    match lock.try_read() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let held = lock.read().unwrap_or_else(|e| e.into_inner());
-            waited(1, started);
-            held
-        }
-    }
+fn shared<T>(lock: &Shared<T>) -> SharedRead<'_, T> {
+    lock.read(|started| {
+        waited(1, started);
+    })
 }
 
 /// As [`shared`], taken alone.
-fn alone<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    match lock.try_write() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let held = lock.write().unwrap_or_else(|e| e.into_inner());
-            waited(1, started);
-            held
-        }
-    }
+fn alone<T>(lock: &Shared<T>) -> SharedWrite<'_, T> {
+    lock.write(|started| {
+        waited(1, started);
+    })
 }
 
 /// The shapes of placed views, held shared: under the table's one lock, or
 /// under their own ([`ViewTable`]).
 enum ShapesRead<'a> {
-    Joint(std::sync::RwLockReadGuard<'a, Views>),
-    Apart(std::sync::RwLockReadGuard<'a, ViewShapes>),
+    Joint(SharedRead<'a, Views>),
+    Apart(SharedRead<'a, ViewShapes>),
 }
 
 impl std::ops::Deref for ShapesRead<'_> {
@@ -1476,8 +1478,8 @@ impl std::ops::Deref for ShapesRead<'_> {
 /// and the shapes of placed views (under the entries' lock, or their own).
 pub(crate) struct ViewsReader<'a> {
     table: &'a ViewTable,
-    views: Option<std::sync::RwLockReadGuard<'a, Views>>,
-    shapes: Option<std::sync::RwLockReadGuard<'a, ViewShapes>>,
+    views: Option<SharedRead<'a, Views>>,
+    shapes: Option<SharedRead<'a, ViewShapes>>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1762,19 +1764,19 @@ impl Views {
 }
 
 impl ViewTable {
-    fn new(split: bool) -> Self {
+    fn new(split: bool, gates: bool) -> Self {
         ViewTable {
-            views: std::sync::RwLock::new(Views::new(split)),
-            shapes: std::sync::RwLock::new(ViewShapes::new(split)),
+            views: Shared::new(Views::new(split), gates),
+            shapes: Shared::new(ViewShapes::new(split), gates),
             split,
         }
     }
 
-    fn views_read(&self) -> std::sync::RwLockReadGuard<'_, Views> {
+    fn views_read(&self) -> SharedRead<'_, Views> {
         shared(&self.views)
     }
 
-    fn views_write(&self) -> std::sync::RwLockWriteGuard<'_, Views> {
+    fn views_write(&self) -> SharedWrite<'_, Views> {
         alone(&self.views)
     }
 
@@ -1891,7 +1893,7 @@ fn words_for(view: View) -> [u32; 2] {
 }
 
 #[cfg_attr(not(any(test, all(windows, feature = "diagnostics"))), allow(dead_code))]
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+fn views_read() -> SharedRead<'static, Views> {
     TABLE.views_read()
 }
 
@@ -2684,10 +2686,18 @@ mod tests {
     /// read and forgotten in the same order give the same record words
     /// (entries' numbers and generations, shapes' numbers) and the same
     /// views back, with one lock and trees and with the shapes apart and
-    /// hash tables.
+    /// hash tables. `VICTORY_VIEW_GATES=1` likewise, with and without the
+    /// split.
     #[test]
     fn the_split_table_answers_as_the_one_lock() {
-        let (one, split) = (ViewTable::new(false), ViewTable::new(true));
+        for gates in [false, true] {
+            the_table_answers_as_the_one_lock(ViewTable::new(true, gates));
+        }
+        the_table_answers_as_the_one_lock(ViewTable::new(false, true));
+    }
+
+    fn the_table_answers_as_the_one_lock(split: ViewTable) {
+        let one = ViewTable::new(false, false);
         let mut next = numbers(0x9E37_79B9_7F4A_7C15);
         // Records written so far, to read back (stale ones too).
         let mut written: Vec<[u32; 2]> = Vec::new();
@@ -2746,23 +2756,25 @@ mod tests {
         assert_eq!(a.shapes, b.shapes);
         assert_eq!(a.shapes.len(), if inline() { 40 } else { 0 });
         assert!(a.shapes.iter().all(|shape| a.shape_index.get(shape) == b.shape_index.get(shape)));
+        drop((a, b));
         // Apart, the shapes are not in the table's own part at all.
-        assert!(split.views_read().placed.shapes.is_empty());
-        assert!(one.shapes.read().unwrap().shapes.is_empty());
+        assert_eq!(split.views_read().placed.shapes.is_empty(), split.split);
+        assert!(shared(&one.shapes).shapes.is_empty());
     }
 
     /// The table of views with several threads on it at once, each writing
     /// views of its own resources and of placed memory (shapes all threads
     /// share), reading them back and forgetting its resources, with one lock
-    /// and with the shapes apart: a record names the view it was written for
+    /// and with the shapes apart, through plain locks and through gates: a
+    /// record names the view it was written for
     /// until that view's resource is forgotten and never another view, and
     /// a shape has one number whoever asked first.
     #[test]
     fn the_table_of_views_holds_with_threads_reading_writing_and_forgetting() {
         const THREADS: usize = 6;
         const SHAPES: u32 = 24;
-        for split in [false, true] {
-            let table = ViewTable::new(split);
+        for (split, gates) in [(false, false), (true, false), (false, true), (true, true)] {
+            let table = ViewTable::new(split, gates);
             let shape_words: Vec<Vec<[u32; 2]>> = std::thread::scope(|scope| {
                 let threads: Vec<_> = (0..THREADS)
                     .map(|t| {
@@ -2823,16 +2835,16 @@ mod tests {
                     .collect();
                 threads.into_iter().map(|t| t.join().expect("no thread failed")).collect()
             });
-            assert!(shape_words.iter().all(|words| *words == shape_words[0]), "split {split}: a shape has one number");
+            assert!(shape_words.iter().all(|words| *words == shape_words[0]), "split {split}, gates {gates}: a shape has one number");
             let shapes = table.shapes_read();
-            assert_eq!(shapes.shapes.len(), if inline() { SHAPES as usize } else { 0 }, "split {split}");
+            assert_eq!(shapes.shapes.len(), if inline() { SHAPES as usize } else { 0 }, "split {split}, gates {gates}");
             drop(shapes);
             // Every entry the index names holds that view, and the free ones
             // are not named.
             let views = table.views_read();
             for (i, (view, _)) in views.list.iter().enumerate() {
                 let named = views.index.get(view) == Some(&(i as u32));
-                assert_ne!(named, views.free.contains(&(i as u32)), "split {split}: entry {i} is named or free");
+                assert_ne!(named, views.free.contains(&(i as u32)), "split {split}, gates {gates}: entry {i} is named or free");
             }
         }
     }
