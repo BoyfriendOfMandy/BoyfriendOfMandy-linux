@@ -954,6 +954,51 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// Gives back all the dynamic slots a list took (`ranges`: the title heap,
+/// its host heap's identity, the first slot and the count, as
+/// [`release_dynamic`] takes them), and empties `ranges`.
+///
+/// One range at a time, each under a take of the table of heaps and of the
+/// heap's slot lock; or with `VICTORY_KEPT_APART=1` in batches
+/// ([`release_dynamic_batches`]).
+#[cfg(windows)]
+pub(crate) fn release_dynamic_all(ranges: &mut Vec<(usize, u64, u32, u32)>) {
+    release_dynamic_all_as(ranges, host::kept_apart());
+}
+
+#[cfg(windows)]
+fn release_dynamic_all_as(ranges: &mut Vec<(usize, u64, u32, u32)>, batches: bool) {
+    if batches {
+        release_dynamic_batches(ranges);
+        ranges.clear();
+    } else {
+        for (heap, id, first, n) in ranges.drain(..) {
+            release_dynamic(heap, id, first, n);
+        }
+    }
+}
+
+/// [`release_dynamic`] of every range in `ranges`, in their order: the table
+/// of heaps taken once, and the ranges of one heap that follow each other
+/// (nearly always all of them) handed to it together
+/// ([`host::HostHeap::release_batch`]).
+#[cfg(windows)]
+fn release_dynamic_batches(ranges: &[(usize, u64, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for run in ranges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let (heap, id, ..) = run[0];
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(id, run.iter().map(|&(_, _, first, n)| (first, n)));
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -2828,6 +2873,56 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// A list's dynamic slots go back to the heaps they came from, one range
+    /// at a time and in batches (`VICTORY_KEPT_APART=1`) alike: ranges of
+    /// two heaps in any order, a range noted with a host heap's identity
+    /// that is not its heap's (the heap was made anew since: it stays
+    /// taken), and a heap that is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_lists_dynamic_slots_go_back_to_their_heaps_singly_and_in_batches() {
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 16, flags: SHADER_VISIBLE, nodes: 1 };
+        let none = Placement { address: 0, size: 0 };
+        let (mut a, mut b): (This, This) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(create(desc, none, &mut a), S_OK);
+        assert_eq!(create(desc, none, &mut b), S_OK);
+        let (Some(host_a), Some(host_b)) = (heap(a).host(), heap(b).host()) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let (at_a, at_b) = (std::ptr::from_ref(heap(a)) as usize, std::ptr::from_ref(heap(b)) as usize);
+        let free = || (host_a.dynamic_free(), host_b.dynamic_free());
+        let all = free();
+        let mut after = Vec::new();
+        for batches in [false, true] {
+            let mut list = Vec::new();
+            let mut stale = Vec::new();
+            for n in 1..=150u32 {
+                let (at, host) = if n % 5 < 3 { (at_a, host_a) } else { (at_b, host_b) };
+                let first = host.dynamic(1 + n % 7).expect("room for a table");
+                if n.is_multiple_of(40) {
+                    // Noted with another host heap's identity.
+                    list.push((at, host.id() ^ (1 << 40), first, 1 + n % 7));
+                    stale.push((at, host.id(), first, 1 + n % 7));
+                } else {
+                    list.push((at, host.id(), first, 1 + n % 7));
+                }
+                if n.is_multiple_of(50) {
+                    // No heap is at this address.
+                    list.push((at_a ^ 0x8, host.id(), first, 1));
+                }
+            }
+            let kept: u32 = stale.iter().map(|range| range.3).sum();
+            release_dynamic_all_as(&mut list, batches);
+            assert!(list.is_empty());
+            assert_eq!(free().0 + free().1 + kept, all.0 + all.1, "batches {batches}");
+            after.push(free());
+            release_dynamic_all_as(&mut stale, batches);
+            assert_eq!(free(), all, "batches {batches}");
+        }
+        assert_eq!(after[0], after[1], "the same slots free on each heap either way");
     }
 
     #[cfg(windows)]
