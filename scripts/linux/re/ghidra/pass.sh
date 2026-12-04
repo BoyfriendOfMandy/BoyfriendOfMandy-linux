@@ -92,7 +92,7 @@ if [ "$PASS" = decompile ]; then
     re_outside_checkout "$OUT_DIR"
     re_sync_scripts
     rm -f "$OUT_DIR/index.tsv"
-    if ! PYTHON=1 re_headless "$PROJECT_DIR" "re/$ID" -process -readOnly -noanalysis -scriptPath "$SCRIPTS_DIR" \
+    if ! PYTHON=1 re_headless "$GHIDRA_LOCATION" "re/$ID" -process -readOnly -noanalysis -scriptPath "$GHIDRA_LOCATION/scripts" \
             -postScript "$SCRIPT" "$OUT_DIR" "$OFFSETS" "$CALLERS" "$SECONDS_EACH" > "$LOG" 2>&1 \
             || [ ! -f "$OUT_DIR/index.tsv" ]; then
         re_fail "the $PASS pass wrote nothing; Ghidra's log: $LOG"
@@ -106,7 +106,7 @@ OUT="$BUILD/facts/$NAME.tsv"
 LOG="$LOG_DIR/$PASS-$ID.log"
 re_sync_scripts
 rm -f "$OUT"
-if ! PYTHON=1 re_headless "$PROJECT_DIR" "re/$ID" -process -readOnly -noanalysis -scriptPath "$SCRIPTS_DIR" \
+if ! PYTHON=1 re_headless "$GHIDRA_LOCATION" "re/$ID" -process -readOnly -noanalysis -scriptPath "$GHIDRA_LOCATION/scripts" \
         -postScript "$SCRIPT" "$OUT" "$@" > "$LOG" 2>&1 || [ ! -f "$OUT" ]; then
     re_fail "the $PASS pass wrote nothing; Ghidra's log: $LOG"
 fi

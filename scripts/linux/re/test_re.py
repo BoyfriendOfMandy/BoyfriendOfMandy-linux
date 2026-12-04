@@ -1306,6 +1306,7 @@ class Scripts(unittest.TestCase):
 # writes the fact file a -postScript names: facts, code text, or nothing (FAKE_MODE good, code, fail).
 FAKE_GHIDRA = r"""#!/usr/bin/env bash
 echo "$(basename "$0") $*" >> "$FAKE_ARGS"
+echo "JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS-<unset>}" >> "$FAKE_ARGS.env"
 echo "INFO  REPORT: processing the-program-name.exe"
 args=("$@")
 out=""
@@ -1428,6 +1429,87 @@ class GhidraShell(unittest.TestCase):
 
 
 # -- the decompile pass: dccore.py, and decompile.py against a stand-in of the Ghidra classes it uses ----------------
+
+    def java_options(self):
+        with open(self.args + ".env") as f:
+            return [line.split("=", 1)[1] for line in f.read().splitlines()]
+
+    def test_ghidra_is_told_the_real_home_inside_its_namespace(self):
+        # Under `unshare -rn` the user is root, and Java would take /root for user.home: Ghidra then finds neither
+        # its saved JDK nor PyGhidra's environment and waits on a question nobody sees (Ghidra 12.2, session P).
+        home = os.path.join(self.d, "home")
+        os.makedirs(home)
+        env = dict(self.env, HOME=home)
+        env.pop("JAVA_TOOL_OPTIONS", None)
+        namespaced = subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode == 0
+        run(["bash", os.path.join(GHIDRA, "import.sh"), self.exe], env, 0)
+        run(["bash", os.path.join(GHIDRA, "pass.sh"), self.imported(), "functions"],
+            dict(env, JAVA_TOOL_OPTIONS="-Xmx2g"), 0)
+        if namespaced:
+            self.assertEqual(self.java_options(), [f"-Duser.home={home}", f"-Duser.home={home} -Xmx2g"])
+        else:  # no namespace: Java's own user.home is the user's, and nothing is added
+            self.assertEqual(self.java_options(), ["<unset>", "-Xmx2g"])
+
+    def test_a_dotted_knowledge_base_reaches_ghidra_through_a_link_without_dots(self):
+        # Ghidra 12.2 refuses a project location with an element that starts with a dot (the default under
+        # ~/.local/share), and takes a link to it that has none.
+        kb = os.path.join(self.d, ".local", "share", "kb")
+        run(["bash", KB_INIT, kb], clean_env(), 0)
+        runtime = os.path.join(self.d, "runtime")
+        os.makedirs(runtime, mode=0o700)
+        env = dict(self.env, VL_RE=kb, XDG_RUNTIME_DIR=runtime)
+        run(["bash", os.path.join(GHIDRA, "import.sh"), self.exe], env, 0)
+        build = facts.build_id(self.exe)
+        link = os.path.join(runtime, "victory-re-ghidra")
+        self.assertEqual(self.calls(), [f"analyzeHeadless {link} re/{build} -import "
+                                        f"{kb}/builds/{build}/{build}.exe"])
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(kb, "ghidra")))
+        # A pass: the project and the scripts through the link; its facts written where they always are.
+        build2 = "ab" * 16
+        write(os.path.join(kb, "builds", build2), "imported", "x\n")
+        run(["bash", os.path.join(GHIDRA, "pass.sh"), build2, "xrefs", "0x10"], env, 0)
+        out = os.path.join(kb, "builds", build2, "facts", "xrefs-10.tsv")
+        self.assertEqual(self.calls()[1], f"pyghidraRun --headless {link} re/{build2} -process -readOnly -noanalysis "
+                                          f"-scriptPath {link}/scripts -postScript xrefs.py {out} 0x10")
+        self.assertTrue(os.path.isfile(out))
+        self.assertTrue(os.path.isfile(os.path.join(kb, "ghidra", "scripts", "xrefs.py")))
+
+    def test_without_a_runtime_folder_the_link_is_made_in_a_private_folder(self):
+        kb = os.path.join(self.d, ".kb")
+        run(["bash", KB_INIT, kb], clean_env(), 0)
+        tmp = os.path.join(self.d, "tmp")
+        os.makedirs(tmp)
+        env = dict(self.env, VL_RE=kb, TMPDIR=tmp)
+        env.pop("XDG_RUNTIME_DIR", None)
+        run(["bash", os.path.join(GHIDRA, "import.sh"), self.exe], env, 0)
+        location = self.calls()[0].split()[1]
+        self.assertEqual(os.path.dirname(os.path.dirname(location)), tmp)
+        self.assertTrue(os.path.basename(os.path.dirname(location)).startswith("victory-re."))
+        self.assertEqual(os.path.realpath(location), os.path.realpath(os.path.join(kb, "ghidra")))
+        self.assertFalse(any(part.startswith(".") for part in location.split("/")))
+        # A runtime folder whose path has a dot is not used either.
+        dotted = os.path.join(self.d, ".run")
+        os.makedirs(dotted)
+        run(["bash", os.path.join(GHIDRA, "import.sh"), self.exe], dict(env, XDG_RUNTIME_DIR=dotted), 0)
+        self.assertFalse(os.path.exists(os.path.join(dotted, "victory-re-ghidra")))
+
+    def test_a_dot_free_knowledge_base_is_given_as_it_is_and_no_link_is_made(self):
+        runtime = os.path.join(self.d, "runtime")
+        os.makedirs(runtime, mode=0o700)
+        run(["bash", os.path.join(GHIDRA, "import.sh"), self.exe], dict(self.env, XDG_RUNTIME_DIR=runtime), 0)
+        self.assertEqual(self.calls()[0].split()[1], os.path.join(self.kb, "ghidra"))
+        self.assertEqual(os.listdir(runtime), [])
+
+    def test_something_else_where_the_link_goes_stops_the_run(self):
+        kb = os.path.join(self.d, ".local", "kb")
+        run(["bash", KB_INIT, kb], clean_env(), 0)
+        runtime = os.path.join(self.d, "runtime")
+        os.makedirs(os.path.join(runtime, "victory-re-ghidra"))
+        done = run(["bash", os.path.join(GHIDRA, "import.sh"), self.exe],
+                   dict(self.env, VL_RE=kb, XDG_RUNTIME_DIR=runtime), 1)
+        self.assertIn("is not a link", done.stderr)
+        self.assertFalse(os.path.exists(self.args))
 
 class KbCase(unittest.TestCase):
     def kb(self):
