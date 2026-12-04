@@ -802,7 +802,7 @@ PyGhidra installs itself on its first start, which needs the network once; start
 `$GHIDRA_HOME/support/pyghidraRun` yourself for that. With `b3sum` installed (Arch: the `b3sum` package),
 `import.sh` hashes the executable at once; without it, in Python, which takes a few minutes.
 
-Two things the scripts handle for you, both first met with Ghidra 12.2 on Arch (2026-12-04):
+Three things the scripts handle for you, all first met with Ghidra 12.2 on Arch (2026-12-04):
 - **The home folder.** Ghidra runs without network inside `unshare -rn`, where the user is root and Java takes
   `/root` for its home: Ghidra then found neither its saved JDK nor PyGhidra's environment and waited on a question
   nobody saw. `re_headless` tells Java the real home (`JAVA_TOOL_OPTIONS=-Duser.home=$HOME`, before any options of
@@ -812,6 +812,9 @@ Two things the scripts handle for you, both first met with Ghidra 12.2 on Arch (
   has. Ghidra is then given a link without dots to the project folder, `$XDG_RUNTIME_DIR/victory-re-ghidra` (or one
   in a private folder under `$TMPDIR` without a usable runtime folder), made again each run; the project's files
   stay in `$VL_RE/ghidra`. A knowledge base whose path has no dot is given as it is.
+- **The heap.** `analyzeHeadless` takes 2 GB unless `GHIDRA_HEADLESS_MAXMEM` says otherwise, too small for the
+  title's image: the first import crawled at 2 GB and went through in about 20 minutes at 24 GB. Unless you set
+  it, the scripts give Ghidra half the PC's memory, at least 2 GB and at most 24 GB.
 
 ```sh
 export GHIDRA_HOME=/opt/ghidra                                # Arch's package; else where you unpacked it
