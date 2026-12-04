@@ -1674,6 +1674,39 @@ class ReportNames(unittest.TestCase):
         self.assertNotIn("heap buffers per frame", text)
         self.assertNotIn("texture passes asked for", text)
 
+    def test_the_stand_ins_log_lines_are_read(self):
+        # Each line as the layer begins it (the sources hold the beginning), the last of each in the report.
+        here = os.path.dirname(os.path.abspath(__file__))
+        src = os.path.join(here, "..", "..", "crates", "victory-gpu", "src")
+        sources = ""
+        for name in ("descriptor/census.rs", "standin.rs", "descriptor/host.rs"):
+            with open(os.path.join(src, name)) as f:
+                # (As one line: the layer's strings are continued over lines.)
+                sources += re.sub(r"\\\n\s*", "", f.read())
+        for begins, _ in frames.STANDIN_LOG_LINES:
+            self.assertIn(begins.rstrip(), sources)
+        holds = ("queued: a placed texture's, not in the queue 1200 (the oldest 250000 ms); object: a target's that waits "
+                 "for a first use 2700 (the oldest 400000 ms)")
+        refused = "of nothing (address 0) view f71 texture f71: 900; a view format of another family view f28 texture f10: 3"
+        waiting = ("depth 1 (8 MiB), targets 40 (900 MiB), unordered access alone 6 (91 MiB), filled by the title 0 (0 MiB) "
+                   "(VICTORY_OBJECT_TEXTURES makes them)")
+        picked = ("12 marks of slots shaders read by an index they work out found the slot showing it in this window "
+                  "(waits 9, away 3, room 0, upload 0, lists 0, refused 0, stale 0) (VICTORY_SAMPLED_MARKS=1)")
+        made = ("30 made, 0 the host refused, 2 looks held back for want of room on the card; slots queued first as "
+                "shaders read them while they showed the stand-in (VICTORY_SAMPLED_FIRST): 12")
+        read = "of nothing (address 0) view f71 texture f71, in the title's slot: 3.7"
+        said = [holds, refused, waiting, read, picked, made]
+        lines = [traced("INFO", "victory_gpu::host", begins + "an earlier window") for begins, _ in frames.STANDIN_LOG_LINES]
+        lines += [traced("INFO", "victory_gpu::host", begins + text) for (begins, _), text in zip(frames.STANDIN_LOG_LINES, said)]
+        text = self.run_report(lines) + "\n"
+        for (_, says), want in zip(frames.STANDIN_LOG_LINES, said):
+            self.assertIn(says + want + "\n", text)
+        self.assertNotIn("an earlier window", text)
+        # A build before them, or one that does not count: none of the lines.
+        text = self.run_report(["# nothing"])
+        for _, says in frames.STANDIN_LOG_LINES:
+            self.assertNotIn(says, text)
+
     def test_the_glass_patch_says_whether_it_took(self):
         # The four lines glass_ssr.rs logs (`say`), each read as the loader writes it.
         here = os.path.dirname(os.path.abspath(__file__))

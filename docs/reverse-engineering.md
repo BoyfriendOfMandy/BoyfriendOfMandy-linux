@@ -313,6 +313,34 @@ window's end, and the oldest of each cause), which `scripts/bench/frames.py repo
 | 13 | refused | the host made no view of it (a format, kind or size no host copy is made of) |
 | 14 | stale | its memory held another texture's view |
 
+A cause is where the code left the slot, not whether anything can still take the stand-in away. Three things
+changed after session O's counts (2,700 "object" slots as old as the run, 1,400 to 1,900 "queued" for minutes):
+- A slot whose view went stale while it waited (not made yet) was taken out of the texture queue and kept the
+  cause it had, for as long as the title left the slot alone. It is counted as `stale` now.
+- A slot that had waited as an `object` and was then written with a placed texture's view kept `object`. A
+  write names the cause anew now.
+- The age of the oldest slot of a cause could read 536870911 ms: a slot given the stand-in in the millisecond
+  after the count's clock was read. Such an age is 0 now.
+
+A diagnostics build also looks at each slot that shows the stand-in once a window and logs what it holds now
+(`crates/victory-gpu/src/descriptor/census.rs`); `frames.py report` gives the last of each line:
+- "stand-ins by what their slots hold": by cause, the slots by what their record is. "no view record" is a
+  dead slot: its texture was released, and nothing but a write of the slot changes it. "a placed texture's, not
+  in the queue" is one no pass will look at. "a target's (depth texture's, unordered-access texture's) that
+  waits for a first use" is a texture object no list has named.
+- "stand-ins of views the host refused, by reason and format": the reason (a view of nothing at address 0, no
+  texture for its memory, the host copy refused for want of memory or for good, a view the host does not allow,
+  no view format of a typeless texture, a view format of another family), the view's format and the texture's
+  as DXGI numbers, and the slots.
+- "texture objects that wait for a first use, with their memory": how many textures those slots view, by kind,
+  and what their host copies would take.
+- "stand-ins of refused views that draws read through tables, a frame": which refused views the reads of "the
+  grey stand-in" line are, by reason and format, and the same of a draw's own copy of a table (made afresh for
+  the draw; a refused entry there shows the stand-in too and no other count has it; counted at each making).
+- "the grey stand-in, picked by index" (with `VICTORY_SAMPLED_MARKS=1`, any build): the slots shaders read by an
+  index they work out while the slot showed the stand-in, by reason. The line "the grey stand-in" counts reads
+  through tables only.
+
 The format's version is unchanged (file 1, record 1): a reader from before has no type 17 and skips it by the
 record's length; this reader reads older files as before and says "no StandIn records" for them. A cause past
 14 is read as its number. Not counted, here or in the framelog: a slot of a cube or a volume that waits shows a

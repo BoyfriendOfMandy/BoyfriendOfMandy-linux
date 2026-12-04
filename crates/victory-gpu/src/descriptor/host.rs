@@ -252,6 +252,10 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Title slots a shader read by an index it worked out while they
+    /// showed the grey stand-in ([`HostHeap::slots_sampled`]), until they
+    /// are written again; none unless [`sampled_first`].
+    sampled: Slots,
     /// The number of the newest range of [`NOTICES`] this heap's passes
     /// took ([`notice_per_heap`]); at first the newest when it was made
     /// (none before concerns a slot of it).
@@ -609,16 +613,55 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`nothing_null`], for its thread only.
+    static TEST_NOTHING_NULL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a shader view of a texture the title placed at address 0 gets a
+/// null view where it would get the grey stand-in
+/// (`VICTORY_NOTHING_NULL=1`; off by default: the stand-in, as before).
+///
+/// The title writes views of nothing: placed texture views whose address
+/// is 0, each with a size of its own ([`Spans::note`]). The stand-in is for
+/// a texture that is on its way; no texture can come for these. The host
+/// makes no view of them ([`make_twinned`]: there is no texture at 0), so a
+/// table that holds one reads grey with alpha 0.5 in its place, in the
+/// draw's own slots ([`HostHeap::make_at`]) and in the title's slot, for as
+/// long as the record stays: the slots counted as "refused" for a whole run
+/// (session O: 900 to 1,050 of them; the census of
+/// `super::census` says how many are these). With the switch they read
+/// zeros, as every view did before the stand-in. A change of the picture
+/// where a shader reads one, so off unless asked for.
+fn nothing_null() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NOTHING_NULL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NOTHING_NULL").is_some_and(|v| v == "1"))
+}
+
+/// The dimension of the view the stand-in gets in the place of `view` (4: a
+/// 2D texture's, 5: an array's); any other number: none, a null view. A
+/// view of nothing has none with `nothing_null` ([`nothing_null`]).
+fn neutral_dimension(view: &View, nothing_null: bool) -> u32 {
+    match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if nothing_null && desc[10] == 0 && desc[11] == 0 { 0 } else { desc[1] }
+        }
+        _ => 0,
+    }
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
-    };
+    let dimension = neutral_dimension(view, nothing_null());
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1608,6 +1651,178 @@ fn not_taken(site: usize) {
 pub(crate) fn queue_host_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OBJECT_TEXTURES`: whether the pass over textures picked by index
+/// makes the host copy of a texture object the host renders to or writes
+/// whose view it finds in a slot ([`object_textures`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectTextures {
+    /// It does not, as before: such a texture is made when a list first
+    /// names it.
+    Off,
+    /// Of every such slot the pass looks at (`=1`).
+    All,
+    /// Only of slots a shader read by an index it worked out while they
+    /// showed the stand-in (`=sampled`; needs `VICTORY_SAMPLED_MARKS=1`,
+    /// and turns [`sampled_first`] on).
+    Sampled,
+}
+
+/// [`ObjectTextures`] of the variable's value.
+fn object_textures_of(value: Option<&str>) -> ObjectTextures {
+    match value.map(str::trim) {
+        None | Some("" | "0") => ObjectTextures::Off,
+        Some("sampled") => ObjectTextures::Sampled,
+        Some(_) => ObjectTextures::All,
+    }
+}
+
+/// `VICTORY_OBJECT_TEXTURES` (off by default).
+///
+/// A title texture gets its host copy when something first uses it: a list
+/// that names it (binds it as a target, clears, copies or transitions it),
+/// a draw that reads a view of it through a table, or more than 64 slots
+/// written with views of it (`super::wait_for`). A slot written with a view
+/// of a texture that has none shows the grey stand-in until then. A
+/// translated shader reads the view heap by an index it works out
+/// (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`): such a read is no use in that
+/// sense, nothing sees it. So a texture the host writes that is only ever
+/// taken from the heap by index never gets a host copy, and its slots show
+/// the stand-in for the run: session O's counts had 2,600 to 2,750 slots of
+/// texture objects waiting, as old as the run. (Small textures written
+/// through unordered access alone are made with their views already,
+/// `crate::resource::made_with_its_view`; textures the title fills are
+/// the pass's to make already.) Which of them a shader reads only the marks
+/// say (`VICTORY_SAMPLED_MARKS=1`); the census of `super::census` counts
+/// them by kind, with their bytes.
+///
+/// On, the pass makes the host copy when it looks at such a slot, as it
+/// makes a placed texture's: in the pass's order, within its time, at most
+/// [`OBJECTS_A_PASS`] a pass, and only while the card has room (held back
+/// as a placed texture is otherwise). The slots of the texture are made
+/// before the next submission (`super::make_waiting`). What it costs: the
+/// card's memory for every such texture some slot holds a view of, used or
+/// not (`=sampled`: only those a shader read), which lazy host copies were
+/// made to save on a card that fills.
+pub(crate) fn object_textures() -> ObjectTextures {
+    #[cfg(test)]
+    if let Some(mode) = TEST_OBJECT_TEXTURES.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<ObjectTextures> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| object_textures_of(std::env::var("VICTORY_OBJECT_TEXTURES").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`object_textures`], for its thread only.
+    static TEST_OBJECT_TEXTURES: std::cell::Cell<Option<ObjectTextures>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most host copies of texture objects a pass makes ([`object_textures`]).
+pub(crate) const OBJECTS_A_PASS: u32 = 16;
+
+/// What the pass over textures picked by index does with a slot's view of a
+/// texture object the host renders to or writes ([`object_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectStep {
+    /// Nothing to bring up to date: the slot leaves the queue, as before.
+    Nothing,
+    /// Its host copy is made now.
+    Make,
+    /// The card has no room: the slot is held back until it has.
+    Hold,
+    /// The pass has made its share: the slot stays due for the next.
+    Wait,
+}
+
+/// [`ObjectStep`] of a slot: `waits`, whether its texture waits for a host
+/// copy (`crate::resource::host_waits`); `sampled`, whether a shader read
+/// the slot by index while it showed the stand-in (asked only where it
+/// matters); `room`, whether the card has room; `made`, the host copies
+/// this pass has made so.
+pub(crate) fn object_step(mode: ObjectTextures, waits: bool, sampled: impl FnOnce() -> bool, room: bool, made: u32) -> ObjectStep {
+    match mode {
+        ObjectTextures::Off => return ObjectStep::Nothing,
+        _ if !waits => return ObjectStep::Nothing,
+        ObjectTextures::Sampled if !sampled() => return ObjectStep::Nothing,
+        _ => {}
+    }
+    if !room {
+        ObjectStep::Hold
+    } else if made >= OBJECTS_A_PASS {
+        ObjectStep::Wait
+    } else {
+        ObjectStep::Make
+    }
+}
+
+/// Since the start: host copies of texture objects the pass made
+/// ([`object_textures`]), tries the host refused, and slots held back for
+/// want of room.
+pub(crate) static OBJECTS_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a slot a shader read by an index it worked out while it showed
+/// the grey stand-in is queued as one written now, which the next pass over
+/// textures picked by index takes first (`VICTORY_SAMPLED_FIRST=1`, or
+/// `VICTORY_OBJECT_TEXTURES=sampled`; either needs `VICTORY_SAMPLED_MARKS=1`,
+/// off by default).
+///
+/// The pass serves the slots due the newest write first and the oldest
+/// next, in turns ([`TextureQueue::due`]), and looks again at a slot whose
+/// memory was away after 1, 2, 4, ... frames, at most about four seconds:
+/// it cannot know which slots a draw reads. The marks know
+/// (`crate::sampled`: a bit a slot, set by the shaders that read it, taken
+/// an eighth of the heap a frame). On, a marked slot that shows the
+/// stand-in because it waits, its memory was away or the card had no room
+/// is written into the queue anew: the newest write, so the next pass takes
+/// it before the backlog, and a slot whose memory has arrived since is not
+/// left for the rest of its wait. A slot read every frame is queued so once
+/// each sweep of the marks (every eighth frame) for as long as it shows the
+/// stand-in.
+pub(crate) fn sampled_first() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SAMPLED_FIRST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        victory_shader::emit::sampled_marks_on()
+            && (std::env::var_os("VICTORY_SAMPLED_FIRST").is_some_and(|v| v == "1")
+                || object_textures() == ObjectTextures::Sampled)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`sampled_first`], for its thread only.
+    static TEST_SAMPLED_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the start: slots queued anew as a shader read them while they
+/// showed the stand-in ([`sampled_first`]).
+pub(crate) static SAMPLED_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With the frame line: what [`object_textures`] and [`sampled_first`] have
+/// done since the start, while either is on and it has grown.
+pub(crate) fn object_textures_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if object_textures() == ObjectTextures::Off && !sampled_first() {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let [made, refused, held] = OBJECTS_MADE.each_ref().map(|n| n.load(Relaxed));
+    let first = SAMPLED_FIRST.load(Relaxed);
+    let all = made + refused + held + first;
+    if SAID.swap(all, Relaxed) == all {
+        return;
+    }
+    tracing::info!(
+        "texture objects the pass made host copies of (VICTORY_OBJECT_TEXTURES), since the start: {made} made, {refused} the \
+         host refused, {held} looks held back for want of room on the card; slots queued first as shaders read them while they \
+         showed the stand-in (VICTORY_SAMPLED_FIRST): {first}"
+    );
 }
 
 /// Records of textures the host writes left out of the queue
@@ -3049,6 +3264,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            sampled: Slots::new(if sampler || !sampled_first() { 0 } else { count as usize }),
             notice_cursor: std::sync::atomic::AtomicU64::new(NOTICES.lock().unwrap_or_else(|e| e.into_inner()).latest),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -4211,6 +4427,46 @@ impl HostHeap {
         self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
     }
 
+    /// Shaders read the title slots `slots` by an index they worked out
+    /// (their marks were taken, `crate::sampled`): those that show the grey
+    /// stand-in are counted (`crate::standin::Slots::picked`), and with
+    /// [`sampled_first`] those of them a look of the pass may help are
+    /// queued as written now and remembered as read
+    /// ([`HostHeap::texture_slot_sampled`]). A load a slot that shows none.
+    pub(crate) fn slots_sampled(&self, slots: &[u32]) {
+        if self.sampler {
+            return;
+        }
+        let first = sampled_first();
+        let mut again = Vec::new();
+        for &index in slots {
+            if index < self.count && self.standin.picked(index) && first {
+                self.sampled.put(index);
+                again.push(index);
+            }
+        }
+        if again.is_empty() {
+            return;
+        }
+        SAMPLED_FIRST.fetch_add(again.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let frame = crate::frame::current();
+        let mut textures = self.queue(super::queue_site::WRITE);
+        for index in again {
+            textures.written(index, frame, 0, false);
+        }
+        drop(textures);
+        // (As a write that waits for a pass: one is asked for.)
+        AT_ONCE.written();
+    }
+
+    /// Whether a shader read title slot `index` by an index it worked out
+    /// while it showed the stand-in, since the slot was last written
+    /// ([`HostHeap::slots_sampled`]; never without [`sampled_first`]).
+    pub(crate) fn texture_slot_sampled(&self, index: u32) -> bool {
+        let bit = 1u64 << (index % 64);
+        self.sampled.0.get(index as usize / 64).is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
@@ -4270,7 +4526,16 @@ impl HostHeap {
     /// held here; one made from another record meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
         for (slot, key) in stale {
-            if slot == index || key == 0 {
+            if slot == index {
+                continue;
+            }
+            if key == 0 {
+                // (Not made: nothing to unmake. A load, and its lock only
+                // if it shows the stand-in.)
+                if self.standin.shows(slot) {
+                    let _made = self.made.lock(slot);
+                    self.stale_unmade(slot);
+                }
                 continue;
             }
             let _made = self.made.lock(slot);
@@ -4278,6 +4543,47 @@ impl HostHeap {
                 self.unmake(slot, crate::standin::Why::Stale);
             }
         }
+    }
+
+    /// A slot [`HostHeap::note_buffer`] found stale while it was not made
+    /// (it waited for the pass over textures picked by index, which has
+    /// been told to forget it): if it shows the grey stand-in, the frame
+    /// log counts it as stale from here on (`crate::standin::Slots::stale`).
+    /// Under its lock ([`Made`]). What the slot shows does not change.
+    ///
+    /// It was counted on as one that waits ("queued", or the cause the pass
+    /// last told of it) for as long as the title left the slot alone: a
+    /// view of memory that holds another texture now is not made, and
+    /// nothing looked at the slot again. Session O's counts had 1,400 to
+    /// 1,900 slots "queued" for minutes.
+    ///
+    /// Not a slot written again since (the queue holds it once more, or it
+    /// is made).
+    fn stale_unmade(&self, slot: u32) {
+        if !self.standin.shows(slot) || self.made.get(slot) != Some(0) {
+            return;
+        }
+        let queued = match self.queued(slot) {
+            Some(queued) => queued,
+            None => self.queue(super::queue_site::STALE).entry(slot).is_some(),
+        };
+        if !queued {
+            self.standin.stale(slot, crate::host::coarse_ms);
+        }
+    }
+
+    /// The title slots that show the grey stand-in at `now` (ms), each with
+    /// whether the queue of textures picked by index holds it (`Some(true)`:
+    /// due at `frame`): for the census (`super::census`). One take of the
+    /// queue's lock.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn standin_showing(&self, now: u64, frame: u64) -> Vec<(crate::standin::Shown, Option<bool>)> {
+        let shown = self.standin.showing(now);
+        if shown.is_empty() {
+            return Vec::new();
+        }
+        let textures = self.queue(super::queue_site::OTHER);
+        shown.into_iter().map(|s| (s, textures.entry(s.index).map(|e| e.due <= frame))).collect()
     }
 
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a
@@ -4302,6 +4608,11 @@ impl HostHeap {
             let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
             if stamp.load(std::sync::atomic::Ordering::Relaxed) != now | TABLED_READ {
                 self.standin.read(index, crate::host::coarse_ms);
+                // (Of a view the host refused: which, for the log's line.)
+                #[cfg(feature = "diagnostics")]
+                if let Some(note) = self.standin.refused_note(index) {
+                    super::census::read_refused(false, note);
+                }
             }
         }
         self.tabled_in(index, true, frame);
@@ -4522,10 +4833,14 @@ impl HostHeap {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // A texture the host renders to or writes: nothing for the
                 // pass to bring up to date ([`queue_host_textures`]).
-                queue_host_textures() || crate::resource::title_fills(*r as crate::object::This) || {
-                    host_texture_left_out();
-                    false
-                }
+                // (Or one the pass is to make: [`object_textures`].)
+                queue_host_textures()
+                    || object_textures() != ObjectTextures::Off
+                    || crate::resource::title_fills(*r as crate::object::This)
+                    || {
+                        host_texture_left_out();
+                        false
+                    }
             }
             _ => false,
         };
@@ -4674,6 +4989,15 @@ impl HostHeap {
         } else {
             None
         };
+        // (A draw's own copy of a table entry the host refused, shown the
+        // grey stand-in: no count of title slots has it. Each making, not
+        // each frame: the same record made again by another draw counts
+        // again.)
+        #[cfg(feature = "diagnostics")]
+        if stand_in.is_some() {
+            let (of_view, of_texture) = super::census::formats(view);
+            super::census::read_refused(true, super::census::refusal_note(of_view, of_texture));
+        }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.keep(index, kept.flatten().or(stand_in));
@@ -5257,6 +5581,11 @@ impl HostHeap {
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
             let stale = self.note_buffer_inner(index, Some(&view), for_draw, batch);
+            // (Another record: what a shader read of the old one says
+            // nothing of it. Empty without [`sampled_first`].)
+            if !for_draw && !self.sampled.0.is_empty() {
+                self.sampled.remove(index);
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -5367,11 +5696,17 @@ impl HostHeap {
                 Some(stand_in) => self.keep_standin(index, Some(stand_in), why),
                 None => self.keep(index, kept.flatten()),
             }
-            // (A texture object that waits for its host copy, not a placed
-            // texture that waits for the pass.)
+            // (A texture object that waits for its host copy, or a placed
+            // texture that waits for the pass: said of either, for a slot
+            // that waited as the other and shows the stand-in still. Of a
+            // view the host refused: why, and its formats.)
             #[cfg(feature = "diagnostics")]
-            if waiting.is_some() {
-                self.standin.cause(index, crate::standin::Cause::Object);
+            if later {
+                use crate::standin::Cause;
+                self.standin.cause(index, if waiting.is_some() { Cause::Object } else { Cause::Queued });
+            } else if self.standin.shows(index) {
+                let (of_view, of_texture) = super::census::formats(&view);
+                self.standin.note(index, super::census::refusal_note(of_view, of_texture));
             }
             self.note_cast_serial(index, cast_serial);
             // (Not quick while it may read its source in place: the source
@@ -5405,7 +5740,12 @@ impl HostHeap {
             self.twin_made(index, made && twinned(&view));
             match stand_in {
                 Some(stand_in) => {
-                    self.keep_standin(index, Some(stand_in), crate::standin::Why::Refused)
+                    self.keep_standin(index, Some(stand_in), crate::standin::Why::Refused);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (of_view, of_texture) = super::census::formats(&view);
+                        self.standin.note(index, super::census::refusal_note(of_view, of_texture));
+                    }
                 }
                 None => self.keep(index, kept.flatten()),
             }
@@ -6231,6 +6571,8 @@ fn fits(
             flags = d.Flags.0,
             "view the host does not allow"
         );
+        #[cfg(feature = "diagnostics")]
+        super::census::refused(super::census::Refusal::NotAllowed);
         return false;
     }
     // Every family has more than one format, its typeless one first.
@@ -6245,6 +6587,10 @@ fn fits(
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
+        #[cfg(feature = "diagnostics")]
+        if typeless {
+            super::census::refused(super::census::Refusal::Typeless);
+        }
         return !typeless;
     }
     // A texture made castable to R9G9B9E5 read through that format
@@ -6262,6 +6608,8 @@ fn fits(
     }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
+        #[cfg(feature = "diagnostics")]
+        super::census::refused(super::census::Refusal::OtherFamily);
         return false;
     }
     if let Some(format) = format
@@ -6371,6 +6719,9 @@ fn make_twinned_info(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> (Option<Kept>, Option<u64>) {
+    // (For the census of slots that show the stand-in: nothing refused yet.)
+    #[cfg(feature = "diagnostics")]
+    super::census::making();
     if !crate::texture::alias_cast() {
         return (make_twinned(view, at, twin), None);
     }
@@ -6609,6 +6960,8 @@ fn make_twinned(
             {
                 buffer_srv(data as u64, len, srv_desc(desc), at, twin)
             } else {
+                #[cfg(feature = "diagnostics")]
+                super::census::refused(crate::resource::why_no_host_copy(resource));
                 None
             }
         }
@@ -6712,6 +7065,12 @@ fn make_twinned(
                         );
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                super::census::refused(if at == 0 {
+                    super::census::Refusal::Nothing
+                } else {
+                    super::census::Refusal::NoTexture
+                });
                 return None;
             }
             // The resource description's width, after the alignment.
@@ -7513,6 +7872,37 @@ mod tests {
         assert_eq!(heap.kept_in(2), None);
     }
 
+    /// A slot found stale while it waited (not made) is counted as stale
+    /// once the queue has forgotten it, and goes on showing the stand-in;
+    /// not one the queue holds (written again since), nor one that shows
+    /// the stand-in until an upload has run. (A D3D12 device: Windows CI.)
+    #[test]
+    fn a_view_stale_while_its_slot_waited_is_counted_stale() {
+        use crate::standin::Why;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let view = View::Shader(0, Some([98, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        let grey = neutral_for(&view, heap.at(2));
+        heap.keep_standin(2, grey.clone(), Why::Waits);
+        heap.texture_slot_sampled_again(2);
+        // Queued (again): one the pass will look at.
+        heap.unmake_stale(5, vec![(2, 0)]);
+        assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Waits));
+        heap.queue(crate::descriptor::queue_site::OTHER).remove(2);
+        let since = heap.standin.of(2).unwrap().1;
+        heap.unmake_stale(5, vec![(2, 0), (4, 0), (5, 0)]);
+        assert_eq!(heap.standin.of(2), Some((Why::Stale, since)));
+        assert_eq!((heap.standin.of(4), heap.standin.of(5)), (None, None));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(heap.standin.cause_now(2), Some("stale"));
+        use windows::core::Interface;
+        assert_eq!(heap.kept_in(2).map(|t| t.as_raw()), grey.as_ref().map(Interface::as_raw), "shown as before");
+        heap.keep_standin(3, grey, Why::Upload);
+        heap.unmake_stale(5, vec![(3, 0)]);
+        assert_eq!(heap.standin.of(3).map(|s| s.0), Some(Why::Upload));
+    }
+
     /// `texture_slot_read` does what `texture_slot_tabled` does of a read:
     /// the same stamps, and the same slots left in the queue, over a seeded
     /// run of writes and reads. (A D3D12 device: Windows CI.)
@@ -7538,6 +7928,177 @@ mod tests {
             assert_eq!(a.queued(index), b.queued(index), "step {step}");
         }
         assert_eq!(a.texture_slots_due(u64::MAX, 64).0, b.texture_slots_due(u64::MAX, 64).0);
+    }
+
+    /// `VICTORY_OBJECT_TEXTURES` as its value says: off unless set, every
+    /// slot for any other value but `sampled`.
+    #[test]
+    fn the_object_textures_switch_reads_its_value() {
+        use ObjectTextures::{All, Off, Sampled};
+        for (value, mode) in [
+            (None, Off),
+            (Some(""), Off),
+            (Some("0"), Off),
+            (Some(" 0 "), Off),
+            (Some("1"), All),
+            (Some("all"), All),
+            (Some("sampled"), Sampled),
+            (Some(" sampled\n"), Sampled),
+        ] {
+            assert_eq!(object_textures_of(value), mode, "{value:?}");
+        }
+    }
+
+    /// What the pass does with a view of a texture object the host writes:
+    /// with the switch off, nothing, as before, whatever else is so (and
+    /// the marks are not asked); on, nothing of a texture that does not
+    /// wait; of one that waits a host copy while the card has room, up to
+    /// the pass's share, then left due; held back without room. `sampled`:
+    /// the same of slots a shader read, nothing of the others.
+    #[test]
+    fn the_pass_makes_a_waiting_object_only_when_asked() {
+        use ObjectStep::{Hold, Make, Nothing, Wait};
+        use ObjectTextures::{All, Off, Sampled};
+        for waits in [false, true] {
+            for room in [false, true] {
+                for made in [0, 1, OBJECTS_A_PASS - 1, OBJECTS_A_PASS, OBJECTS_A_PASS + 1, u32::MAX] {
+                    // As before: the slot has nothing to bring up to date.
+                    assert_eq!(object_step(Off, waits, || unreachable!("off: not asked"), room, made), Nothing);
+                    let want = match (waits, room) {
+                        (false, _) => Nothing,
+                        (true, false) => Hold,
+                        (true, true) if made >= OBJECTS_A_PASS => Wait,
+                        (true, true) => Make,
+                    };
+                    assert_eq!(object_step(All, waits, || unreachable!("all: not asked"), room, made), want);
+                    assert_eq!(object_step(Sampled, waits, || true, room, made), want);
+                    if waits {
+                        assert_eq!(object_step(Sampled, waits, || false, room, made), Nothing);
+                    } else {
+                        assert_eq!(object_step(Sampled, waits, || unreachable!("does not wait: not asked"), room, made), Nothing);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks of slots that show the stand-in: counted; with
+    /// `VICTORY_SAMPLED_FIRST` the ones a look may help are queued as the
+    /// newest writes (the next pass's first slots) and remembered as read
+    /// until written again; without it the queue is as it was. (A D3D12
+    /// device: Windows CI.)
+    #[test]
+    fn a_marked_slot_that_shows_the_stand_in_is_looked_at_first() {
+        use crate::standin::Why;
+        let make = || {
+            let heap = HostHeap::new(false, 16)?;
+            let view = View::Shader(0, Some([98, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+            for (index, why) in [(2, Why::Waits), (3, Why::Away), (4, Why::Refused), (5, Why::Room)] {
+                let grey = neutral_for(&view, heap.at(index));
+                heap.keep_standin(index, grey, why);
+            }
+            // A backlog: slots 8 to 15 written, 2 and 3 before them.
+            for index in [2, 3, 8, 9, 10, 11, 12, 13, 14, 15] {
+                heap.queue_texture(index, true, false, 1);
+            }
+            Some(heap)
+        };
+        TEST_SAMPLED_FIRST.set(Some(false));
+        let off = make();
+        TEST_SAMPLED_FIRST.set(Some(true));
+        let on = make();
+        let (Some(off), Some(on)) = (off, on) else {
+            TEST_SAMPLED_FIRST.set(None);
+            return; // no host GPU
+        };
+        let order = |heap: &HostHeap| heap.texture_slots_due(u64::MAX, 16).0.iter().map(|s| s.0).collect::<Vec<_>>();
+        let before = order(&off);
+        TEST_SAMPLED_FIRST.set(Some(false));
+        off.slots_sampled(&[3, 4, 5, 6, 99]);
+        assert_eq!(order(&off), before, "off: the queue as it was");
+        assert!(!off.texture_slot_sampled(3));
+        TEST_SAMPLED_FIRST.set(Some(true));
+        on.slots_sampled(&[3, 4, 5, 6, 99]);
+        TEST_SAMPLED_FIRST.set(None);
+        // Slots 3 (away) and 5 (no room) are the newest writes now; 4 (refused), 6 (no stand-in) and 99 are not queued.
+        let after = order(&on);
+        assert_eq!(after[0], 5);
+        assert_eq!(after[2], 3);
+        assert!(!after.contains(&4) && !after.contains(&6) && after.len() == before.len() + 1);
+        assert_eq!([3, 4, 5, 6].map(|i| on.texture_slot_sampled(i)), [true, false, true, false]);
+    }
+
+    /// Which views the stand-in takes the place of: with
+    /// `VICTORY_NOTHING_NULL` off, the ones it took before (`before`: the
+    /// rule as it stood); on, the same but for placed texture views at
+    /// address 0, which get none. Over every kind of view, dimension and a
+    /// seeded set of addresses.
+    #[test]
+    fn a_view_of_nothing_has_no_stand_in_when_asked() {
+        let before = |view: &View| match view {
+            View::Shader(_, Some(desc)) => desc[1],
+            View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+            _ => 0,
+        };
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let (mut nothing, mut changed) = (0, 0);
+        for _ in 0..20_000 {
+            let dimension = next(12) as u32;
+            let address = match next(4) {
+                0 => 0,
+                1 => next(1 << 32),
+                2 => next(1 << 16) << 32,
+                _ => next(1 << 48),
+            };
+            let mut desc = [0u32; 16];
+            desc[1] = dimension;
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            let mut resource = [0u32; 14];
+            resource[0] = 1 + next(4) as u32;
+            let view = match next(6) {
+                0 => View::Shader(next(3) as usize, Some(desc[..10].try_into().unwrap())),
+                1 => View::Shader(1, None),
+                2 => View::Placed(true, resource, desc),
+                3 => View::Constant(address, 256),
+                _ => View::Placed(false, resource, desc),
+            };
+            assert_eq!(neutral_dimension(&view, false), before(&view), "{view:?}");
+            let of_nothing = matches!(&view, View::Placed(false, r, _) if r[0] != 1) && address == 0;
+            nothing += u32::from(of_nothing);
+            let with = neutral_dimension(&view, true);
+            assert_eq!(with, if of_nothing { 0 } else { before(&view) }, "{view:?}");
+            changed += u32::from(with != before(&view));
+        }
+        // (A view of nothing whose dimension is 0 has none either way.)
+        assert!(nothing > 1_000 && changed > 1_000 && changed <= nothing, "{nothing} {changed}");
+    }
+
+    /// With `VICTORY_NOTHING_NULL=1` a placed 2D texture view at address 0
+    /// gets a null view, and one at an address the stand-in as before. (A
+    /// D3D12 device: Windows CI.)
+    #[test]
+    fn a_view_of_nothing_is_null_when_asked() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[5]) = (98, 4, 5768, 1);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x10001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(neutral_for(&view(0), heap.at(0)).is_some());
+        TEST_NOTHING_NULL.set(Some(true));
+        let (nothing, something) = (neutral_for(&view(0), heap.at(1)), neutral_for(&view(0x10000), heap.at(2)));
+        TEST_NOTHING_NULL.set(None);
+        assert!(nothing.is_none() && something.is_some());
+        assert!(device_removed().is_none());
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.

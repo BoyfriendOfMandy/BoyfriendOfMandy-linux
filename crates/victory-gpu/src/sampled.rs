@@ -154,6 +154,11 @@ fn take(m: &Marks, frame: u64) {
     let from = (COUNTS[0].load(Relaxed) as usize % PARTS) * part;
     let watched = !EVICTED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     let mut again = Vec::new();
+    // The marked slots, while any slot shows the grey stand-in: those that
+    // show it are counted, and with `VICTORY_SAMPLED_FIRST=1` looked at
+    // first by the next texture pass (`crate::descriptor::sampled_standin`).
+    let standin = crate::standin::COUNTS.any_showing();
+    let mut marked = Vec::new();
     for w in (from..from + part).step_by(4) {
         // SAFETY: inside the mapping (above), 16-byte aligned (a buffer
         // starts on 64 KiB); the card may be writing it.
@@ -174,6 +179,9 @@ fn take(m: &Marks, frame: u64) {
                 if watched {
                     again.push(slot as u32);
                 }
+                if standin {
+                    marked.push(slot as u32);
+                }
                 bits &= bits - 1;
             }
         }
@@ -189,6 +197,9 @@ fn take(m: &Marks, frame: u64) {
                 AGAIN[1].fetch_add(1, Relaxed);
             }
         }
+    }
+    if !marked.is_empty() {
+        crate::descriptor::sampled_standin(&marked);
     }
     let takes = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let sweep = COUNTS[1].fetch_add(n, Relaxed) + n;

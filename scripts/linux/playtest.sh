@@ -67,6 +67,14 @@
 #             off by default
 #   pageslots DirectStorage writes make the texture slots under them due again:
 #             stand-in assets and textures that stay stale (the picture)
+#   nothingnull texture views the title places at address 0 read zeros, not the grey
+#             stand-in: white or grey surfaces that never get a texture (the picture)
+#   objects   the texture pass makes targets, depth and unordered-access textures
+#             whose views sit in the heap: white surfaces, and the card memory
+#   sampledmarks, sampledfirst: shaders mark the slots they read by index (the
+#             report says which stand-ins draws read), and with sampledfirst such
+#             a slot is looked at first and a texture object behind it made;
+#             sampledfirst is compared with sampledmarks, which run first
 #   pool0     every texture an allocation of its own, none cut from a block: do
 #             miscoloured or garbled textures go away without the pool (the picture)
 #   alias1    short-lived targets sharing pages, the layer's default on a card of
@@ -180,6 +188,10 @@ texatonce0|VICTORY_TEXTURES_AT_ONCE=0|no|slots written after the frame texture p
 abheap|VICTORY_AB=10,VICTORY_SWEEP_FIRST,VICTORY_TEXTURES_AT_ONCE|no|inside one run, the two heap timing fixes on and off every 10 s: what they cost the processor (most of all on a six-core one): stay 5 minutes in the world; the A/B turns lines of the report
 cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set; session G: 1.1 percent more fps, within the noise, left off for the card memory a 16 GB card lacks): fps, card memory
 pool0|VICTORY_TEXTURE_POOL=0|no|every texture the title fills an allocation of its own again, none cut from a 64 MiB block (pool.rs; a piece used again holds what the texture before it left there until every level of the new one is uploaded, an allocation of its own starts empty): do miscoloured or garbled textures, or a face with the lettering of another texture, go away against base at the same spot; slower while the world loads (an allocation a texture), so judge the picture, not the fps; the report stand-ins by cause line
+nothingnull|VICTORY_NOTHING_NULL=1|no|texture views the title places at address 0 (views of nothing: no texture can come for them) read zeros, not the grey stand-in with alpha 0.5 they get for the whole run by default (descriptor/host.rs nothing_null; the refused slots of the stand-ins lines): white or grey trees, faces and bridges and the pink and green distant stand-ins against base at the same spot, and anything that turns black; the report stand-ins lines
+objects|VICTORY_OBJECT_TEXTURES=1|no|the texture pass makes the host copy of a target, depth or unordered-access texture whose view it finds in a heap slot, at most 16 a pass and only with room on the card (descriptor/host.rs object_textures; by default such a texture is made when a list first names it, and one a shader only picks from the heap by index never is: the object slots of the stand-ins by cause line): white surfaces against base; the card memory (frames.py windows: vram_used_mb), since every such texture is made, read or not; the report texture objects lines
+sampledmarks|VICTORY_SAMPLED_MARKS=1|no|shaders mark the slots they read textures through by an index they work out (sampled.rs): the report line the grey stand-in, picked by index says which stand-ins draws read that way; fps is what the marks cost, the run sampledfirst is judged against; shaders translated again
+sampledfirst|VICTORY_SAMPLED_MARKS=1 VICTORY_SAMPLED_FIRST=1 VICTORY_OBJECT_TEXTURES=sampled|no|a slot shaders read while it shows the stand-in is looked at first by the next texture pass, and a texture object behind it gets its host copy (those only: objects makes every one): walls whose textures come late, white faces and trees against sampledmarks, run before it (shaders as sampledmarks translated them); the report picked by index and texture objects lines|sampledmarks
 pageslots|VICTORY_PAGE_WRITES=1|no|a DirectStorage write also makes the placed textures picked by index under it due again, not only the guarded blocks (watch.rs page_writes, bits 1 and 2; by default a texture slot is checked again only 4, 12, 40, 120 and 400 frames after its upload): grey stand-in assets, missing walls, a cutscene outfit that comes and goes; the report texture queue lines, since bit 2 once flooded the queue
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks
 hostfloat0|VICTORY_HOST_FLOAT=0|no|max, min, med3 and the legacy multiply in the console form again, as before session H (play.sh writes them as plain host operations on NVIDIA: +8.1 and +6.4 percent on its second start): its first start, translating again

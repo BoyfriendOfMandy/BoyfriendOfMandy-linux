@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod census;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -1799,6 +1801,22 @@ pub(crate) fn sampled_again(at: usize, index: u32) {
     // SAFETY: a registered heap, live while the lock is held.
     if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
         host.texture_slot_sampled_again(index);
+    }
+}
+
+/// Shaders read the title slots `slots` by an index they worked out since
+/// their marks were last taken (`crate::sampled`), while some slot showed
+/// the grey stand-in: told to every view heap
+/// ([`host::HostHeap::slots_sampled`]).
+#[cfg(windows)]
+pub(crate) fn sampled_standin(slots: &[u32]) {
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.slots_sampled(slots);
+        }
     }
 }
 

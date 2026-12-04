@@ -1,3 +1,87 @@
+# The three big causes of the stand-in: what the code says (2026-12-04, after session O)
+
+Session O's counts at the end of each run: `object` 2,626 to 2,736 slots as old as the run, `queued` 1,426 to
+1,901 slots 105 to 250 s old, `refused` 901 to 1,045 as old as the run. No default changes here; what changes
+the picture is behind a switch with a playtest run.
+
+**What draws read, and what the count of it misses.** In all ten in-world runs of session O "the grey stand-in"
+line reads 3.7 slots a frame through tables, every one of them `refused`; none that waits. That count is made in
+one place: a table entry a draw reads from the title's own slots. It does not count
+- a read by an index the shader works out (the directly indexed heap, and table entries picked by a root
+  constant): nothing on the processor sees those;
+- a table made afresh for the draw (every table that holds a constant buffer, or needs a snapshot): the draw
+  reads its own copy, and a refused entry there shows the stand-in in a slot no count has.
+So the zeros say that tables read from the title's slots show no waiting stand-in. They do not say that no draw
+reads the `object` and `queued` slots. The marks do (`sampledmarks`: "picked by index"), and a diagnostics build
+now logs the refused views draws read, in the title's slots and in their own copies, by reason and format
+("stand-ins of refused views that draws read through tables").
+
+**Refused: every path.** A slot shows the stand-in as refused when the host view of a 2D texture or array view
+cannot be made:
+1. a placed texture view at address 0 (a view of nothing: there is no texture);
+2. a placed texture view for whose memory the layer could make no title texture;
+3. the texture's host copy was refused for want of card memory (tried again 500 ms later, when asked for);
+4. the host copy was refused for good (any other failure of making it: the log has "no host texture" with the
+   description each time);
+5. the host allows no shader view of the host copy (made without shader access, or a typed depth format);
+6. a view without a format of a typeless host copy;
+7. a view in a format of another family than the host copy's.
+No format is mapped anew here: the code names no format that fails, only the paths. 5 to 7 log once each
+("view the host does not allow", "view format of another family"), which a run's log may already hold. The new
+lines give the reason and both formats for the slots that show it and for the ones draws read; a mapping is the
+next change once they name one.
+
+**Late textures that are not the stand-in.** A slot can show its own texture and still be wrong for a while:
+a host copy shown before its upload has run (a list sent ahead of the pass's), a texture uploaded before the
+title filled its memory (looked at again 4, 12, 40, 120 and 400 frames later), a texture streaming in shown
+from its small levels, and levels on demand without tiles. None of these is counted as a stand-in. Walls whose
+textures arrive late fit these as well as they fit the stand-in.
+
+**What a "first use" is.** A title texture gets its host copy when a list names it (binds, clears, copies or
+transitions it), when a draw reads a view of it through a table, or when more than 64 slots hold views of it. A
+shader that takes a view from the heap by an index it works out is none of these: nothing sees that read. A
+texture the host writes (target, depth, unordered access) that shaders only ever pick by index never gets a host
+copy. Textures the title fills are the texture pass's to make already, and small unordered-access textures are
+made with their views already.
+
+**Why the counts could not be trusted.** Three bugs in the counting, fixed for every build:
+- A slot whose view went stale while it waited was taken out of the texture queue and went on counting as
+  `queued` (or `unmapped`, or whatever the pass last said) until the title wrote the slot again. The memory of
+  streamed textures is used again all the time, so these add up. They count as `stale` now. This is the one
+  path the code shows that leaves a waiting slot with no pass to look at it; every outcome of the pass itself
+  either makes the slot or tells its cause.
+- A slot kept `object` after it was written with a placed texture's view.
+- The 536870911 ms age: the count's clock was read before the walk over the slots, and a slot given the
+  stand-in a millisecond later had an age of minus one millisecond in 29 bits. Not a sentinel.
+
+**What the next run's report says** (a diagnostics build; `docs/reverse-engineering.md`, "Stand-ins by cause"):
+"stand-ins by what their slots hold" splits each cause into dead records, slots no pass will look at, and slots
+that wait for something; "stand-ins of views the host refused" names reasons and formats; "texture objects that
+wait for a first use" says how many textures the object slots are and what making them would take.
+
+**Views of nothing.** The title writes texture views at address 0. The host makes no view of them, and since
+the stand-in exists they show grey with alpha 0.5 for the run, in the title's slot and in a draw's own table.
+The code suggests these are most of `refused`; the report will say. `VICTORY_NOTHING_NULL=1` gives them a null
+view (zeros).
+
+**Runs** (same save and spot; each against base and base2, the picture first; `nothingnull` first of all, since
+refused views are the only stand-ins the count has draws reading):
+
+| Run | Switch | Look for |
+|---|---|---|
+| `nothingnull` | `VICTORY_NOTHING_NULL=1` | white or grey trees, faces, bridges, the pink and green distant stand-ins; anything that turns black |
+| `objects` | `VICTORY_OBJECT_TEXTURES=1` | white surfaces; card memory (every such texture is made, read or not) |
+| `sampledmarks` | `VICTORY_SAMPLED_MARKS=1` | the report's "picked by index" line: which stand-ins draws read; its fps is what the marks cost |
+| `sampledfirst` | marks, `VICTORY_SAMPLED_FIRST=1`, `VICTORY_OBJECT_TEXTURES=sampled` | late walls, white faces and trees, against `sampledmarks` |
+
+- If "picked by index" is near zero in `sampledmarks`, draws do not read the slots that show the stand-in by
+  index, and what is seen white comes through tables ("the grey stand-in" line) or is not the stand-in at all.
+- If `object` slots are mostly "no view record", they are dead and nothing is to fix there.
+- If `queued` stays high and is "in the queue and due", the pass is the limit after all: then its order and
+  its 4096 slots a pass are the next thing to change.
+
+---
+
 # Stand-ins by cause, and the pool's warning (2026-12-04)
 
 For the white and grey stand-ins, the models that sharpen late and the miscoloured or garbled textures that the

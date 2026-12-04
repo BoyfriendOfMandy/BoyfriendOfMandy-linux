@@ -101,6 +101,30 @@ STANDIN_CAUSE_COLUMNS = (
     tuple(f"standin_cause_{cause}" for cause in STANDIN_CAUSES)
     + tuple(f"standin_cause_{cause}_ms" for cause in STANDIN_CAUSES)
 )
+# The log's lines on the slots that show the grey stand-in, each as the layer begins it and as the report says
+# it: what such slots hold now, the views the host refused, and the texture objects that wait for a first use
+# (descriptor/census.rs, a diagnostics build's, once a window); what the shaders' marks found (standin.rs, with
+# VICTORY_SAMPLED_MARKS=1); and what VICTORY_OBJECT_TEXTURES and VICTORY_SAMPLED_FIRST did (descriptor/host.rs).
+STANDIN_LOG_LINES = (
+    ("stand-ins by what their slots hold now: ", "stand-ins by what their slots hold (the last window): "),
+    (
+        "stand-ins of views the host refused, slots by reason and format (0: none named): ",
+        "stand-ins of views the host refused, by reason and format (the last window): ",
+    ),
+    (
+        "texture objects that wait for a first use with a slot that shows the stand-in, and what their memory takes: ",
+        "texture objects that wait for a first use, with their memory (the last window): ",
+    ),
+    (
+        "stand-ins of views the host refused that draws read through tables, a frame, by reason and format: ",
+        "stand-ins of refused views that draws read through tables, a frame (the last window): ",
+    ),
+    ("the grey stand-in, picked by index: ", "the grey stand-in, picked by index (the last window): "),
+    (
+        "texture objects the pass made host copies of (VICTORY_OBJECT_TEXTURES), since the start: ",
+        "texture objects the pass made host copies of (since the start): ",
+    ),
+)
 # Wine's wait settings (Proton's own launcher sets all three; play.sh none).
 WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
@@ -601,6 +625,11 @@ def report(path, defaults):
     asked = last("texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: ")
     if asked:
         out.append("texture passes asked for per frame (the last): " + scrub(asked.split(", per frame: ", 1)[1], 300))
+    # The stand-in's lines of the log (the framelog's are in the lines per frame): the last of each.
+    for begins, says in STANDIN_LOG_LINES:
+        found = last(begins)
+        if found:
+            out.append(says + scrub(found.split(begins, 1)[1], 1200))
 
     by_address = last("title memory by address:", "copies in all")
     m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)

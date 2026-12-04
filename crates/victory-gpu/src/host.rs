@@ -12735,6 +12735,13 @@ impl Meter {
         // shows the stand-in; zeros otherwise.)
         let standin_causes = crate::standin::causes(&standin, coarse_ms);
         crate::standin::causes_line(&standin_causes);
+        crate::standin::picked_line(&crate::standin::COUNTS.take_picked());
+        crate::descriptor::host::object_textures_line();
+        // (And what those slots hold now, by a look at each: the same build.)
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::census::line(&standin, coarse_ms);
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::census::read_line(frames);
         crate::heap::say();
         let wine = crate::wincount::take();
         let counted = crate::wincount::take_counted();

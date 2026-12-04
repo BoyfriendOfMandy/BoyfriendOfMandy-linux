@@ -214,6 +214,10 @@ pub(crate) struct Counts {
     /// Now: slots that show it, by reason (signed: a count can be taken
     /// between a slot's change and its count's).
     showing: [AtomicI64; 7],
+    /// Since the last take ([`Counts::take_picked`]): slots a shader read
+    /// by an index it worked out while they showed the stand-in, by reason
+    /// ([`Slots::picked`]; counted with `VICTORY_SAMPLED_MARKS=1` only).
+    picked: [AtomicU64; 7],
 }
 
 impl Counts {
@@ -222,7 +226,14 @@ impl Counts {
             reads: [const { AtomicU64::new(0) }; 7],
             longest: AtomicU64::new(0),
             showing: [const { AtomicI64::new(0) }; 7],
+            picked: [const { AtomicU64::new(0) }; 7],
         }
+    }
+
+    /// The slots shaders' marks found showing the stand-in since the last
+    /// take, by reason ([`Slots::picked`]); they start again from 0.
+    pub(crate) fn take_picked(&self) -> [u64; 7] {
+        self.picked.each_ref().map(|n| n.swap(0, Relaxed))
     }
 
     /// The reads and the longest since the last take, which start again
@@ -239,7 +250,6 @@ impl Counts {
     }
 
     /// Whether a slot shows the stand-in now (seven loads).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn any_showing(&self) -> bool {
         self.showing.iter().any(|n| n.load(Relaxed) > 0)
     }
@@ -281,6 +291,26 @@ pub(crate) struct Slots {
     /// with its word by [`cause_of`].
     #[cfg(feature = "diagnostics")]
     causes: Box<[std::sync::atomic::AtomicU8]>,
+    /// Each slot's note ([`Slots::note`]; 0: none): what the place that
+    /// gave it the stand-in said of it beyond its cause (of a view the host
+    /// refused: why, and its formats), for [`Slots::showing`].
+    #[cfg(feature = "diagnostics")]
+    notes: Box<[AtomicU32]>,
+}
+
+/// A slot that shows the stand-in, as [`Slots::showing`] gives it.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) index: u32,
+    /// The place of its reason in [`NAMES`], and of its cause in
+    /// [`CAUSE_NAMES`].
+    pub(crate) reason: usize,
+    pub(crate) cause: usize,
+    /// For how long, ms.
+    pub(crate) ms: u64,
+    /// Its note ([`Slots::note`]), if it was noted of the reason it has.
+    pub(crate) note: u32,
 }
 
 /// The words and causes of a heap's slots, for [`scan`]: where the boxes of
@@ -347,6 +377,8 @@ impl Slots {
             counts,
             #[cfg(feature = "diagnostics")]
             causes: (0..n).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+            #[cfg(feature = "diagnostics")]
+            notes: (0..n).map(|_| AtomicU32::new(0)).collect(),
         };
         #[cfg(feature = "diagnostics")]
         if n != 0 {
@@ -370,7 +402,49 @@ impl Slots {
             && let Some(noted) = self.causes.get(index as usize)
         {
             noted.store(0, Relaxed);
+            if let Some(note) = self.notes.get(index as usize) {
+                note.store(0, Relaxed);
+            }
         }
+    }
+
+    /// Notes `note` of slot `index`, which was given the stand-in a moment
+    /// ago: kept while its reason stays, forgotten with it (as a cause is).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note(&self, index: u32, note: u32) {
+        if let Some(at) = self.notes.get(index as usize) {
+            at.store(note, Relaxed);
+        }
+    }
+
+    /// The note of slot `index` if it shows the stand-in as a view the host
+    /// refused ([`Slots::note`]; 0: none noted); `None`: it does not.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn refused_note(&self, index: u32) -> Option<u32> {
+        let word = self.words.get(index as usize)?.load(Relaxed);
+        (word != 0 && place(word) == Why::Refused as usize - 1).then(|| self.notes[index as usize].load(Relaxed))
+    }
+
+    /// The slots that show the stand-in at `now` (ms), each with its
+    /// reason, cause, age and note: a walk of the words, for the census of
+    /// what such slots hold (`crate::descriptor::host::census`), once a
+    /// window.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn showing(&self, now: u64) -> Vec<Shown> {
+        let mut out = Vec::new();
+        for (index, at) in self.words.iter().enumerate() {
+            let word = at.load(Relaxed);
+            if word != 0 {
+                out.push(Shown {
+                    index: index as u32,
+                    reason: place(word),
+                    cause: cause_of(word, self.causes[index].load(Relaxed)),
+                    ms: age(word, now),
+                    note: self.notes[index].load(Relaxed),
+                });
+            }
+        }
+        out
     }
 
     /// Slot `index` shows the stand-in by `cause`, if it shows it by that
@@ -418,6 +492,23 @@ impl Slots {
             .moved((old != 0).then(|| place(old)), Some(why as usize - 1));
     }
 
+    /// A shader read slot `index` by an index it worked out (its mark was
+    /// taken, `crate::sampled`): counted if the slot shows the stand-in.
+    /// Whether it shows it as one that waits, whose memory is away or that
+    /// the card has no room for: one a look of the pass over textures
+    /// picked by index may do something for.
+    pub(crate) fn picked(&self, index: u32) -> bool {
+        let Some(at) = self.words.get(index as usize) else {
+            return false;
+        };
+        let w = at.load(Relaxed);
+        if w == 0 {
+            return false;
+        }
+        self.counts.picked[place(w)].fetch_add(1, Relaxed);
+        place(w) < Why::Room as usize
+    }
+
     /// Whether slot `index` shows the stand-in: a load.
     pub(crate) fn shows(&self, index: u32) -> bool {
         self.words
@@ -440,6 +531,27 @@ impl Slots {
         self.reason_is(index, old, why as usize - 1);
         self.counts.moved(Some(place(old)), Some(why as usize - 1));
         self.counts.longest.fetch_max(age(old, now()), Relaxed);
+    }
+
+    /// The view slot `index` waits to show is stale (its memory holds
+    /// another texture's view now, and nothing will make the slot from it):
+    /// if it shows the stand-in as one that waits, whose memory is away or
+    /// that the card has no room for, it shows it as stale from here on.
+    /// Not one that shows it until an upload or lists have run: those are
+    /// made when they have. Whether it was told.
+    pub(crate) fn stale(&self, index: u32, now: impl FnOnce() -> u64) -> bool {
+        let Some(at) = self.words.get(index as usize) else {
+            return false;
+        };
+        let held_back = |old: u32| old != 0 && place(old) < Why::Room as usize;
+        let Ok(old) = at.fetch_update(Relaxed, Relaxed, |old| held_back(old).then(|| word(Why::Stale, old))) else {
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        self.reason_is(index, old, Why::Stale as usize - 1);
+        self.counts.moved(Some(place(old)), Some(Why::Stale as usize - 1));
+        self.counts.longest.fetch_max(age(old, now()), Relaxed);
+        true
     }
 
     /// Slot `index` shows something else now (`now`: asked only of one that
@@ -546,6 +658,29 @@ pub(crate) fn line(t: &Taken, frames: f64) {
         t.longest_ms,
         by(&t.showing, &|n| n.to_string()),
     );
+}
+
+/// The line of the slots shaders' marks found showing the stand-in in a
+/// window (`VICTORY_SAMPLED_MARKS=1`; [`Counts::take_picked`]), if any: the
+/// ones draws read by an index they work out, which the reads through
+/// tables of [`line`] do not count. A slot read every frame is counted
+/// once each time the marks' sweep comes by it (every eighth frame).
+pub(crate) fn picked_line(picked: &[u64; 7]) {
+    if let Some(line) = picked_text(picked) {
+        tracing::info!("{line}");
+    }
+}
+
+fn picked_text(picked: &[u64; 7]) -> Option<String> {
+    let all: u64 = picked.iter().sum();
+    if all == 0 {
+        return None;
+    }
+    let by = NAMES.iter().zip(picked).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "the grey stand-in, picked by index: {all} marks of slots shaders read by an index they work out found the slot \
+         showing it in this window ({by}) (VICTORY_SAMPLED_MARKS=1)"
+    ))
 }
 
 /// The line of the slots that show the stand-in by cause, with the oldest
@@ -844,6 +979,140 @@ mod tests {
         }
         slots.cleared(0, || 4_000);
         assert_eq!(counts.take().longest_ms, 0);
+    }
+
+    /// A mark of a slot is counted by the reason it shows the stand-in by,
+    /// not of a slot that shows none; and says whether a look of the pass
+    /// may help it (it waits, its memory is away, or the card had no room).
+    #[test]
+    fn a_mark_of_a_slot_that_shows_it_is_counted() {
+        let counts = counts();
+        let slots = Slots::new(8, counts);
+        for (index, why) in WHYS.iter().enumerate() {
+            slots.given(index as u32, *why, 10);
+        }
+        let helped: Vec<bool> = (0..9).map(|index| slots.picked(index)).collect();
+        assert_eq!(helped, [true, true, true, false, false, false, false, false, false]);
+        assert!(slots.picked(0));
+        assert_eq!(counts.take_picked(), [2, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(counts.take_picked(), [0; 7], "taken");
+        // Nothing else is changed by it.
+        let t = counts.take();
+        assert_eq!((t.reads, t.longest_ms, t.showing), ([0; 7], 0, [1; 7]));
+        assert_eq!(picked_text(&[0; 7]), None);
+        assert_eq!(
+            picked_text(&[2, 1, 0, 0, 0, 3, 0]).unwrap(),
+            "the grey stand-in, picked by index: 6 marks of slots shaders read by an index they work out found the slot \
+             showing it in this window (waits 2, away 1, room 0, upload 0, lists 0, refused 3, stale 0) \
+             (VICTORY_SAMPLED_MARKS=1)"
+        );
+    }
+
+    /// A view that went stale while its slot waited is counted as stale:
+    /// of a slot that waits, whose memory is away or that has no room, and
+    /// of no other; its time goes on from when it began.
+    #[test]
+    fn a_slot_stale_while_it_waited_is_counted_stale() {
+        let counts = counts();
+        let slots = Slots::new(8, counts);
+        for (index, why) in WHYS.iter().enumerate() {
+            slots.given(index as u32, *why, 100);
+        }
+        let told: Vec<bool> = (0..9).map(|index| slots.stale(index, || 400)).collect();
+        // Waits, away, room: told. Upload, lists, refused: not. Stale
+        // already, no stand-in (7) and past the heap (8): not.
+        assert_eq!(told, [true, true, true, false, false, false, false, false, false]);
+        let now: Vec<_> = (0..7).map(|index| slots.of(index).unwrap()).collect();
+        let want = [Why::Stale, Why::Stale, Why::Stale, Why::Upload, Why::Lists, Why::Refused, Why::Stale];
+        assert_eq!(now, want.map(|why| (why, 100)));
+        let t = counts.take();
+        assert_eq!((t.showing, t.longest_ms), ([0, 0, 0, 1, 1, 1, 4], 300));
+        // As `told` of the same slots would have left the words and counts.
+        let other = Slots::new(8, self::counts());
+        for (index, why) in WHYS.iter().enumerate() {
+            other.given(index as u32, *why, 100);
+        }
+        for index in 0..3 {
+            other.told(index, Why::Stale, || 400);
+        }
+        let words = |s: &Slots| s.words.iter().map(|w| w.load(Relaxed)).collect::<Vec<_>>();
+        assert_eq!(words(&slots), words(&other));
+        assert_eq!(other.counts.take(), t);
+        // Its cause: the stale one, whatever was noted of it while it waited.
+        #[cfg(feature = "diagnostics")]
+        {
+            let slots = Slots::new(2, self::counts());
+            slots.given(0, Why::Waits, 5);
+            slots.cause(0, Cause::PassTime);
+            slots.note(0, 77);
+            assert_eq!(slots.cause_now(0), Some("pass_time"));
+            assert!(slots.stale(0, || 9));
+            assert_eq!(slots.cause_now(0), Some("stale"));
+            assert_eq!(slots.showing(9), [Shown { index: 0, reason: 6, cause: 13, ms: 4, note: 0 }]);
+            // The note of a refused view is asked of one that shows it so.
+            assert_eq!(slots.refused_note(0), None);
+            slots.given(1, Why::Refused, 5);
+            assert_eq!(slots.refused_note(1), Some(0));
+            slots.note(1, 77);
+            assert_eq!((slots.refused_note(1), slots.refused_note(5)), (Some(77), None));
+        }
+    }
+
+    /// What `showing` gives is what `scan` counts, slot by slot, with the
+    /// notes kept while a slot's reason stays: over a seeded run.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_slots_showing_it_are_the_ones_scanned() {
+        let counts = counts();
+        let slots = Slots::new(40, counts);
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        // (reason, the note)
+        let mut model: Vec<Option<(usize, u32)>> = vec![None; 40];
+        let mut now = 1_000;
+        for step in 0..20_000 {
+            now += rng.below(30);
+            let index = rng.below(40) as usize;
+            let why = rng.below(7) as usize;
+            match rng.below(6) {
+                0 | 1 => {
+                    slots.given(index as u32, WHYS[why], now);
+                    model[index] = Some((why, model[index].filter(|m| m.0 == why).map_or(0, |m| m.1)));
+                }
+                2 => {
+                    slots.told(index as u32, WHYS[why], || now);
+                    if let Some(m) = model[index] {
+                        model[index] = Some((why, if m.0 == why { m.1 } else { 0 }));
+                    }
+                }
+                3 => {
+                    slots.cleared(index as u32, || now);
+                    model[index] = None;
+                }
+                4 => {
+                    let note = 1 + rng.below(1_000) as u32;
+                    slots.note(index as u32, note);
+                    // (A note of a slot that shows nothing is forgotten when it is given the stand-in.)
+                    if let Some(m) = &mut model[index] {
+                        m.1 = note;
+                    }
+                }
+                _ => {
+                    slots.cause(index as u32, CAUSES[rng.below(14) as usize]);
+                }
+            }
+            let shown = slots.showing(now);
+            let want: Vec<(u32, usize, u32)> =
+                model.iter().enumerate().filter_map(|(i, m)| m.map(|(why, note)| (i as u32, why, note))).collect();
+            let got: Vec<(u32, usize, u32)> = shown.iter().map(|s| (s.index, s.reason, s.note)).collect();
+            assert_eq!(got, want, "step {step}");
+            let scanned = scan(counts, now);
+            let mut by_cause = Causes::default();
+            for s in &shown {
+                by_cause.slots[s.cause] += 1;
+                by_cause.oldest_ms[s.cause] = by_cause.oldest_ms[s.cause].max(s.ms);
+            }
+            assert_eq!(by_cause, scanned, "step {step}");
+        }
     }
 
     /// The slots as they were before causes were noted: `given`, `told`,
