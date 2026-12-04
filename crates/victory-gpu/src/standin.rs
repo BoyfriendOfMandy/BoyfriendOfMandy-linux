@@ -169,7 +169,8 @@ pub(crate) struct Causes {
 
 /// A slot's word: 0 if it does not show the stand-in; else its reason in
 /// the top three bits and when it began to show it, in ms, in the low
-/// [`SHIFT`] bits (wrapping after six days; ages are taken modulo that).
+/// [`SHIFT`] bits (wrapping after six days; ages are taken modulo that,
+/// and count up to three days: [`age`]).
 const SHIFT: u32 = 29;
 const SINCE: u32 = (1 << SHIFT) - 1;
 
@@ -182,9 +183,24 @@ fn place(word: u32) -> usize {
     (word >> SHIFT) as usize - 1
 }
 
-/// How long the slot of `word` (not 0) has shown the stand-in at `now`, ms.
+/// How long the slot of `word` (not 0) has shown the stand-in at `now`, ms:
+/// modulo the words' 2^29 ms, and nothing for a `now` from before the slot
+/// began ([`behind`]).
 fn age(word: u32, now: u64) -> u64 {
-    u64::from((now as u32).wrapping_sub(word) & SINCE)
+    let ms = (now as u32).wrapping_sub(word) & SINCE;
+    if behind(ms) { 0 } else { u64::from(ms) }
+}
+
+/// Whether a difference of two times in a word's 29 bits is one of a clock
+/// read before the slot began to show the stand-in, not an age: the upper
+/// half of what the bits hold (three days and more). The clock of a count
+/// is read before the slots are walked ([`scan`]), and a thread that reads
+/// a slot's word may be put off before it reads the clock for it: a slot
+/// given the stand-in between the two began after that reading, by a
+/// millisecond or a tick, and its age came out as all but that of the 2^29
+/// ms (536870911 ms, "the oldest" of a cause in two runs of session O).
+fn behind(ms: u32) -> bool {
+    ms > SINCE / 2
 }
 
 /// What the slots of every view heap add up to.
@@ -778,6 +794,56 @@ mod tests {
         slots.cleared(2, || start + 30);
         let t = counts.take();
         assert_eq!((t.longest_ms, t.showing), (30, [0, 0, 0, 1, 0, 0, 0]));
+    }
+
+    /// A clock read before a slot began to show the stand-in gives no age,
+    /// where it gave all but that of the words' 2^29 ms: in a count by
+    /// cause, and in the longest a slot had shown it. Every other age is
+    /// what it was (`before`: the old form), up to three days.
+    #[test]
+    fn a_clock_read_before_a_slot_began_gives_no_age() {
+        let before = |word: u32, now: u64| u64::from((now as u32).wrapping_sub(word) & SINCE);
+        // The session's number: a slot given a millisecond after the clock
+        // was read.
+        let w = word(Why::Refused, 1_000);
+        assert_eq!((before(w, 999), age(w, 999)), (536_870_911, 0));
+        assert_eq!(age(w, 984), 0, "a tick of 16 ms");
+        // The same ages as before, wherever the clock is not behind: seeded
+        // starts and ages, across the words' wrap.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..100_000 {
+            let since = rng.below(1 << 40);
+            let shown = match rng.below(3) {
+                0 => rng.below(1_000),
+                1 => rng.below(600_000),
+                _ => rng.below(u64::from(SINCE / 2) + 1),
+            };
+            let w = word(WHYS[rng.below(7) as usize], since as u32);
+            assert_eq!(age(w, since + shown), shown);
+            assert_eq!(age(w, since + shown), before(w, since + shown));
+            // And behind by up to a minute: none.
+            let early = 1 + rng.below(60_000);
+            if since >= early {
+                assert_eq!(age(w, since - early), 0);
+                assert!(before(w, since - early) > u64::from(SINCE / 2));
+            }
+        }
+        // In the counts: the longest, and (a diagnostics build) the oldest
+        // of a cause.
+        let counts = counts();
+        let slots = Slots::new(2, counts);
+        slots.given(0, Why::Refused, 5_000);
+        slots.read(0, || 4_999);
+        slots.told(0, Why::Refused, || 4_990);
+        assert_eq!(counts.take().longest_ms, 0);
+        #[cfg(feature = "diagnostics")]
+        {
+            let c = scan(counts, 4_999);
+            assert_eq!((c.slots[Cause::Refused as usize - 1], c.oldest_ms[Cause::Refused as usize - 1]), (1, 0));
+            assert_eq!(scan(counts, 5_250).oldest_ms[Cause::Refused as usize - 1], 250);
+        }
+        slots.cleared(0, || 4_000);
+        assert_eq!(counts.take().longest_ms, 0);
     }
 
     /// The slots as they were before causes were noted: `given`, `told`,
