@@ -451,11 +451,8 @@ pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)
         }
         match words[2] >> super::KIND_SHIFT {
             super::PLACED => {
-                let v = views.get_or_insert_with(super::views_read);
-                let payload = super::payload(words[1], words[2]);
-                if let Some(&(unordered, resource, _)) = v
-                    .shapes
-                    .get((payload >> super::PLACED_ADDRESS_BITS) as usize)
+                let v = views.get_or_insert_with(super::views_reader);
+                if let Some(&(unordered, resource, _)) = v.shape(words[1], words[2])
                     && !unordered
                     && resource[0] != 1
                     && crate::resource::pc_format(resource[8]) == R9G9B9E5
@@ -465,9 +462,8 @@ pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)
                 }
             }
             0 => {
-                let v = views.get_or_insert_with(super::views_read);
-                if let Some((view, current)) = v.list.get(words[1] as usize)
-                    && *current == words[2]
+                let v = views.get_or_insert_with(super::views_reader);
+                if let Some(view) = v.entry(words[1], words[2])
                     && let View::Placed(false, resource, _) = view
                     && resource[0] != 1
                     && crate::resource::pc_format(resource[8]) == R9G9B9E5
@@ -4949,6 +4945,12 @@ impl HostHeap {
         self.id
     }
 
+    /// The dynamic slots that are free.
+    #[cfg(test)]
+    pub(crate) fn dynamic_free(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned), only if `id` matches this host heap.
     ///
@@ -4960,14 +4962,30 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        self.books().release(at, n);
+    }
+
+    /// The books of the dynamic slots, to give slots back in.
+    fn books(&self) -> DynamicBooks<'_> {
+        DynamicBooks {
+            next: &self.next,
+            free: &self.free,
+            too_long: &self.too_long,
+            dynamic: self.dynamic,
         }
+    }
+
+    /// [`HostHeap::release`] of each of `ranges` (first, count), in their
+    /// order, under the slot lock taken once for every [`RELEASED_AT_ONCE`]
+    /// of them (`VICTORY_KEPT_APART=1`, [`kept_apart`];
+    /// [`DynamicBooks::release_batch`]).
+    pub(crate) fn release_batch(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        if id != self.id {
+            return;
+        }
+        let count = self.count;
+        // (A range below the dynamic slots is nothing's to give back.)
+        self.books().release_batch(ranges.into_iter().filter_map(|(first, n)| Some((first.checked_sub(count)?, n))));
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -6052,6 +6070,91 @@ fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
 }
+
+/// Whether a list's dynamic slots go back in batches
+/// (`super::release_dynamic_all`, [`HostHeap::release_batch`]):
+/// `VICTORY_KEPT_APART=1`. Off by default: one range at a time, as before.
+///
+/// A list makes a table in dynamic slots for most of its draws (12,500 a
+/// frame in the opening) and gives each back on its own when its submission
+/// has run: for every one a shared take of the table of heaps, whose word
+/// every list thread then writes, and a take of the heap's slot lock, which
+/// the threads translating lists need for every table they make
+/// ([`HostHeap::dynamic`]). In batches the table of heaps is taken once a
+/// list and the slot lock once for [`RELEASED_AT_ONCE`] ranges.
+///
+/// The name is Darner's (65fd27b, `DARNER_KEPT_APART`), whose aim this
+/// shares: the threads that translate lists do not wait for the slot lock
+/// while a list's slots go back. What Darner takes apart from that lock,
+/// the resources the slots keep, our `release` never touched: here a slot
+/// keeps its resource until the next view made in it lets it go
+/// ([`HostHeap::keep`]). Giving a list's slots back together is upstream's
+/// (VIctory-NVIDIA 72b7f1cc, `release_dynamic_batch`), without its new
+/// allocator: which slots a table gets is as before.
+pub(crate) fn kept_apart() -> bool {
+    crate::asked_for!("VICTORY_KEPT_APART")
+}
+
+/// The books of a heap's dynamic slots (`HostHeap::next`, `free` and
+/// `too_long`), as giving slots back needs them. Slots are numbered from the
+/// first dynamic one here.
+struct DynamicBooks<'a> {
+    /// Where the search starts, and which slots are taken.
+    next: &'a Mutex<(u32, Vec<bool>)>,
+    free: &'a std::sync::atomic::AtomicU32,
+    too_long: &'a std::sync::atomic::AtomicU32,
+    /// How many dynamic slots there are.
+    dynamic: u32,
+}
+
+impl DynamicBooks<'_> {
+    /// Slots `at..at + n` (up to the last there is) are free again: those
+    /// of them that were taken are counted free, and a search of any length
+    /// may find room again.
+    fn release(&self, at: u32, n: u32) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let end = (at + n).min(self.dynamic) as usize;
+        if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            let given = slots.iter().filter(|taken| **taken).count() as u32;
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            slots.fill(false);
+        }
+    }
+
+    /// [`DynamicBooks::release`] of each of `ranges` (at, n), in their
+    /// order, under the lock taken once for every [`RELEASED_AT_ONCE`] of
+    /// them.
+    ///
+    /// The slots end as free, the count of free ones as high and the search
+    /// as open as after one `release` a range; a thread that asks for slots
+    /// in between finds the ranges given back so far, as it does between
+    /// two calls of `release`.
+    fn release_batch(&self, ranges: impl Iterator<Item = (u32, u32)>) {
+        let mut ranges = ranges.peekable();
+        while ranges.peek().is_some() {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut given, mut any) = (0, false);
+            for (at, n) in ranges.by_ref().take(RELEASED_AT_ONCE) {
+                let end = (at + n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    given += slots.iter().filter(|taken| **taken).count() as u32;
+                    slots.fill(false);
+                    any = true;
+                }
+            }
+            if any {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Ranges given back under one take of the slot lock
+/// ([`DynamicBooks::release_batch`]): a list of thousands of tables does not
+/// hold it over all of them while other threads ask for slots.
+const RELEASED_AT_ONCE: usize = 64;
 
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
@@ -9578,6 +9681,311 @@ mod tests {
         heap.release(heap.id(), a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// Dynamic slots' books without a heap: 4,096 slots, all free.
+    struct Books {
+        next: Mutex<(u32, Vec<bool>)>,
+        free: std::sync::atomic::AtomicU32,
+        too_long: std::sync::atomic::AtomicU32,
+    }
+
+    impl Books {
+        const SLOTS: u32 = 4096;
+
+        fn new() -> Self {
+            Books {
+                next: Mutex::new((0, vec![false; Self::SLOTS as usize])),
+                free: std::sync::atomic::AtomicU32::new(Self::SLOTS),
+                too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            }
+        }
+
+        fn books(&self) -> DynamicBooks<'_> {
+            DynamicBooks { next: &self.next, free: &self.free, too_long: &self.too_long, dynamic: Self::SLOTS }
+        }
+
+        /// `n` free slots in a row from the search's start on, taken, as
+        /// [`HostHeap::dynamic`] notes a table's slots (its search is not
+        /// what these tests are about: any run of free slots will do).
+        fn take(&self, n: u32) -> Option<u32> {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut guard = self.next.lock().unwrap();
+            let (next, taken) = &mut *guard;
+            let n = n as usize;
+            let from = *next as usize;
+            let first = (from..taken.len()).chain(0..from).find(|&at| at + n <= taken.len() && !taken[at..at + n].contains(&true));
+            let Some(first) = first else {
+                self.too_long.fetch_min(n as u32, Relaxed);
+                return None;
+            };
+            taken[first..first + n].fill(true);
+            self.free.fetch_sub(n as u32, Relaxed);
+            *next = ((first + n) % taken.len()) as u32;
+            Some(first as u32)
+        }
+
+        fn state(&self) -> (u32, Vec<bool>, u32, u32) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let guard = self.next.lock().unwrap();
+            (guard.0, guard.1.clone(), self.free.load(Relaxed), self.too_long.load(Relaxed))
+        }
+    }
+
+    /// `VICTORY_KEPT_APART=1` gives a list's slots back in batches. Two sets
+    /// of books in which the same tables were taken, one given each range
+    /// back on its own ([`HostHeap::release`]'s way) and one in batches,
+    /// hold the same after every list: the same slots taken, the same count
+    /// free, the same search state, which is all that the next table's
+    /// slots go by. Among the ranges: one given back twice, one that runs
+    /// past the last slot, one that begins past it.
+    #[test]
+    fn slots_given_back_in_batches_are_as_given_back_one_range_at_a_time() {
+        let (one, batched) = (Books::new(), Books::new());
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut lists: Vec<Vec<(u32, u32)>> = Vec::new();
+        let (mut refused, mut given_back, mut longest) = (0, 0, 0);
+        for round in 0..600 {
+            let mut list = Vec::new();
+            for _ in 0..next() % 250 {
+                // Tables of a few slots, and now and then a long one: the
+                // slots run out, and the length that does not fit is noted.
+                let n = if next().is_multiple_of(61) { 700 } else { 1 + (next() % 12) as u32 };
+                let got = one.take(n);
+                assert_eq!(batched.take(n), got, "round {round}: {n} slots");
+                match got {
+                    Some(at) => list.push((at, n)),
+                    None => refused += 1,
+                }
+            }
+            lists.push(list);
+            while lists.len() > 3 || (!lists.is_empty() && next().is_multiple_of(4)) {
+                let mut list = lists.swap_remove((next() % lists.len() as u64) as usize);
+                if let Some(&again) = list.first() {
+                    list.insert(list.len() / 2, again);
+                }
+                if next().is_multiple_of(3) {
+                    list.push((Books::SLOTS - 2, 9));
+                    list.insert(0, (Books::SLOTS + 5, 3));
+                }
+                for &(at, n) in &list {
+                    one.books().release(at, n);
+                }
+                batched.books().release_batch(list.iter().copied());
+                given_back += list.len();
+                longest = longest.max(list.len());
+                assert_eq!(batched.state(), one.state(), "round {round}");
+            }
+        }
+        // The slots ran out, and lists went back in more than one take of the lock.
+        assert!(refused > 100 && longest > 3 * RELEASED_AT_ONCE, "{refused} refused, {given_back} ranges, the longest list {longest}");
+        // Nothing to give back: nothing changes, the search state neither.
+        one.books().release(0, 0);
+        assert!(one.take(Books::SLOTS + 1).is_none());
+        let before = one.state();
+        one.books().release_batch(std::iter::empty());
+        one.books().release_batch([(Books::SLOTS + 1, 4)].into_iter());
+        assert_eq!(one.state(), before);
+        assert_eq!(before.3, Books::SLOTS + 1, "the length that did not fit is still noted");
+    }
+
+    /// Lists' slots taken and given back from several threads at once, by
+    /// single ranges and in batches: a slot is never two lists' at a time
+    /// (each list marks its slots as its own while it has them), the count
+    /// of free slots never says more than there are, and when every list
+    /// has given its slots back all of them are free.
+    #[test]
+    fn slots_are_one_lists_at_a_time_with_threads_giving_back_in_batches() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        for batches in [false, true] {
+            let books = Books::new();
+            let owner: Vec<AtomicU32> = (0..Books::SLOTS).map(|_| AtomicU32::new(0)).collect();
+            let taken_in_all = AtomicU32::new(0);
+            std::thread::scope(|scope| {
+                for t in 1..=6u32 {
+                    let (books, owner, taken_in_all) = (&books, &owner, &taken_in_all);
+                    scope.spawn(move || {
+                        let mut seed = 0xD6E8_FEB8_6659_FD93_u64 ^ u64::from(t) << 24;
+                        let mut next = move || {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed
+                        };
+                        for _ in 0..300 {
+                            let mut list = Vec::new();
+                            for _ in 0..1 + next() % 150 {
+                                let n = 1 + (next() % 9) as u32;
+                                // (Six lists of up to 1,350 slots each: now
+                                // and then there is no room.)
+                                let Some(at) = books.take(n) else { continue };
+                                for slot in at..at + n {
+                                    let was = owner[slot as usize].swap(t, Relaxed);
+                                    assert_eq!(was, 0, "slot {slot} handed out while a list of thread {was} had it");
+                                }
+                                list.push((at, n));
+                                taken_in_all.fetch_add(1, Relaxed);
+                            }
+                            assert!(books.free.load(Relaxed) <= Books::SLOTS);
+                            for &(at, n) in &list {
+                                for slot in at..at + n {
+                                    assert_eq!(owner[slot as usize].swap(0, Relaxed), t);
+                                }
+                            }
+                            if batches {
+                                books.books().release_batch(list.into_iter());
+                            } else {
+                                for (at, n) in list {
+                                    books.books().release(at, n);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            assert!(taken_in_all.into_inner() > 50_000);
+            let (_, taken, free, _) = books.state();
+            assert!(taken.iter().all(|taken| !taken), "batches {batches}");
+            assert_eq!(free, Books::SLOTS, "batches {batches}");
+        }
+    }
+
+    /// What the dynamic slots of `heap` are: where the search starts, which
+    /// are taken, how many are free, and the length known not to fit.
+    fn dynamic_state(heap: &HostHeap) -> (u32, Vec<bool>, u32, u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let guard = heap.next.lock().unwrap();
+        (guard.0, guard.1.clone(), heap.free.load(Relaxed), heap.too_long.load(Relaxed))
+    }
+
+    /// `VICTORY_KEPT_APART=1` gives a list's slots back in batches: two
+    /// heaps asked for the same tables, one given each range back on its
+    /// own and one in batches, hand out the same slots all along and end
+    /// every round with the same slots taken, the same count free and the
+    /// same search state. Among the ranges: one given back twice, one that
+    /// runs past the heap's end, a title slot (below the dynamic ones), and
+    /// a list of another heap's identity.
+    #[test]
+    fn batches_give_back_what_single_ranges_give_back() {
+        let (Some(one), Some(batched)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        assert_eq!(one.dynamic, batched.dynamic);
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Lists not yet given back: the ranges each took.
+        let mut lists: Vec<Vec<(u32, u32)>> = Vec::new();
+        let (mut refused, mut given_back) = (0, 0);
+        for round in 0..400 {
+            let mut list = Vec::new();
+            for _ in 0..next() % 300 {
+                // Tables of a few slots; now and then one that takes a good
+                // part of the heap, so that the heap runs full.
+                let n = if next().is_multiple_of(97) { one.dynamic / 3 } else { 1 + (next() % 12) as u32 };
+                let got = one.dynamic(n);
+                assert_eq!(batched.dynamic(n), got, "round {round}: {n} slots");
+                match got {
+                    Some(first) => list.push((first, n)),
+                    None => refused += 1,
+                }
+            }
+            lists.push(list);
+            while lists.len() > 3 || (!lists.is_empty() && next().is_multiple_of(4)) {
+                let mut list = lists.swap_remove((next() % lists.len() as u64) as usize);
+                if let Some(&again) = list.first() {
+                    list.push(again);
+                }
+                list.push((one.count + one.dynamic - 2, 9));
+                list.push((1, 2));
+                // Another heap's identity: nothing goes back.
+                let before = dynamic_state(&batched);
+                batched.release_batch(one.id(), list.iter().copied());
+                assert_eq!(dynamic_state(&batched), before);
+                for &(first, n) in &list {
+                    one.release(one.id(), first, n);
+                }
+                batched.release_batch(batched.id(), list.iter().copied());
+                given_back += list.len();
+                assert_eq!(dynamic_state(&batched), dynamic_state(&one), "round {round}");
+            }
+        }
+        assert!(refused > 0 && given_back > 20 * RELEASED_AT_ONCE, "{refused} refused, {given_back} ranges given back");
+        for list in lists {
+            batched.release_batch(batched.id(), list);
+        }
+        // (The two slots at the heap's end, given back with every list
+        // though never taken, are free like the rest.)
+        assert_eq!(batched.free.load(std::sync::atomic::Ordering::Relaxed), batched.dynamic);
+        assert!(dynamic_state(&batched).1.iter().all(|taken| !taken));
+    }
+
+    /// Lists' slots taken and given back from several threads at once, by
+    /// single ranges and in batches: a slot is never two lists' at a time
+    /// (each list marks its slots as its own while it has them), and when
+    /// every list has given its slots back all of them are free.
+    #[test]
+    fn dynamic_slots_are_one_lists_at_a_time_with_threads_giving_back() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        for batches in [false, true] {
+            let Some(heap) = HostHeap::new(false, 4) else {
+                eprintln!("no host descriptor heap; skipped");
+                return;
+            };
+            let owner: Vec<AtomicU32> = (0..heap.dynamic).map(|_| AtomicU32::new(0)).collect();
+            std::thread::scope(|scope| {
+                for t in 1..=6u32 {
+                    let (heap, owner) = (&heap, &owner);
+                    scope.spawn(move || {
+                        let mut seed = 0xD6E8_FEB8_6659_FD93_u64 ^ u64::from(t) << 24;
+                        let mut next = move || {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed
+                        };
+                        for _ in 0..60 {
+                            let mut list = Vec::new();
+                            for _ in 0..1 + next() % 200 {
+                                let n = 1 + (next() % 9) as u32;
+                                let Some(first) = heap.dynamic(n) else { continue };
+                                for slot in first..first + n {
+                                    let was = owner[(slot - heap.count) as usize].swap(t, Relaxed);
+                                    assert_eq!(was, 0, "slot {slot} handed out while list of thread {was} had it");
+                                }
+                                list.push((first, n));
+                            }
+                            for &(first, n) in &list {
+                                for slot in first..first + n {
+                                    assert_eq!(owner[(slot - heap.count) as usize].swap(0, Relaxed), t);
+                                }
+                            }
+                            if batches {
+                                heap.release_batch(heap.id(), list);
+                            } else {
+                                for (first, n) in list {
+                                    heap.release(heap.id(), first, n);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            let (_, taken, free, too_long) = dynamic_state(&heap);
+            assert!(taken.iter().all(|taken| !taken), "batches {batches}");
+            assert_eq!((free, too_long), (heap.dynamic, u32::MAX), "batches {batches}");
+        }
     }
 
     #[test]

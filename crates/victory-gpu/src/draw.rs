@@ -190,6 +190,102 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// The entries of tables not made afresh that this thread's list brought
+    /// up to date at its epoch ([`brought_once`], `VICTORY_TABLE_SAME=1`).
+    static SAME_ENTRIES: std::cell::RefCell<SameEntries> = const { std::cell::RefCell::new(SameEntries::new()) };
+}
+
+/// A table entry as [`SameEntries`] knows it: its handle, the heap, read as
+/// what, the record (the three words that name the slot's view), the depth
+/// target the draw only tests, and the frame.
+///
+/// (Upstream's key holds the 32 bytes at the handle. A sampler's slot is 16
+/// bytes, so that reads the next slot's record with it, and past the heap's
+/// end at its last slot; the three words are what `HostHeap::mirror` reads
+/// of the slot, and what a table made afresh is known by.)
+///
+/// (The frame is not in upstream's key. Here a texture's slot read through
+/// such a table is also counted once a frame if it shows the grey stand-in,
+/// `HostHeap::texture_slot_read`; a list recorded across a frame's end has
+/// its entries gone through again in the new frame, as without the switch.)
+type SameEntry = (u64, usize, ResourceType, [u32; 3], usize, u64);
+
+/// The entries of tables not made afresh that a list brought up to date at
+/// one epoch ([`HostList::epoch`]: nothing changed in the list since), each
+/// with whether that read the tested depth target. An epoch's number is
+/// never another list's, so a thread keeps one of these for whatever list
+/// it records.
+struct SameEntries {
+    epoch: u64,
+    seen: Vec<(SameEntry, bool)>,
+}
+
+impl SameEntries {
+    /// Entries kept: past this an entry is gone through again every time.
+    const MOST: usize = 256;
+
+    const fn new() -> Self {
+        SameEntries { epoch: 0, seen: Vec::new() }
+    }
+
+    fn at(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.seen.clear();
+        }
+    }
+
+    /// Whether `key` was brought up to date at `epoch`: `Some` with whether
+    /// that read the tested depth target.
+    fn known(&mut self, epoch: u64, key: &SameEntry) -> Option<bool> {
+        self.at(epoch);
+        self.seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+    }
+
+    /// `key` was brought up to date, the epoch being `epoch` afterwards.
+    fn note(&mut self, epoch: u64, key: SameEntry, depth: bool) {
+        self.at(epoch);
+        if self.seen.len() < Self::MOST {
+            self.seen.push((key, depth));
+        }
+    }
+}
+
+/// Brings an entry of a table not made afresh up to date with `bring`
+/// (which says whether there was a view to bring), unless `key` is given
+/// (`VICTORY_TABLE_SAME=1`) and the list did so already for the same entry
+/// and reader with nothing changed in the list since (`epoch`: the list's,
+/// now): then all that is left of it is whether it read the tested depth
+/// target ([`TESTED_DEPTH`]), which is told again. After upstream
+/// VIctory-NVIDIA 426f5764.
+///
+/// Without a key it is `bring` and nothing else, as before.
+fn brought_once(key: Option<SameEntry>, epoch: impl Fn() -> u64, bring: impl FnOnce() -> bool) {
+    let Some(key) = key else {
+        bring();
+        return;
+    };
+    let tested = key.4;
+    if let Some(depth) = SAME_ENTRIES.with_borrow_mut(|same| same.known(epoch(), &key)) {
+        if depth {
+            TESTED_DEPTH.set((tested, true));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+        return;
+    }
+    // Whether this entry reads the tested depth target, apart from what
+    // the draw's entries before it did.
+    let depth_before = TESTED_DEPTH.get();
+    TESTED_DEPTH.set((depth_before.0, false));
+    let brought = bring();
+    let depth = TESTED_DEPTH.get().1;
+    TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+    if brought {
+        // (The epoch as it is now: what this entry changed itself it need
+        // not do again.)
+        SAME_ENTRIES.with_borrow_mut(|same| same.note(epoch(), key, depth));
+    }
 }
 
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
@@ -706,9 +802,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_all(&mut self.dynamic);
     }
 }
 
@@ -728,9 +822,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_all(&mut self.dynamic);
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1768,9 +1860,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_all(&mut self.dynamic);
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -5388,16 +5478,33 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
-            // (Counted if it shows the grey stand-in: `crate::standin`.)
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_read(index);
-            } else {
-                host.slot_tabled(index);
-            }
-        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TableEntries, 1);
+        // (Not entries read as unordered access: what shaders write through
+        // them is noted at every draw.)
+        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
+            // SAFETY: a descriptor slot in title memory.
+            let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0, crate::frame::current())
+        });
+        brought_once(
+            key,
+            || list.epoch(),
+            || {
+                let Some(view) = host.mirror(index, handle, true) else {
+                    return false;
+                };
+                readable(list, u.kind, &view);
+                // Up to date by this draw: not the texture pass's to make.
+                // (Counted if it shows the grey stand-in: `crate::standin`.)
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_read(index);
+                } else {
+                    host.slot_tabled(index);
+                }
+                true
+            },
+        );
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -6811,6 +6918,15 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether an entry of a table not made afresh, read again in a list for the
+/// same reader with nothing changed in the list since, is left as it is
+/// ([`brought_once`]; `VICTORY_TABLE_SAME=1`, off by default: every entry is
+/// gone through again at every draw). Not entries read as unordered access.
+/// From upstream VIctory-NVIDIA 426f5764.
+fn table_same() -> bool {
+    crate::asked_for!("VICTORY_TABLE_SAME")
+}
+
 thread_local! {
     /// The textures the draw or dispatch being bound writes
     /// ([`draw_writes_texture`]), and how many of them are this draw's.
@@ -7507,6 +7623,163 @@ mod record_hash_tests {
         assert_eq!(super::resolve_bake_ms(None, false), 1500);
         assert_eq!(super::resolve_bake_ms(Some(250), true), 250);
         assert_eq!(super::resolve_bake_ms(Some(0), false), 0);
+    }
+}
+
+#[cfg(test)]
+mod table_same_tests {
+    use super::{ResourceType, SAME_ENTRIES, SameEntries, SameEntry, TESTED_DEPTH, brought_once};
+    use std::cell::{Cell, RefCell};
+
+    fn key(handle: u64, tested: usize) -> SameEntry {
+        (handle, 0x1000, ResourceType::Srv, [handle as u32, 1, 2], tested, 7)
+    }
+
+    /// An entry is known at the epoch it was brought up to date at, with
+    /// whether it read the tested depth target, and not once the epoch has
+    /// moved; any part of the key tells entries apart; past
+    /// [`SameEntries::MOST`] no more are kept.
+    #[test]
+    fn entries_are_known_at_their_epoch_only() {
+        let mut same = SameEntries::new();
+        let a = key(0x40, 0);
+        assert_eq!(same.known(5, &a), None);
+        same.note(5, a, true);
+        assert_eq!(same.known(5, &a), Some(true));
+        for other in [
+            (0x60, a.1, a.2, a.3, a.4, a.5),
+            (a.0, 0x2000, a.2, a.3, a.4, a.5),
+            (a.0, a.1, ResourceType::Cbv, a.3, a.4, a.5),
+            (a.0, a.1, a.2, [a.0 as u32, 1, 3], a.4, a.5),
+            (a.0, a.1, a.2, a.3, 0x9000, a.5),
+            (a.0, a.1, a.2, a.3, a.4, 8),
+        ] {
+            assert_eq!(same.known(5, &other), None, "{other:?}");
+        }
+        // The epoch moved: nothing is known, at the new one or back at the old.
+        assert_eq!(same.known(6, &a), None);
+        assert_eq!(same.known(5, &a), None);
+        for n in 0..300u64 {
+            same.note(9, key(n * 32, 0), false);
+        }
+        assert_eq!(same.seen.len(), SameEntries::MOST);
+        assert_eq!(same.known(9, &key(255 * 32, 0)), Some(false));
+        assert_eq!(same.known(9, &key(256 * 32, 0)), None);
+    }
+
+    /// What bringing entries up to date leaves behind, in a model of a list:
+    /// for each slot the record it was made from and the epoch that was
+    /// done at, the state every texture was last put in, the list's epoch,
+    /// and how often an entry was gone through.
+    #[derive(Default)]
+    struct Model {
+        epoch: Cell<u64>,
+        slots: RefCell<std::collections::BTreeMap<u64, ([u32; 3], u64)>>,
+        states: RefCell<std::collections::BTreeMap<u64, bool>>,
+        brought: Cell<u32>,
+    }
+
+    impl Model {
+        /// As `table_entry` brings an entry up to date: the slot made from
+        /// its record (no view: nothing), its texture put in the state the
+        /// reader needs (both read states if it is the depth target the
+        /// draw only tests, which is told in [`TESTED_DEPTH`]); a state
+        /// that changes moves the epoch on.
+        fn bring(&self, handle: u64, record: [u32; 3]) -> bool {
+            self.brought.set(self.brought.get() + 1);
+            if record[0] == 0 {
+                return false;
+            }
+            let texture = u64::from(record[0]);
+            let (tested, _) = TESTED_DEPTH.get();
+            let both = tested != 0 && tested as u64 == texture;
+            if both {
+                TESTED_DEPTH.set((tested, true));
+            }
+            if self.states.borrow_mut().insert(texture, both) != Some(both) {
+                self.epoch.set(self.epoch.get() + 1);
+            }
+            self.slots.borrow_mut().insert(handle, (record, self.epoch.get()));
+            true
+        }
+    }
+
+    /// `VICTORY_TABLE_SAME=1` leaves out work that changes nothing: the same
+    /// draws over the same tables, with the list's state changing in
+    /// between, leave every slot made from the same record, every texture
+    /// in the same state, the same epochs and the same answer about the
+    /// tested depth target after every draw, with entries gone through
+    /// every time (no key) and with those the list did already left as
+    /// they are (a key).
+    #[test]
+    fn entries_left_as_they_are_leave_what_going_through_them_leaves() {
+        let (plain, same) = (Model::default(), Model::default());
+        plain.epoch.set(100);
+        same.epoch.set(100);
+        SAME_ENTRIES.with_borrow_mut(|s| *s = SameEntries::new());
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // What the title's slots hold: a texture's number (0: no view).
+        let mut records = [[0u32; 3]; 24];
+        for (n, record) in records.iter_mut().enumerate() {
+            *record = [1 + n as u32 % 9, 0, 0];
+        }
+        let mut frame = 1;
+        let mut depth_told = 0;
+        for draw in 0..6_000 {
+            match next() % 40 {
+                // The title writes a slot (sometimes with no view at all).
+                0..=2 => records[(next() % 24) as usize] = [(next() % 10) as u32, (next() % 3) as u32, 0],
+                // Something else changes in the list (a barrier, a copy), in both.
+                3 => {
+                    plain.epoch.set(plain.epoch.get() + 1);
+                    same.epoch.set(same.epoch.get() + 1);
+                }
+                4 => frame += u64::from(next().is_multiple_of(8)),
+                _ => {}
+            }
+            // A draw: the depth target it only tests, and a few entries.
+            let tested = if next().is_multiple_of(3) { (1 + next() % 9) as usize } else { 0 };
+            let kind = if next().is_multiple_of(5) { ResourceType::Uav } else { ResourceType::Srv };
+            let entries: Vec<usize> = (0..1 + next() % 6).map(|_| (next() % 24) as usize).collect();
+            let mut told = [false; 2];
+            for (which, model) in [&plain, &same].into_iter().enumerate() {
+                TESTED_DEPTH.set((tested, false));
+                for &at in &entries {
+                    let handle = 0x7000 + at as u64 * 32;
+                    let record = records[at];
+                    // (As `table_entry`: no key without the switch, nor for
+                    // an entry read as unordered access.)
+                    let key = (which == 1 && kind != ResourceType::Uav).then_some((handle, 0x1000, kind, record, tested, frame));
+                    brought_once(key, || model.epoch.get(), || model.bring(handle, record));
+                }
+                assert_eq!(TESTED_DEPTH.get().0, tested);
+                told[which] = TESTED_DEPTH.get().1;
+            }
+            assert_eq!(told[0], told[1], "draw {draw}: whether the tested depth target is read");
+            depth_told += u32::from(told[0]);
+            assert_eq!(plain.epoch.get(), same.epoch.get(), "draw {draw}");
+            assert_eq!(*plain.states.borrow(), *same.states.borrow(), "draw {draw}");
+            // Each slot made from the same record. (The epoch a slot was
+            // last gone through at is the older or the same where entries
+            // are left as they are: that is the work left out.)
+            let (a, b) = (plain.slots.borrow(), same.slots.borrow());
+            assert_eq!(a.len(), b.len(), "draw {draw}");
+            for ((slot, (record, at)), (slot_same, (record_same, at_same))) in a.iter().zip(b.iter()) {
+                assert_eq!((slot, record), (slot_same, record_same), "draw {draw}");
+                assert!(at_same <= at, "draw {draw}");
+            }
+        }
+        assert!(depth_told > 300, "{depth_told} draws read their tested depth target");
+        // The switch left a good part of the entries as they were.
+        let (all, left) = (plain.brought.get(), plain.brought.get() - same.brought.get());
+        assert!(left > all / 10 && same.brought.get() > all / 10, "{left} of {all} left as they were");
+        TESTED_DEPTH.set((0, false));
     }
 }
 

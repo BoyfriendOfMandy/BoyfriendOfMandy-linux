@@ -85,6 +85,15 @@
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
 #             baseline again)
+#   viewsplit, tablesame, findindex, keptapart: the translation of the title's
+#             lists, where a processor profile has our layer's time (the views
+#             table's lock, table entries gone through again, the walk for the
+#             buffer that holds an address, the dynamic slots' lock), one switch
+#             each, off by default; translocks: the four at once; abtransl: the
+#             three that can turn inside a run
+#   viewgates the views table's lock taken through a gate for each reading thread
+#             (our own, for the same lock as viewsplit: one run each, and the
+#             better of the two stays)
 #   heapsys   the system's heap: play.sh asks for mimalloc since session G, which
 #             only a build with it linked in has (build-xwin.sh --diag, not with
 #             --no-mimalloc; a release build with --mimalloc). The report's "heap:"
@@ -200,6 +209,13 @@ floatshort|VICTORY_MINMAX_NONZERO=1 VICTORY_MED3_CLAMP=1|no|float min and max wi
 shadowlit|VICTORY_SHADOW_RAYS_LIT=1|no|shadow rays lit again while no ray-tracing structures are built, as before (now they count as blocked, upstream 8e53c2c5): does a regular grid of white dots in shade come back; shaders translated again
 fenceglobal0|VICTORY_UAV_FENCE_GLOBAL=0|no|programs that write only through global stores without the UAV fence at group barriers, as before (now counted, VIctory-RDNA 7bc31e7): what the fences cost the card; shaders translated again
 twinbias0|VICTORY_TWIN_BIAS=0|no|raw buffer-view twins that do not begin on 16 bytes made null again, as before session H (play.sh keeps them with a bias: null twins 700 to 8 a frame, +5.0 and +3.3 percent there): the raw twins line, and the picture; it translates again
+viewsplit|VICTORY_VIEW_SHAPES_SPLIT=1|no|the shapes of placed views under a lock of their own, the table of views in hash tables, a resource forgotten without the table taken alone (upstream 9a8249b2: on an RTX 5090 D the views lock wait -52 percent, 20.15 to 21.78 fps; the processor profile has views_read at 34.6 ms a frame at the boat and 51.0 on the street, summed over the list threads): fps, and the list threads ms in the report line of submissions (the waits for the views lock are in the log, in the 5-second line of the pass over textures picked by index)
+tablesame|VICTORY_TABLE_SAME=1|no|an entry of a table not made afresh is left as it is when the list brought the same record up to date for the same reader with nothing changed since (upstream 426f5764): fps, the report line table entries not made afresh with how many were left, and the picture (textures that stay stale or grey where a table is read twice)
+findindex|VICTORY_FIND_INDEX=1|no|the buffer that holds an address found in a sorted index with a tree of the greatest end over it, not by a walk over the 64 nearest (Darner 1f84fae: translating list calls -12 percent thread time there): fps, and the list threads ms in the report line of submissions; the same buffer is found either way
+keptapart|VICTORY_KEPT_APART=1|no|the dynamic descriptor slots of a list go back in batches, the table of heaps taken once a list and the slot lock once for 64 tables, not once each for every table (the aim of Darner 65fd27b, lock wait -61 percent there; the batch is upstream 72b7f1cc): fps, and the list threads ms in the report line of submissions; which slots a table gets is unchanged
+viewgates|VICTORY_VIEW_GATES=1|no|the table of views read through a gate of the reading thread own, 32 reader-writer words in place of one that every list thread writes at every read (gates.rs; not from another tree: the profile has views_read, which only takes that lock shared, at 34.6 and 51.0 ms a frame): fps, and the list threads ms in the report line of submissions; against base and against viewsplit
+translocks|VICTORY_VIEW_SHAPES_SPLIT=1 VICTORY_TABLE_SAME=1 VICTORY_FIND_INDEX=1 VICTORY_KEPT_APART=1|no|the four translation switches together (viewsplit, tablesame, findindex, keptapart): what they give at once, against the sum of the four runs
+abtransl|VICTORY_AB=10,VICTORY_TABLE_SAME,VICTORY_FIND_INDEX,VICTORY_KEPT_APART|no|inside one run, the three translation switches that can turn while the title runs, on and off every 10 s in all eight ways (viewsplit is read once at the start: its own run): stay 10 minutes in the world; the A/B turns lines of the report
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
