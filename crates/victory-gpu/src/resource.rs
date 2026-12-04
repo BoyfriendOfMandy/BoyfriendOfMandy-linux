@@ -2853,6 +2853,70 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     })
 }
 
+/// What the census of slots that show the stand-in asks of a title texture
+/// ([`texture_facts`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) struct TextureFacts {
+    /// Its format, as the title described it.
+    pub(crate) format: u32,
+    /// Target (1), depth (2), unordered access (4), no shader access (8).
+    pub(crate) flags: u32,
+    /// What its console layout takes in title memory.
+    pub(crate) bytes: u64,
+    /// Whether it has its host copy.
+    pub(crate) made: bool,
+    /// Whether the host refused it one (for good, or for a time that is
+    /// not over).
+    pub(crate) refused: bool,
+}
+
+/// For the census of slots that show the stand-in
+/// (`crate::descriptor::census`): what title texture `this` is and whether
+/// it has a host copy. `None` for buffers. Not a use of the texture.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn texture_facts(this: This) -> Option<TextureFacts> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    Some(TextureFacts {
+        format: r.desc.format,
+        flags: r.desc.flags & 0xf,
+        bytes: footprint(&r.desc).map_or(0, |f| f.size),
+        made,
+        refused: !made && refused_now(r.host.refused.load(Relaxed), crate::host::coarse_ms),
+    })
+}
+
+/// The format of the resource description `desc` (as words): of a view the
+/// title placed in memory, for the same census.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn placed_format(desc: &[u32; 14]) -> u32 {
+    // SAFETY: 56 bytes in the description's layout.
+    unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() }.format
+}
+
+/// Why title texture `this` has no host copy, for the same census
+/// (`crate::descriptor::census::Refusal`): refused for a time, for good, or
+/// neither.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn why_no_host_copy(this: This) -> crate::descriptor::census::Refusal {
+    use crate::descriptor::census::Refusal;
+    if this.is_null() {
+        return Refusal::NoHostCopy;
+    }
+    match resource(this).host.refused.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Refusal::NoHostCopy,
+        u64::MAX => Refusal::HostForGood,
+        _ => Refusal::HostMemory,
+    }
+}
+
 /// One line of where the card's memory is and what the queue of textures
 /// picked by index would need (`VICTORY_CARD_ACCOUNTING=1`; `draw.rs`
 /// `card_accounting` says when, and hands over the queue's side: `room`

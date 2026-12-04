@@ -3770,6 +3770,8 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Host copies of texture objects this pass made (`VICTORY_OBJECT_TEXTURES`).
+        let mut objects_made = 0u32;
         let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
@@ -4066,6 +4068,45 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
+                // Unless the pass is to make such a texture
+                // (`VICTORY_OBJECT_TEXTURES`, off by default): then its
+                // host copy is made here, with room on the card, and its
+                // slots before the next submission.
+                use crate::descriptor::host::{OBJECTS_MADE, ObjectStep, object_step, object_textures};
+                let mode = object_textures();
+                let step = object_step(
+                    mode,
+                    mode != crate::descriptor::host::ObjectTextures::Off && crate::resource::host_waits(object as This),
+                    || host.texture_slot_sampled(index),
+                    room,
+                    objects_made,
+                );
+                match step {
+                    ObjectStep::Nothing => {}
+                    ObjectStep::Make => {
+                        objects_made += 1;
+                        let made = timed(5, || crate::resource::host_copy(object as This)).is_some();
+                        OBJECTS_MADE[usize::from(!made)].fetch_add(1, Ordering::Relaxed);
+                        // This slot now (a texture the host writes has no
+                        // upload to wait for); the others that waited for
+                        // it before the next submission.
+                        if made && let Some(handle) = heap.handle(index) {
+                            let _ = host.mirror(index, handle, true);
+                        }
+                        // (A target is some MiB to some hundred: the card is
+                        // asked again after each.)
+                        room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                    }
+                    ObjectStep::Hold => {
+                        OBJECTS_MADE[2].fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Held(frame + most));
+                        continue;
+                    }
+                    // (Not told: it stays due, as the slots a pass stops
+                    // before.)
+                    ObjectStep::Wait => continue,
+                }
                 outcome(slot_outcome::NOTHING);
                 HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
                 tells.tell(index, write, Told::Done(None));
