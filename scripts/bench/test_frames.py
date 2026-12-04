@@ -922,6 +922,21 @@ class Playtest(unittest.TestCase):
         for name in list(translation) + ["translocks", "abtransl", "viewgates"]:
             self.assertNotIn(name, defaults_listed)
             self.assertNotIn(name, second_listed)
+        # The title's cache-line flush handed to the layer (flush_hook.rs, flush.rs): the hook alone, timed, and
+        # the census with it, which is not timed (its row compares with nothing). Off in the code, set by nothing
+        # in play.sh, each switch read by the code.
+        self.assertEqual(runs["flushhook"], ["VICTORY_FLUSH_HOOK=1"])
+        self.assertEqual(runs["flushcheck"], ["VICTORY_FLUSH_HOOK=1", "VICTORY_FLUSH_CHECK=1"])
+        for name in ("flushhook", "flushcheck"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        for key in ("VICTORY_FLUSH_HOOK", "VICTORY_FLUSH_CHECK"):
+            self.assertIn(f'"{key}"', sources, key)
+            self.assertNotIn(key, linux, "off unless a run asks for it")
+        with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
+            rows = {line.split("|", 1)[0]: line.rstrip("\n").split("|") for line in f if line.startswith("flush")}
+        self.assertEqual(len(rows["flushhook"]), 4)
+        self.assertEqual(rows["flushcheck"][4], "-")
         for name in ("hostfloat0", "floatshort", "shadowlit", "fenceglobal0", "twinbias0"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
@@ -1727,6 +1742,52 @@ class ReportNames(unittest.TestCase):
         # A build before them, or one that does not count: none of the lines.
         text = self.run_report(["# nothing"])
         for _, says in frames.STANDIN_LOG_LINES:
+            self.assertNotIn(says, text)
+
+    def test_the_flush_hook_says_whether_it_took_and_the_census_lines_are_surfaced(self):
+        # The lines flush_hook.rs logs (`say`), each read as the loader writes it.
+        here = os.path.dirname(os.path.abspath(__file__))
+        crates = os.path.join(here, "..", "..", "crates")
+        with open(os.path.join(crates, "victory-loader", "src", "flush_hook.rs")) as f:
+            flat = re.sub(r'\\\n\s*', "", f.read())
+        loader = "victory_loader::flush_hook"
+        lines = {
+            "off": "flush hook: off, the title's cache-line flush left as it is (VICTORY_FLUSH_HOOK=1 turns it on)",
+            "hooked: the title's flushes are recorded": "flush hook: the title's cache-line flush hooked: its calls are "
+            "recorded, the lines not written back (VICTORY_FLUSH_HOOK)",
+            "not hooked: the site's expected hash is not filled in": "flush hook: not hooked, the expected hash of the "
+            "title's bytes there is not filled in yet (victory re title-hash prints it)",
+            "not hooked: the title's bytes there are not the ones expected (another build?)": "flush hook: not hooked, "
+            "the title's bytes there are not the ones expected (another build?)",
+        }
+        for state, message in lines.items():
+            self.assertIn(message, flat, state)
+            level = "WARN" if "not hooked" in message else "INFO"
+            text = self.run_report([traced(level, loader, message, site="0x4e4b670")])
+            self.assertIn(f"flush hook (VICTORY_FLUSH_HOOK): {state}\n", text)
+        text = self.run_report([traced("WARN", loader, "flush hook: not hooked", site="0x4e4b670", why="outside the image")])
+        self.assertIn("flush hook (VICTORY_FLUSH_HOOK): not hooked site=0x4e4b670 why=outside the image\n", text)
+        # The census's lines, each as the layer begins it (the source holds the beginning): the last of each.
+        with open(os.path.join(crates, "victory-re", "src", "flush.rs")) as f:
+            source = re.sub(r'\\\n\s*', "", f.read())
+        for begins, _ in frames.FLUSH_LOG_LINES:
+            self.assertIn(begins.rstrip(), source)
+        calls = ("1201.5 calls of 300069 bytes, 2.0 of no bytes, 0 lost in the window (a thread's buffer full); in no known "
+                 "area 0.5 calls of 5 bytes; by area (calls, bytes): 58adc6912321028e 1200.0 300000, 645aab108518de72 1.0 64")
+        check = ("77 refreshes compared, changed 5907, flushed since the copy's refresh before 1000, not 4907 (flushed "
+                 "within 2 frames after 40, never 4000), first takes 65536; by area (changed, flushed, not, late, never, "
+                 "first takes): 645aab108518de72 5000 100 4900 40 4000 65536, 58adc6912321028e 900 900 0 0 0 0")
+        said = [calls, check]
+        log = [traced("INFO", "victory_gpu::flush", begins + "an earlier window") for begins, _ in frames.FLUSH_LOG_LINES]
+        log += [traced("INFO", "victory_gpu::flush", begins + text) for (begins, _), text in zip(frames.FLUSH_LOG_LINES, said)]
+        text = self.run_report(log) + "\n"
+        for (_, says), want in zip(frames.FLUSH_LOG_LINES, said):
+            self.assertIn(says + want + "\n", text)
+        self.assertNotIn("an earlier window", text)
+        # A build before the hook, or a run without it: none of the lines.
+        text = self.run_report(["# nothing"])
+        self.assertNotIn("flush hook", text)
+        for _, says in frames.FLUSH_LOG_LINES:
             self.assertNotIn(says, text)
 
     def test_the_glass_patch_says_whether_it_took(self):

@@ -3,6 +3,10 @@
 //! the card did with that memory and what it cost our layer. Records go to `victory_re::put` with
 //! `VICTORY_RE=<dir>` and `VICTORY_RE_MEM=1`, in diagnostics builds only.
 //!
+//! The flush census's check mode (`crate::flush`, `VICTORY_FLUSH_CHECK=1` with the title's flush hooked) turns
+//! the hooks on by itself, with or without `VICTORY_RE`: it names areas by the address map kept here. Without a
+//! recorder the records made are dropped where they are put (`victory_re::put`).
+//!
 //! Every hook asks [`on`] first, inline: with `VICTORY_RE` unset that is one relaxed load and a branch at the
 //! hooked site; what a hook does when it records is out of line ([`cold`]). Hooks whose arguments cost anything
 //! are written at their call sites as `if re_mem::on() { .. }`. Nothing here changes what the hooked code does:
@@ -61,7 +65,7 @@ pub fn on() -> bool {
     if tests::capturing() {
         return true;
     }
-    victory_re::recording() && mem_switch()
+    victory_re::recording() && mem_switch() || crate::flush::tracks_areas()
 }
 
 /// Whether the run records at all (the Frame records go with any recorder).
@@ -315,6 +319,8 @@ struct Chunk {
     viewed: u8,
     /// A resource the layer made itself ([`layer_made`]): it ends when its range is mapped into or freed.
     ours: bool,
+    /// Its context key, as its Chunk record has it.
+    key: ContextKey,
 }
 
 /// Physical pages of one allocation: the first page number, how many, and which were freed.
@@ -519,6 +525,7 @@ impl State {
                 addressed,
                 viewed: 0,
                 ours,
+                key: ContextKey(0),
             },
         );
         if addressed {
@@ -547,6 +554,9 @@ impl State {
             (chain, chain_len) = ([0; 6], 0);
         }
         self.keyer.made(id, parent, key);
+        if let Some(chunk) = self.chunks.get_mut(&id) {
+            chunk.key = key;
+        }
         if addressed && title_addressed(entry) {
             self.notes.push(Note::Made { id, key, address: start, size });
         }
@@ -1665,6 +1675,20 @@ pub(crate) fn chunk_at(address: u64) -> u32 {
     cold(|| with_state(|s| s.lookup(address)))
 }
 
+/// `[from, to)` in pieces, in address order and without gaps, each with the context key of the chunk that shows
+/// there (`None`: no chunk); `None` while the memory hooks keep no map. For the flush census (`crate::flush`),
+/// which names areas as the reports do.
+pub(crate) fn keyed(from: u64, to: u64) -> Option<Vec<(u64, u64, Option<u64>)>> {
+    if !on() {
+        return None;
+    }
+    Some(cold(|| {
+        with_state(|s| {
+            s.pieces(from, to).into_iter().map(|(a, b, id)| (a, b, s.chunks.get(&id).map(|c| c.key.0))).collect()
+        })
+    }))
+}
+
 /// `Shadow::update(address, len)` of `copy` begins (`mapped`: the copy is card memory the CPU maps).
 #[inline]
 pub(crate) fn refresh_asked(copy: &Shadow, mapped: bool, address: usize, len: usize) {
@@ -2076,7 +2100,9 @@ fn harness_frame(now: u64, draws: u32, submissions: u16) -> u32 {
 /// The title presented (`queue`'s present): the frame's records, then the harness's frame boundary.
 #[inline]
 pub(crate) fn presented() {
-    if !recording() {
+    // (With the flush census's check mode the map is kept without a recorder: its frames end too, so that
+    // what a frame gathers is let go.)
+    if !recording() && !crate::flush::tracks_areas() {
         return;
     }
     cold(|| {

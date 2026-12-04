@@ -3426,6 +3426,8 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         #[cfg(feature = "diagnostics")]
         crate::re_mem::copy_dropped(self.id);
+        #[cfg(feature = "diagnostics")]
+        crate::flush::copy_dropped(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5253,7 +5255,11 @@ impl Shadow {
         }
         crate::watch::parts_written_into(again_at, parts);
         let runs: &[(usize, usize, bool)] = if by_parts_into(runs, again_at, parts, cut) { cut } else { runs };
+        #[cfg(feature = "diagnostics")]
+        let flush_check = self.flush_check_before(runs);
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        self.flush_check_after(runs, flush_check);
         #[cfg(feature = "diagnostics")]
         crate::re_mem::refresh_copied(from, to, runs, re_started);
         STALE_LISTS.set(lists);
@@ -5266,6 +5272,50 @@ impl Shadow {
             MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
         }
         bytes
+    }
+
+    /// The flush census's check mode (`crate::flush`, `VICTORY_FLUSH_CHECK=1`; `None` without it, after one
+    /// load): what the copy holds of the runs a refresh is about to take again, to tell afterwards which bytes
+    /// the refresh changed. Runs never taken before have nothing to compare (an empty list each).
+    #[cfg(feature = "diagnostics")]
+    fn flush_check_before(&self, runs: &[(usize, usize, bool)]) -> Option<Vec<Vec<u8>>> {
+        if !crate::flush::checks() {
+            return None;
+        }
+        let start = self.start as usize;
+        Some(
+            runs.iter()
+                .map(|&(from, to, known)| {
+                    if !known {
+                        return Vec::new();
+                    }
+                    // SAFETY: the runs lie inside the buffer (`copy_stale` cut them to its range), so
+                    // these bytes are inside the copy's mapping; the refresh holds the copy's lock.
+                    unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), to - from) }.to_vec()
+                })
+                .collect(),
+        )
+    }
+
+    /// After the take: every byte of a run taken again that differs from what [`Shadow::flush_check_before`]
+    /// kept was changed by this refresh; the census is told, run by run. It only reads the copy.
+    #[cfg(feature = "diagnostics")]
+    fn flush_check_after(&self, runs: &[(usize, usize, bool)], before: Option<Vec<Vec<u8>>>) {
+        let Some(before) = before else {
+            return;
+        };
+        let start = self.start as usize;
+        for (&(from, to, known), was) in runs.iter().zip(&before) {
+            if !known {
+                crate::flush::first(from as u64, to as u64);
+                continue;
+            }
+            // SAFETY: as in `flush_check_before`.
+            let now = unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), to - from) };
+            let changed: Vec<(u64, u64)> =
+                changed_runs(now, was).into_iter().map(|(at, n)| ((from + at) as u64, (from + at + n) as u64)).collect();
+            crate::flush::refreshed(self.id, from as u64, to as u64, &changed);
+        }
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if

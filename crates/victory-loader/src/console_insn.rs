@@ -199,7 +199,7 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 
 /// One thread at a time changes code: a second one would take the first one's loosened
 /// protection for the page's own.
-static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page

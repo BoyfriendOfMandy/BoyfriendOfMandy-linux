@@ -94,6 +94,12 @@
 #   viewgates the views table's lock taken through a gate for each reading thread
 #             (our own, for the same lock as viewsplit: one run each, and the
 #             better of the two stays)
+#   flushhook, flushcheck: the title's cache-line flush handed to the layer
+#             (docs/reverse-engineering.md, "The title's flushes"): flushhook the
+#             hook alone, for what it costs; flushcheck the census on a diagnostics
+#             build, not timed: per area, the bytes the write tracking found
+#             changed that no flush covered (the report's last window; the log has
+#             every window)
 #   heapsys   the system's heap: play.sh asks for mimalloc since session G, which
 #             only a build with it linked in has (build-xwin.sh --diag, not with
 #             --no-mimalloc; a release build with --mimalloc). The report's "heap:"
@@ -216,6 +222,8 @@ keptapart|VICTORY_KEPT_APART=1|no|the dynamic descriptor slots of a list go back
 viewgates|VICTORY_VIEW_GATES=1|no|the table of views read through a gate of the reading thread own, 32 reader-writer words in place of one that every list thread writes at every read (gates.rs; not from another tree: the profile has views_read, which only takes that lock shared, at 34.6 and 51.0 ms a frame): fps, and the list threads ms in the report line of submissions; against base and against viewsplit
 translocks|VICTORY_VIEW_SHAPES_SPLIT=1 VICTORY_TABLE_SAME=1 VICTORY_FIND_INDEX=1 VICTORY_KEPT_APART=1|no|the four translation switches together (viewsplit, tablesame, findindex, keptapart): what they give at once, against the sum of the four runs
 abtransl|VICTORY_AB=10,VICTORY_TABLE_SAME,VICTORY_FIND_INDEX,VICTORY_KEPT_APART|no|inside one run, the three translation switches that can turn while the title runs, on and off every 10 s in all eight ways (viewsplit is read once at the start: its own run): stay 10 minutes in the world; the A/B turns lines of the report
+flushhook|VICTORY_FLUSH_HOOK=1|no|the title cache-line flush hooked (one function of the title, its bytes checked by hash first; its calls recorded in a buffer a thread and drained once a frame, the lines not written back): what the hook alone costs, fps and frame times against base; the report flush hook line says whether it took, and the flushes line the calls and bytes a frame
+flushcheck|VICTORY_FLUSH_HOOK=1 VICTORY_FLUSH_CHECK=1|no|the flush census, on a diagnostics build: every refresh of a host copy compared with the title flushes, per area by the key the reports use (the memory hooks keep their address map for it): the bytes found changed, those a flush covered, and those none did (not: 0 over a long run means the flushes are a complete list of that area changes); slow, so not timed; play several minutes, the log has a line a window|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)

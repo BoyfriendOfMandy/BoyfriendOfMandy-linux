@@ -107,6 +107,18 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// The BLAKE3 hash of a range of an executable's code, for a site table that keeps an offset, a length and a
+    /// hash and never bytes. Prints the 64 hex characters and nothing else; refuses an executable inside the
+    /// source tree.
+    TitleHash {
+        executable: PathBuf,
+        /// The range's start, an offset into the image (hexadecimal, with or without 0x).
+        #[arg(long, value_parser = hex_offset)]
+        offset: u32,
+        /// The range's length in bytes (decimal).
+        #[arg(long)]
+        len: u32,
+    },
     /// Function fingerprints of an executable's exception table: offset, length, masked hash. Local output only.
     Fingerprint {
         executable: PathBuf,
@@ -114,6 +126,13 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+}
+
+/// An image offset as the reports write it: hexadecimal, with `+`, `0x` or neither before it.
+fn hex_offset(text: &str) -> Result<u32, String> {
+    let digits = text.trim_start_matches('+');
+    let digits = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits);
+    u32::from_str_radix(digits, 16).map_err(|e| format!("not a hexadecimal image offset: {e}"))
 }
 
 pub(crate) fn run(options: Options) -> Result<()> {
@@ -161,6 +180,11 @@ pub(crate) fn run(options: Options) -> Result<()> {
             keys,
             output,
         } => said(commands::sites_to(&files, &keys, &output)),
+        Command::TitleHash {
+            executable,
+            offset,
+            len,
+        } => said(commands::title_hash(&executable, offset, len)),
         Command::Fingerprint { executable, output } => fingerprint(&executable, &output),
     }
 }
@@ -306,6 +330,16 @@ mod tests {
             (files.len(), keys, output),
             (2, PathBuf::from("keys.txt"), PathBuf::from("offsets.txt"))
         );
+        // An offset as the reports write it, in hexadecimal; the length in decimal.
+        for offset in ["0x4e4b670", "4e4b670", "+0x4e4b670"] {
+            assert!(matches!(
+                parse(&["title-hash", "title.bin", "--offset", offset, "--len", "30"]),
+                Ok(Command::TitleHash { offset: 0x4e4b670, len: 30, .. })
+            ));
+        }
+        assert!(parse(&["title-hash", "title.bin", "--offset", "0xzz", "--len", "30"]).is_err());
+        assert!(parse(&["title-hash", "title.bin", "--offset", "0x10"]).is_err());
+        assert!(parse(&["title-hash", "title.bin", "--len", "30"]).is_err());
         // What the spec requires is required.
         assert!(parse(&["sites", "a.vre", "-o", "offsets.txt"]).is_err());
         assert!(parse(&["sites", "--keys", "keys.txt", "-o", "offsets.txt"]).is_err());
@@ -363,6 +397,17 @@ mod tests {
                 .contains("inside the source tree")
                 && !inside.exists()
         );
+        // title-hash refuses an executable inside the source tree, and a file that is no image.
+        for executable in [inside.clone(), tmp.path().join("a.vre")] {
+            let refused = run(Options {
+                command: Command::TitleHash {
+                    executable,
+                    offset: 0x1000,
+                    len: 30,
+                },
+            });
+            assert!(refused.is_err());
+        }
         // A file that is no image is refused before anything is written.
         let outside = tmp.path().join("functions.tsv");
         let refused = run(Options {

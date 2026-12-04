@@ -115,6 +115,34 @@ pub fn fingerprints(image: &[u8]) -> Result<Vec<FunctionPrint>, PeError> {
     Ok(prints)
 }
 
+/// The BLAKE3 hash of the `length` bytes at image offset `offset`, as the executable's file `image` holds them:
+/// read through the section table, as a function's bytes are for [`fingerprints`]. For a site table that keeps
+/// an offset, a length and a hash and no bytes (`victory re title-hash`). These are the bytes the mapped image
+/// has there unless a base relocation lies in the range. A range of no bytes, or one the file does not hold
+/// within one section, is refused.
+pub fn range_hash(image: &[u8], offset: u32, length: u32) -> Result<blake3::Hash, PeError> {
+    let kind = object::FileKind::parse(image)?;
+    if kind != object::FileKind::Pe64 {
+        return Err(PeError::Unsupported(format!(
+            "expected PE32+, found {kind:?}"
+        )));
+    }
+    if length == 0 {
+        return Err(PeError::Malformed("a range of no bytes".to_owned()));
+    }
+    let file = PeFile64::parse(image)?;
+    let bytes = file
+        .section_table()
+        .pe_data_at(image, offset)
+        .and_then(|data| data.get(..length as usize))
+        .ok_or_else(|| {
+            PeError::Malformed(format!(
+                "0x{offset:x} and the {length} bytes from it are not in the file within one section"
+            ))
+        })?;
+    Ok(blake3::hash(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +379,23 @@ mod tests {
         let last = prints.last().unwrap();
         assert!(last.offset + last.length <= info.size_of_image);
         assert_eq!(fingerprints(&data).unwrap(), prints);
+    }
+
+    /// A range's hash is the BLAKE3 of the file's bytes at that image offset, wherever in a section it lies;
+    /// a range of no bytes, one that leaves its section or the image, and a file that is no image are refused.
+    #[test]
+    fn a_range_is_hashed_as_the_file_holds_it() {
+        let bytes = body(9, 30);
+        let d = image(&[(0x1230, bytes.clone()), (0x1100, body(3, 64))], &[]);
+        assert_eq!(range_hash(&d, 0x1230, 30).unwrap(), blake3::hash(&bytes));
+        assert_eq!(range_hash(&d, 0x1234, 20).unwrap(), blake3::hash(&bytes[4..24]));
+        assert_ne!(range_hash(&d, 0x1230, 29).unwrap(), blake3::hash(&bytes));
+        // The section's last byte is in; one more is not.
+        let end = TEXT_RVA + TEXT_SIZE as u32;
+        assert!(range_hash(&d, end - 1, 1).is_ok());
+        for (offset, length) in [(0x1230, 0), (end - 1, 2), (end, 1), (0x10, 4), (0x9000, 30), (u32::MAX, 30)] {
+            assert!(range_hash(&d, offset, length).is_err(), "{offset:#x} {length}");
+        }
+        assert!(range_hash(b"not an image", 0x1230, 30).is_err());
     }
 }

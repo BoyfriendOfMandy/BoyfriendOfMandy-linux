@@ -1000,6 +1000,10 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // (The title's flushes of the frame, with `VICTORY_FLUSH_HOOK=1`: one load without it. Before the memory
+    // hooks' frame ends, whose map names their areas.)
+    #[cfg(windows)]
+    crate::flush::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::re_mem::presented();
     // (For `VICTORY_JOIN_PARTS_DRAWS`: how many draws this frame ran.)

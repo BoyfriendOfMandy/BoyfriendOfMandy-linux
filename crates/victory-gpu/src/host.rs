@@ -12726,6 +12726,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        crate::flush::line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
         let (prelude_ms, walks_ms) = finer_line(frames);
         // Taken every window, logged or not: the reads are the window's.

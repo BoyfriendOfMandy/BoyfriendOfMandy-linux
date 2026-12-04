@@ -32,6 +32,10 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// The title's cache-line flushes (`VICTORY_FLUSH_HOOK=1`): the handler the loader's hook jumps to, and the
+/// layer's side of it.
+#[cfg(windows)]
+pub use victory_gpu::flush as title_flush;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 /// A thread of ours kept off the frame's cores (the reverse-engineering harness's writer).

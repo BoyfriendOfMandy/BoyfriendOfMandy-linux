@@ -125,6 +125,16 @@ STANDIN_LOG_LINES = (
         "texture objects the pass made host copies of (since the start): ",
     ),
 )
+# The log's lines on the title's cache-line flushes (victory-re flush.rs; VICTORY_FLUSH_HOOK=1), once a window,
+# each as the layer begins it and as the report says it: the calls by area, and with VICTORY_FLUSH_CHECK=1 (a
+# diagnostics build) the bytes refreshes found changed against them.
+FLUSH_LOG_LINES = (
+    ("the title's flushes, a frame (VICTORY_FLUSH_HOOK): ", "the title's flushes, a frame (the last window): "),
+    (
+        "bytes refreshes found changed against the title's flushes, this window (VICTORY_FLUSH_CHECK): ",
+        "changed bytes against the title's flushes (the last window): ",
+    ),
+)
 # Wine's wait settings (Proton's own launcher sets all three; play.sh none).
 WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
@@ -502,6 +512,22 @@ def report(path, defaults):
         else:
             state = scrub(said, 200)
         out.append("glass reflections (VICTORY_GLASS_SSR): " + state)
+    # The loader's hook of the title's cache-line flush (flush_hook.rs, VICTORY_FLUSH_HOOK): whether it took. A
+    # build before it logs nothing.
+    flush = last("flush hook: ")
+    if flush:
+        said = flush.split("flush hook: ", 1)[1]
+        if said.startswith("off,"):
+            state = "off"
+        elif "cache-line flush hooked" in said:
+            state = "hooked: the title's flushes are recorded"
+        elif "is not filled in yet" in said:
+            state = "not hooked: the site's expected hash is not filled in"
+        elif "another build" in said:
+            state = "not hooked: the title's bytes there are not the ones expected (another build?)"
+        else:
+            state = scrub(said, 200)
+        out.append("flush hook (VICTORY_FLUSH_HOOK): " + state)
     sync = sorted(f"{m.group(1)}={m.group(2)}" for m in map(WINE_SYNC.match, head) if m)
     out.append("wine wait settings: " + (" ".join(sync) if sync else "none set"))
     switches = []
@@ -630,6 +656,12 @@ def report(path, defaults):
         found = last(begins)
         if found:
             out.append(says + scrub(found.split(begins, 1)[1], 1200))
+    # The flush census's lines of the log: the last of each (a check run is judged by every window's "not",
+    # which the log has; this is the last).
+    for begins, says in FLUSH_LOG_LINES:
+        found = last(begins)
+        if found:
+            out.append(says + scrub(found.split(begins, 1)[1], 1600))
 
     by_address = last("title memory by address:", "copies in all")
     m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)

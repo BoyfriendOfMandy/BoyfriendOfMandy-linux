@@ -46,6 +46,10 @@ pub mod dxgi;
 #[cfg(windows)]
 mod external;
 pub mod fence;
+/// `VICTORY_FLUSH_HOOK=1`: the title's cache-line flushes, drained once a frame and counted; with
+/// `VICTORY_FLUSH_CHECK=1` in a diagnostics build, compared with what the write tracking finds changed.
+#[cfg(windows)]
+pub mod flush;
 pub mod frame;
 /// `VICTORY_FRAMETIME` and `VICTORY_FRAMELOG`: CSV logs for benchmarks (the meter in `host.rs` feeds them).
 #[cfg_attr(not(windows), allow(dead_code))]

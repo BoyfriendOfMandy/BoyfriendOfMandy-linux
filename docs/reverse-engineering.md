@@ -919,6 +919,90 @@ run against a stand-in in the tests. Its first run on your machine is its first 
 particular, check a few `<==` marks against Ghidra's own window before trusting them. If the marks cannot be read
 from Ghidra, the text is written without them.
 
+## The title's flushes: a hook and a census
+
+**What the function is** (our words for what the decompile pass above showed; no code of the title's is in the
+tree). The title has one small leaf function, at image offset `+0x4e4b670`, 30 bytes long: it takes a start and
+a length and writes back every 64-byte cache line from the start, rounded down to a line, up to the range's
+last byte. It returns nothing and touches no other memory. On the console that is how the processor makes bytes
+it has just written visible to the card. At least eight functions of the title call it right after filling
+memory the card reads; the usual shape is: take a small block from the constants ring, fill it, flush exactly
+what was filled, bind it. Samples put most of those calls in area `58adc6912321028e`, a 174 MiB placed heap
+our layer spends about 7.6 ms a frame on (asking, refresh copies, compares). Whether the title flushes the
+layer's costlier areas too (`645aab108518de72`, the two layer-made BC1 texture areas) is not known: the census
+below is how to find out.
+
+On a PC the flush does nothing we need (the card's reads of PC memory go through the processor's own coherent
+caches, and our layer copies the bytes itself), but **each call names exactly the bytes the title changed for
+the card.** If, for an area, every byte the layer's write tracking finds changed was also flushed, the layer
+could take the flushed ranges as that area's changes and stop guarding, scanning and comparing it. Nothing of
+that is built. What is built is the hook and the census that answers the "if".
+
+**The hook** (`VICTORY_FLUSH_HOOK=1`; off without it; any build). Before any title thread runs, the loader
+compares the 30 bytes at that offset of the mapped image with an expected BLAKE3
+(`crates/victory-loader/src/flush_hook.rs`; as `glass_ssr.rs`, the tree holds the offset, the length and the
+hash, never bytes) and then writes a 14-byte absolute jump over the function's entry, to a handler of ours
+(`crates/victory-re/src/flush.rs`). Bytes that differ (another build), or a site whose hash is not filled in,
+leave everything alone with one line in the log. The handler keeps every register, puts the two arguments into
+a buffer of the calling thread (16,384 calls between two drains; more are counted lost), and returns to the
+title's caller. It does not write the lines back: on a PC a line still in a cache and a line written back read
+the same to everything that reads it. The layer drains the buffers once a frame, at the present
+(`crates/victory-gpu/src/flush.rs`).
+
+The expected hash of a site comes from the owner's executable, never from an agent:
+
+```sh
+scripts/linux/re/victory.sh re title-hash /path/to/the/title.exe --offset 0x4e4b670 --len 30
+```
+
+It prints the 64 hex characters and nothing else, reads the range from the file through the section table,
+and refuses an executable inside the checkout. The file's bytes are the mapped image's unless a base
+relocation lies in the range (a leaf like this one holds no absolute address).
+
+**The census** counts, and changes nothing: the write tracking asks, guards, compares and copies as without
+it. One line a window of the log, and `scripts/bench/frames.py report` gives the last of each:
+
+- `the title's flushes, a frame (VICTORY_FLUSH_HOOK): ...`: calls and bytes a frame, calls of no bytes, calls
+  lost, calls in no known area, and the busiest areas by the context key the reports use. The layer knows
+  areas only while the memory hooks keep their address map: in a `--mem` session, or in check mode. Without
+  the map the line gives the totals and says so.
+- `bytes refreshes found changed against the title's flushes, this window (VICTORY_FLUSH_CHECK): ...`, with
+  `VICTORY_FLUSH_CHECK=1` beside the hook in a diagnostics build (**check mode**). At every refresh of a host
+  copy by the write tracking, the pages it takes again are compared before and after the take. Every byte the
+  refresh changed in the copy is looked up: did a flush cover its cache line since this copy's refresh of
+  those bytes before? Per area and window the line gives the bytes changed, those flushed, those **not**, and of
+  those not: the bytes a flush covered within two frames after (`late`: a refresh that ran between the title's
+  write and its flush) and those none did (`never`). `first takes` are pages a copy took for the first time,
+  with nothing to compare. **"not" is the whole question**: 0 for an area over a long run, in every window,
+  says the flushes are a complete list of that area's changes. A window that lost flushes says `NOT COMPLETE`.
+
+Check mode turns the memory hooks' address map on by itself (no `VICTORY_RE` needed; with none, nothing is
+written) and copies everything a refresh takes a second time, so it is slow: a check run is not a timed run.
+What it cannot tell apart, all read as "not" where no flush covers them: what shaders wrote that a landing put
+into the copy during the refresh, and writes into title memory by anything that never flushes (the runtime's
+own, DirectStorage's). And one thing it can miss: a flush that came late for one change stays on the books and
+covers a later change of the same lines. Memory that is not write-watched is copied whole at every refresh and
+is not compared.
+
+Playtest rows (`scripts/linux/playtest.sh`): `flushhook`, the hook alone, timed against the baseline (what it
+costs); `flushcheck`, the hook and check mode, not timed (the census). For areas in the same terms as a
+session's report, the census also runs inside a memory session:
+`VICTORY_FLUSH_HOOK=1 VICTORY_FLUSH_CHECK=1 scripts/linux/re/session.sh --mem ...`.
+
+**What would follow** if the census shows "not" at 0 for an area, across the sessions a key is trusted over
+(not built here): that area's host copies take the flushed line ranges, drained before each submission, as
+their change list; the area's pages are no longer asked about, guarded or compared; and a check like this
+one stays as a diagnostics switch that proves it per run. Open before that: what a lost flush does (a full
+buffer must fall back to tracking, not drop a change), first takes, shader writes landing in the same area,
+and a per-area table by build, like the placement table.
+
+**Status.** Tested without the title: the site check and the jump (a synthetic 30-byte function of our own,
+hooked and called, on Windows and under Wine), the handler (its arguments kept, every register given back),
+the buffers and their drain, the census's arithmetic against a byte-at-a-time form, the check at a real
+refresh of watched memory, `title-hash`, the log lines and the report. **Never run with the title**: that the
+hooked function is reached, what a frame's calls cost, and every number of the census are the owner's first
+run to show.
+
 ## An agent and the static view (optional)
 
 Without anything more, an agent can run the fact passes of `pass.sh` and read the fact files: that is the
@@ -998,4 +1082,5 @@ What enforces it:
 | `scripts/linux/re/test_re.py`, `test_perf_mem_join.py`, `test_perf_cpu.py` | the tests: `python3 -m unittest` in `scripts/linux/re` |
 | `crates/victory-re/` | the records, the classifier, the hazard interpreter, check mode's rules, the reports: `cargo test -p victory-re` |
 | `crates/victory-gpu/src/re_mem.rs`, `re_read.rs`, `re_frame.rs`, `re_check.rs`, `replay/prune.rs` | the layer's hooks: memory, the read watch, frame structure, check mode, the replay proof |
+| `crates/victory-loader/src/flush_hook.rs`, `crates/victory-re/src/flush.rs`, `crates/victory-gpu/src/flush.rs` | the title's flushes (`VICTORY_FLUSH_HOOK`, `VICTORY_FLUSH_CHECK`): the hook at load, the handler, buffers and census arithmetic, the layer's drain and check |
 | `crates/victory-re/src/place.rs`, `crates/victory-gpu/src/re_place.rs`, `notes/PLACE-PLAN.md` | placement by table (`VICTORY_PLACE`): the decision, the layer's switch and hooks, the study and what is blocked |

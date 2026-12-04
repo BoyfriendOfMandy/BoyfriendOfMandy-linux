@@ -817,6 +817,25 @@ pub fn sites_to(files: &[PathBuf], keys: &Path, out: &Path) -> Result<String, Er
     Ok(summary)
 }
 
+/// `victory re title-hash`: the BLAKE3 hash, as 64 hex characters and a line end, of the `length` bytes at image
+/// offset `offset` of the executable `exe`, read from its file through the section table. For a site table that
+/// keeps an offset, a length and a hash of the title's code and never its bytes (victory-loader `flush_hook`,
+/// `glass_ssr`). Only the hash is given: no byte of the file. An executable inside the source tree is refused
+/// before it is read (the title's files stay outside it).
+pub fn title_hash(exe: &Path, offset: u32, length: u32) -> Result<String, Error> {
+    if let Some(root) = crate::writer::checkout_above(exe) {
+        return Err(format!(
+            "{} is inside the source tree at {}; an executable is hashed where it lies, outside it",
+            exe.display(),
+            root.display()
+        )
+        .into());
+    }
+    let image = with_path(std::fs::read(exe), exe)?;
+    let hash = with_path(victory_pe::fingerprint::range_hash(&image, offset, length), exe)?;
+    Ok(format!("{}\n", hash.to_hex()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1455,5 +1474,79 @@ mod tests {
         let markdown = std::fs::read_to_string(out.join("report.md")).unwrap();
         assert!(markdown.contains(&format!("| {:016x} (the layer's, for a placed view: 2D texture, format 71", shown.0)));
         assert!(!markdown.contains("(no title frame) | placed"));
+    }
+
+    /// A small PE32+ file of our own: one code section at image offset 0x1000 (file offset 0x200), 0x400 bytes
+    /// of a seeded pattern. Nothing of any real executable.
+    fn made_up_image() -> Vec<u8> {
+        let mut d = vec![0u8; 0x600];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"MZ");
+        put(0x3c, &0x40u32.to_le_bytes());
+        put(0x40, b"PE\0\0");
+        put(0x44, &0x8664u16.to_le_bytes());
+        put(0x46, &1u16.to_le_bytes()); // sections
+        put(0x54, &240u16.to_le_bytes()); // optional header size
+        put(0x56, &0x22u16.to_le_bytes());
+        let opt = 0x58;
+        put(opt, &0x20bu16.to_le_bytes());
+        put(opt + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(opt + 32, &0x1000u32.to_le_bytes());
+        put(opt + 36, &0x200u32.to_le_bytes());
+        put(opt + 56, &0x2000u32.to_le_bytes());
+        put(opt + 60, &0x200u32.to_le_bytes());
+        put(opt + 108, &16u32.to_le_bytes());
+        let section = opt + 240;
+        put(section, b".text\0\0\0");
+        put(section + 8, &0x400u32.to_le_bytes());
+        put(section + 12, &0x1000u32.to_le_bytes());
+        put(section + 16, &0x400u32.to_le_bytes());
+        put(section + 20, &0x200u32.to_le_bytes());
+        put(section + 36, &0x6000_0020u32.to_le_bytes());
+        for i in 0..0x400usize {
+            d[0x200 + i] = (i as u8).wrapping_mul(37) ^ (i >> 3) as u8 ^ 0xa5;
+        }
+        d
+    }
+
+    /// `title-hash` gives the hash of the file's bytes at an image offset and nothing else: one line of 64 hex
+    /// characters. It refuses an executable inside the source tree (unread: one that is no image is refused
+    /// for where it lies), a range the file does not hold, and a file that is no image.
+    #[test]
+    fn title_hash_gives_only_the_hash_and_refuses_the_source_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = made_up_image();
+        let exe = tmp.path().join("made-up.exe");
+        std::fs::write(&exe, &image).unwrap();
+        let said = title_hash(&exe, 0x1230, 30).unwrap();
+        let bytes = &image[0x200 + 0x230..0x200 + 0x230 + 30];
+        assert_eq!(said, format!("{}\n", blake3::hash(bytes).to_hex()));
+        assert_eq!(said.len(), 65);
+        assert!(said.trim_end().bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        // The hash a site table would hold compares equal to the mapped bytes' (victory-loader's check).
+        assert_ne!(title_hash(&exe, 0x1230, 29).unwrap(), said);
+        assert_ne!(title_hash(&exe, 0x1231, 30).unwrap(), said);
+        for (offset, length) in [(0x1230, 0), (0x13f0, 30), (0x10, 30), (0x5000, 30)] {
+            let refused = title_hash(&exe, offset, length).unwrap_err().to_string();
+            assert!(refused.contains("made-up.exe"), "{refused}");
+        }
+        let text = tmp.path().join("notes.txt");
+        std::fs::write(&text, "not an image").unwrap();
+        assert!(title_hash(&text, 0x1230, 30).is_err());
+        assert!(title_hash(&tmp.path().join("none.exe"), 0x1230, 30).is_err());
+        // Inside a source tree: refused, whether it is an image or not, there or not.
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(tree.join("deep")).unwrap();
+        std::fs::write(tree.join(".victory-root"), "").unwrap();
+        let inside = tree.join("deep").join("made-up.exe");
+        std::fs::write(&inside, &image).unwrap();
+        for path in [inside, tree.join("notes.txt"), tree.join("none.exe")] {
+            let refused = title_hash(&path, 0x1230, 30).unwrap_err().to_string();
+            assert!(refused.contains("inside the source tree"), "{refused}");
+        }
+        // And this checkout itself.
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let refused = title_hash(&here, 0x1230, 30).unwrap_err().to_string();
+        assert!(refused.contains("inside the source tree"), "{refused}");
     }
 }
