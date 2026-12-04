@@ -857,6 +857,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+ "victory-pe",
 ]
 
 [[package]]
