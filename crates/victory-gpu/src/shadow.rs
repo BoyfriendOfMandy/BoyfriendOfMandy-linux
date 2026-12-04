@@ -6176,9 +6176,161 @@ struct Entry {
 ///
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: std::sync::RwLock<Buffers> = std::sync::RwLock::new(Buffers::new());
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+/// The buffers that begin at or below an address which are asked, highest
+/// first, whether they hold a range ([`Buffers::find`]): a range the nearest
+/// of them do not hold is taken to be outside every buffer.
+const NEAREST: usize = 64;
+
+/// The title's buffers by (start address, resource), and for
+/// `VICTORY_FIND_INDEX=1` their index.
+///
+/// Read as the map it holds. It is changed through its own methods only,
+/// which let the index go when a buffer comes or goes; what else changes an
+/// entry ([`Buffers::get_mut`], [`Buffers::range_mut`]) changes its copy and
+/// never its end.
+struct Buffers {
+    map: BTreeMap<(u64, usize), Entry>,
+    /// The map's keys and ends for [`Buffers::find`], made at the first ask
+    /// after a buffer came or went (under the lock the ask holds).
+    index: std::sync::OnceLock<BufferIndex>,
+}
+
+impl std::ops::Deref for Buffers {
+    type Target = BTreeMap<(u64, usize), Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl Buffers {
+    const fn new() -> Self {
+        Buffers {
+            map: BTreeMap::new(),
+            index: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.index.take();
+        self.map.insert(key, entry)
+    }
+
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        self.index.take();
+        self.map.remove(key)
+    }
+
+    /// An entry, to give it its copy or take that away (not to change its
+    /// end: the index has it).
+    fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
+        self.map.get_mut(key)
+    }
+
+    /// Entries, as [`Buffers::get_mut`] gives one.
+    fn range_mut(
+        &mut self,
+        range: impl std::ops::RangeBounds<(u64, usize)>,
+    ) -> std::collections::btree_map::RangeMut<'_, (u64, usize), Entry> {
+        self.map.range_mut(range)
+    }
+
+    /// The buffer that holds `[address, end)`: of the [`NEAREST`] buffers
+    /// that begin at or below `address`, the highest that ends at or after
+    /// `end` (the innermost, where buffers lie inside buffers).
+    fn find(&self, address: u64, end: u64) -> Option<(&(u64, usize), &Entry)> {
+        self.find_as(address, end, find_index())
+    }
+
+    /// [`Buffers::find`], by the index if `indexed` and else by the walk.
+    fn find_as(&self, address: u64, end: u64, indexed: bool) -> Option<(&(u64, usize), &Entry)> {
+        if !indexed {
+            return self.map.range(..=(address, usize::MAX)).rev().take(NEAREST).find(|(_, e)| e.end >= end);
+        }
+        let index = self.index.get_or_init(|| BufferIndex::of(&self.map));
+        self.map.get_key_value(&index.find(address, end, NEAREST)?)
+    }
+}
+
+/// Whether [`Buffers::find`] goes by the buffers' index ([`BufferIndex`]):
+/// `VICTORY_FIND_INDEX=1`. Off by default: the map is walked, as before.
+fn find_index() -> bool {
+    crate::asked_for!("VICTORY_FIND_INDEX")
+}
+
+/// The buffers in the map's order with a tree of their ends over them, so
+/// that "the last buffer beginning at or below an address that ends at or
+/// after an end" is a dozen steps however many buffers lie in between.
+///
+/// The walk goes down the map from the address until a buffer holds the
+/// range or [`NEAREST`] were asked. Buffers nest (the title's big buffers
+/// with hundreds of small ones inside), and a range outside every buffer
+/// (answered by a window) holds nowhere, so such an ask walks all of them,
+/// through the map's nodes, every time it is made: those answers are not
+/// remembered ([`FOUND`] keeps buffers' only).
+///
+/// From Darner 1f84fae (its `DARNER_FIND_INDEX`), where the walk ends at
+/// the bound the longest buffer sets and passed 272 entries a search on
+/// average. Here it ends after [`NEAREST`] entries, so the index answers
+/// with that bound too: a buffer further down than that is not found, as
+/// the walk does not find it.
+struct BufferIndex {
+    /// The map's keys, in its order.
+    keys: Vec<(u64, usize)>,
+    /// Leaves from `size` on: each buffer's end, by its place in `keys`
+    /// (0 past the last); above them the greater of the two below.
+    ends: Vec<u64>,
+    /// The leaves' count: a power of two, at least one.
+    size: usize,
+}
+
+impl BufferIndex {
+    fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
+        let size = map.len().next_power_of_two().max(1);
+        let mut ends = vec![0u64; 2 * size];
+        let mut keys = Vec::with_capacity(map.len());
+        for (at, (key, entry)) in map.iter().enumerate() {
+            keys.push(*key);
+            ends[size + at] = entry.end;
+        }
+        for node in (1..size).rev() {
+            ends[node] = ends[2 * node].max(ends[2 * node + 1]);
+        }
+        Self { keys, ends, size }
+    }
+
+    /// Of the `nearest` last buffers in the map's order that begin at or
+    /// below `address`, the last that ends at or after `end` (`end` is
+    /// above 0, which is what the places past the last buffer hold).
+    fn find(&self, address: u64, end: u64, nearest: usize) -> Option<(u64, usize)> {
+        let below = self.keys.partition_point(|key| *key <= (address, usize::MAX));
+        let last = below.checked_sub(1)?;
+        let mut node = self.size + last;
+        if self.ends[node] < end {
+            // Up, until what lies to the left of the way come holds one.
+            loop {
+                if node == 1 {
+                    return None;
+                }
+                if node & 1 == 1 && self.ends[node - 1] >= end {
+                    node -= 1;
+                    break;
+                }
+                node >>= 1;
+            }
+            // Down to the last of them.
+            while node < self.size {
+                node = if self.ends[2 * node + 1] >= end { 2 * node + 1 } else { 2 * node };
+            }
+        }
+        let at = node - self.size;
+        (last - at < nearest).then(|| self.keys[at])
+    }
+}
+
+fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -6238,7 +6390,7 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -6347,7 +6499,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    buffers_read().find(address, end).and_then(|(_, e)| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -6358,7 +6510,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match map.find(address, end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
@@ -6375,12 +6527,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = map.find(address, end).map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
@@ -6672,8 +6819,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    map.find(address, end).map(|(k, e)| (k.0, e.end - k.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
@@ -7384,6 +7530,156 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
         );
+    }
+}
+
+#[cfg(test)]
+mod find_index_tests {
+    use super::{Buffers, Entry, NEAREST};
+
+    fn numbers(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    fn entry(start: u64, len: u64) -> Entry {
+        Entry { end: start + len, shadow: None }
+    }
+
+    /// The same ask by the walk and by the index: the buffer found.
+    fn both(buffers: &Buffers, address: u64, end: u64) -> [Option<((u64, usize), u64)>; 2] {
+        [false, true].map(|indexed| buffers.find_as(address, end, indexed).map(|(key, entry)| (*key, entry.end)))
+    }
+
+    /// `VICTORY_FIND_INDEX=1` finds the buffer the walk finds, or none where
+    /// the walk finds none: buffers inside buffers, buffers sharing a start,
+    /// ranges outside every buffer and across a buffer's end, an empty map,
+    /// and after buffers came, went and came back with another length.
+    #[test]
+    fn the_index_finds_what_the_walk_finds() {
+        let mut buffers = Buffers::new();
+        assert_eq!(both(&buffers, 0x1000, 0x1040), [None, None]);
+        let mut next = numbers(0x9E37_79B9_7F4A_7C15);
+        let base = 0x7d00_0000_0000_u64;
+        let mut live: Vec<(u64, usize)> = Vec::new();
+        let (mut held, mut asks) = (0, 0);
+        for round in 0..40 {
+            for _ in 0..60 {
+                let id = 1 + (next() % 50) as usize;
+                let start = base + (next() % 4096) * 64;
+                let len = match next() % 8 {
+                    0 => 64 << 10,
+                    1 => 4 << 10,
+                    _ => 64 + (next() % 8) * 64,
+                };
+                // (The same buffer again, with another length, takes the
+                // place of the one that was there.)
+                buffers.insert((start, id), entry(start, len));
+                live.retain(|key| *key != (start, id));
+                live.push((start, id));
+            }
+            for _ in 0..(round % 3) * 20 {
+                let key = live.swap_remove((next() % live.len() as u64) as usize);
+                assert!(buffers.remove(&key).is_some());
+            }
+            assert_eq!(buffers.len(), live.len());
+            for _ in 0..2000 {
+                let address = base - 512 + next() % (4096 * 64 + (80 << 10));
+                let end = address + 1 + next() % 300;
+                let [walked, indexed] = both(&buffers, address, end);
+                assert_eq!(indexed, walked, "round {round}: {address:#x}..{end:#x}");
+                held += usize::from(walked.is_some());
+                asks += 1;
+            }
+        }
+        // Both kinds of answer were asked for, thousands of times each.
+        assert!(held > 8_000 && asks - held > 2_000, "{held} of {asks}");
+    }
+
+    /// The walk asks the [`NEAREST`] buffers at or below the address and no
+    /// more: a big buffer with more small ones than that inside it, below
+    /// the ask, is not found by it, and so not by the index either; with
+    /// one fewer it is found by both.
+    #[test]
+    fn the_index_stops_where_the_walk_stops() {
+        let big = 0x6000_0000_u64;
+        let mut buffers = Buffers::new();
+        buffers.insert((big, 1), entry(big, 1 << 20));
+        for n in 0..NEAREST as u64 {
+            buffers.insert((big + 0x1000 + n * 0x100, 2), entry(big + 0x1000 + n * 0x100, 0x100));
+        }
+        // A range across the small ones' ends, above the last of them: only
+        // the big one holds it, and it is the 65th down.
+        let (address, end) = (big + 0x8_0000, big + 0x8_0200);
+        assert_eq!(both(&buffers, address, end), [None, None]);
+        // From inside the last small one but one, across its end: the big one is the 64th.
+        let inside = big + 0x1000 + (NEAREST as u64 - 2) * 0x100 + 0x80;
+        assert_eq!(both(&buffers, inside, inside + 0x100), [Some(((big, 1), big + (1 << 20))); 2]);
+        // And the innermost holder wins.
+        assert_eq!(both(&buffers, inside, inside + 0x40).map(|found| found.map(|(key, _)| key.1)), [Some(2); 2]);
+        // One small buffer gone: the big one is among the nearest again.
+        buffers.remove(&(big + 0x1000, 2));
+        assert_eq!(both(&buffers, address, end), [Some(((big, 1), big + (1 << 20))); 2]);
+        // Below every buffer, and past every end.
+        assert_eq!(both(&buffers, big - 1, big + 1), [None, None]);
+        assert_eq!(both(&buffers, big + (1 << 20) - 1, big + (1 << 20) + 1), [None, None]);
+    }
+
+    /// Several threads ask while another registers and unregisters buffers,
+    /// as the recording threads and the title's do: under the lock each ask
+    /// holds, the index (made anew at the first ask after every change, by
+    /// whichever thread asks first) answers as the walk does.
+    #[test]
+    fn the_index_holds_while_buffers_come_and_go() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let buffers = std::sync::RwLock::new(Buffers::new());
+        let base = 0x7d00_0000_0000_u64;
+        let stop = AtomicBool::new(false);
+        let (asked, held, changes) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for t in 0..5u64 {
+                let (buffers, stop, asked, held) = (&buffers, &stop, &asked, &held);
+                scope.spawn(move || {
+                    let mut next = numbers(0xD6E8_FEB8_6659_FD93 ^ (t + 1) << 24);
+                    while !stop.load(Ordering::Relaxed) {
+                        let map = buffers.read().unwrap();
+                        for _ in 0..16 {
+                            let address = base - 512 + next() % (1024 * 64 + (80 << 10));
+                            let end = address + 1 + next() % 300;
+                            let [walked, indexed] = both(&map, address, end);
+                            assert_eq!(indexed, walked, "{address:#x}..{end:#x}");
+                            held.fetch_add(u64::from(walked.is_some()), Ordering::Relaxed);
+                        }
+                        asked.fetch_add(16, Ordering::Relaxed);
+                    }
+                });
+            }
+            let mut next = numbers(0x2545_F491_4F6C_DD1D);
+            let mut live: Vec<(u64, usize)> = Vec::new();
+            while asked.load(Ordering::Relaxed) < 200_000 || changes.load(Ordering::Relaxed) < 2_000 {
+                let mut map = buffers.write().unwrap();
+                if live.len() > 300 || (!live.is_empty() && next().is_multiple_of(3)) {
+                    let key = live.swap_remove((next() % live.len() as u64) as usize);
+                    assert!(map.remove(&key).is_some());
+                } else {
+                    let key = (base + (next() % 1024) * 64, 1 + (next() % 50) as usize);
+                    let len = if next().is_multiple_of(8) { 64 << 10 } else { 64 + (next() % 8) * 64 };
+                    map.insert(key, entry(key.0, len));
+                    live.retain(|k| *k != key);
+                    live.push(key);
+                }
+                drop(map);
+                changes.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let (asked, held) = (asked.into_inner(), held.into_inner());
+        assert!(held > asked / 20 && asked - held > asked / 20, "{held} of {asked} asks held");
     }
 }
 
