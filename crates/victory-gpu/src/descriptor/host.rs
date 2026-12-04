@@ -451,11 +451,8 @@ pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)
         }
         match words[2] >> super::KIND_SHIFT {
             super::PLACED => {
-                let v = views.get_or_insert_with(super::views_read);
-                let payload = super::payload(words[1], words[2]);
-                if let Some(&(unordered, resource, _)) = v
-                    .shapes
-                    .get((payload >> super::PLACED_ADDRESS_BITS) as usize)
+                let v = views.get_or_insert_with(super::views_reader);
+                if let Some(&(unordered, resource, _)) = v.shape(words[1], words[2])
                     && !unordered
                     && resource[0] != 1
                     && crate::resource::pc_format(resource[8]) == R9G9B9E5
@@ -465,9 +462,8 @@ pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)
                 }
             }
             0 => {
-                let v = views.get_or_insert_with(super::views_read);
-                if let Some((view, current)) = v.list.get(words[1] as usize)
-                    && *current == words[2]
+                let v = views.get_or_insert_with(super::views_reader);
+                if let Some(view) = v.entry(words[1], words[2])
                     && let View::Placed(false, resource, _) = view
                     && resource[0] != 1
                     && crate::resource::pc_format(resource[8]) == R9G9B9E5
