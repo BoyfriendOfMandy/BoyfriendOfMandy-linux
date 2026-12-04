@@ -522,6 +522,20 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
     }
+    // The title's cache-line flush handed to the layer (VICTORY_FLUSH_HOOK=1; off without it): the entry of
+    // that one function becomes a jump to the layer's handler, its bytes compared first by their hash. The
+    // log says hooked, no hash, another build, or off. Only a hook that took turns the layer's side on.
+    #[cfg(windows)]
+    if execute {
+        use victory_loader::flush_hook::{Hooked, apply_asked};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the handler takes the function's two
+        // arguments, keeps every register, and is part of this program.
+        match unsafe { apply_asked(image.base(), size, victory_hle::title_flush::handler()) } {
+            Some(Hooked::Done) => victory_hle::title_flush::hooked(),
+            _ => victory_hle::title_flush::not_hooked(),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -1101,4 +1115,94 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+/// The flush hook from end to end, without the title: the loader's hook over a function of our own, the
+/// recorder's handler behind it, the layer's switch-on.
+#[cfg(all(test, windows))]
+mod flush_hook_tests {
+    use std::ffi::c_void;
+
+    use victory_loader::flush_hook::{Hooked, Site, apply};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: *const c_void, size: usize, kind: u32, protection: u32) -> *mut c_void;
+        fn VirtualProtect(at: *const c_void, size: usize, protection: u32, old: *mut u32) -> i32;
+    }
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+
+    /// A 30-byte function of our own in executable memory (a `ret`, then one-byte no-ops; nothing of the
+    /// title's), hooked as the launcher hooks the title's: before the hook, and before the layer is told,
+    /// nothing is recorded; after, every call of the function from any thread is in the recorder's drain, with
+    /// its two arguments, in each thread's order.
+    #[test]
+    fn a_hooked_functions_calls_are_recorded() {
+        let mut body = vec![0xc3u8];
+        body.resize(30, 0x90);
+        // SAFETY: fresh memory of our own, never freed (threads call into it), run only as the code written
+        // here; the handler is the recorder's, which keeps every register.
+        let function: extern "win64" fn(usize, usize) = unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!place.is_null());
+            std::ptr::write_bytes(place, 0xcc, 0x1000);
+            std::ptr::copy_nonoverlapping(body.as_ptr(), place.add(0x670), 30);
+            let mut old = 0;
+            assert!(VirtualProtect(place.cast(), 0x1000, PAGE_EXECUTE_READ, &mut old) != 0);
+            let function = std::mem::transmute::<*mut u8, extern "win64" fn(usize, usize)>(place.add(0x670));
+            // Not hooked: the function runs as written, and nothing is recorded.
+            function(0x1000, 64);
+            let mut out = Vec::new();
+            assert_eq!((victory_re::flush::drain(&mut out), out.len()), (0, 0));
+            assert!(!victory_re::flush::enabled());
+            let site = Site {
+                at: 0x670,
+                len: 30,
+                hash: Box::leak(blake3::hash(&body).to_hex().to_string().into_boxed_str()),
+            };
+            // A site of other bytes, and one with no hash, hook nothing: the layer is not told.
+            let other = Site {
+                hash: Box::leak(blake3::hash(&body[1..]).to_hex().to_string().into_boxed_str()),
+                ..site
+            };
+            let handler = victory_hle::title_flush::handler();
+            assert_eq!(apply(place as usize, 0x1000, &other, handler), Hooked::Differs);
+            assert_eq!(apply(place as usize, 0x1000, &Site { hash: "", ..site }, handler), Hooked::NoHash);
+            function(0x2000, 64);
+            assert_eq!((victory_re::flush::drain(&mut out), out.len()), (0, 0));
+            assert_eq!(apply(place as usize, 0x1000, &site, handler), Hooked::Done);
+            function
+        };
+        // Hooked, but the layer not told yet (as when the launcher's call has not come): still nothing kept.
+        function(0x3000, 64);
+        let mut out = Vec::new();
+        assert_eq!((victory_re::flush::drain(&mut out), out.len()), (0, 0));
+        victory_hle::title_flush::hooked();
+        assert!(victory_re::flush::enabled());
+        for i in 0..200usize {
+            function(0x7000_0000 + i * 256, 1 + i);
+        }
+        let threads: Vec<_> = (1..4usize)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..100usize {
+                        function((t << 40) | (i * 64), 64);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(victory_re::flush::drain(&mut out), 0);
+        let mine: Vec<(usize, usize)> = out.iter().copied().filter(|f| f.0 >> 40 == 0).collect();
+        assert_eq!(mine, (0..200).map(|i| (0x7000_0000 + i * 256, 1 + i)).collect::<Vec<_>>());
+        for t in 1..4usize {
+            let of: Vec<(usize, usize)> = out.iter().copied().filter(|f| f.0 >> 40 == t).collect();
+            assert_eq!(of, (0..100).map(|i| ((t << 40) | (i * 64), 64)).collect::<Vec<_>>());
+        }
+        assert_eq!(out.len(), 500);
+    }
 }
