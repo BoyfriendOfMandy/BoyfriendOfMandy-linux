@@ -637,6 +637,9 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+///
+/// With [`clamp_once`] a dispatch whose programs store to no buffer is not
+/// such a point.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
@@ -653,6 +656,367 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`VICTORY_INDIRECT_BATCH=2`).
     wrote: bool,
+}
+
+/// Whether a dispatch whose programs store to no buffer leaves the open
+/// batch of clamped arguments open ([`batches`]), as a draw of such
+/// programs does: `VICTORY_CLAMP_ONCE=1`; off by default; `VICTORY_AB` can
+/// name it in a diagnostics build. It needs batches (`VICTORY_INDIRECT_BATCH`
+/// 1, the default, or 2, the launcher's).
+///
+/// Why: the audit of 2026-12-05, finding 4.1 (its better structure 2):
+/// every indirect execution is preceded by a clamp pass of ours and followed
+/// by a restore of the title's root signature, pipeline and arguments
+/// (`indirect.rs:608-721`), and batched, a pass is still opened up to a
+/// thousand times a frame (`indirect/batch.rs:211-217`). A batch ends at
+/// every dispatch, because a dispatch may write arguments. With this a
+/// dispatch is judged as a draw is: one whose programs have no buffer store
+/// or atomic and whose code is all known (`crate::pipeline`'s `stores`)
+/// changes no buffer's host copy, so the records the open batch clamped are
+/// still the ones an execution after it would read, and it reads them
+/// there: no pass and no restore. A record is clamped once in a recording
+/// until something may have written it; a record not clamped yet joins the
+/// open batch, as it does after a draw.
+///
+/// What can change an argument buffer's host copy between two executions of
+/// one recording, in the card's order, and what ends the batch for it
+/// ([`Recorded`]):
+/// - a title copy done on the card at its place (`crate::host::place`):
+///   [`State::copied`];
+/// - a dispatch or a draw whose programs can store to buffers: the dispatch
+///   or the draw (with `VICTORY_INDIRECT_BATCH=2` a dispatch marks the batch
+///   for the next wait, as before); our stand-in for the indirect light after
+///   a dispatch (`crate::ambient`) is taken as one too;
+/// - another host list, or this one after its reset: [`State::batched`].
+///
+/// What cannot within a recording: the title's CPU writes and the copies
+/// done at submission reach the host copies before the list runs (a refresh
+/// is a step of the submission, `HostList::defer_refresh`); values, query
+/// results and late copies are written after it has run
+/// (`HostList::defer_write`); a landing (`crate::land`) puts what a flight
+/// wrote into title memory, which reaches a host copy only through a later
+/// submission's refresh. That is also why a record is clamped once per
+/// recording and not once per frame: the frame's other lists have scratch
+/// buffers of their own, and between two submissions title memory comes up
+/// to the host copies again.
+///
+/// Why not per buffer, by the ranges declared written
+/// (`Shadow::shader_writes`): the declarations leave out writes through
+/// views a shader picks from the heap (`crate::picked`), the structure
+/// builder's stores by address into buffers larger than what comes back
+/// (`crate::memory`) and a quarantined builder stage's root views
+/// (`State::bind`).
+/// So a program that can store to a buffer is taken to write every
+/// argument buffer.
+///
+/// What it assumes, as a draw that stores to no buffer does already: image
+/// stores and render targets reach no buffer's host copy. Each execution
+/// still charges the list's budget, as a record read again from a batch
+/// does (`crate::indirect::batch::Table::place`).
+///
+/// Size: the replayed frame took 77.7 ms with its clamps in 980 passes and
+/// 75.3 ms in 133 ([`batches`]; M), about 2.8 microseconds of the frame a
+/// pass (D). How many passes this leaves out is not known (A): the copy
+/// statistics give the dispatches that left a batch open and the indirect
+/// commands bounded (the passes), a frame.
+fn clamp_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CLAMP_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CLAMP_ONCE"))
+}
+
+/// Work recorded into a list that may change the records an open batch
+/// clamped ([`batches`], [`batch_after`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    /// A dispatch, and whether it is taken as one that stores to buffers
+    /// ([`dispatch_stores`]).
+    Dispatch { stores: bool },
+    /// A draw, and whether its programs can store to buffers.
+    Draw { stores: bool },
+    /// A title buffer copy done on the card at its place in the list.
+    Copy,
+    /// The title waits for earlier work (a barrier or a pipeline sync), or
+    /// a draw is batched after dispatches.
+    Wait,
+    /// Another host list, or this one after its reset.
+    Recording,
+}
+
+/// The open batch after `recorded`: `None` if it ends, else its
+/// [`Batch::wrote`]. `open`: the open batch's `wrote` (`None`: there is
+/// none). `mode`: [`batches`].
+fn batch_after(open: Option<bool>, recorded: Recorded, mode: u8) -> Option<bool> {
+    let wrote = open?;
+    match recorded {
+        Recorded::Dispatch { stores: false } => Some(wrote),
+        Recorded::Dispatch { stores: true } => (mode == 2).then_some(true),
+        Recorded::Draw { stores } => (!stores).then_some(wrote),
+        Recorded::Copy | Recorded::Recording => None,
+        Recorded::Wait => (!wrote).then_some(false),
+    }
+}
+
+/// Whether a dispatch is taken as one that stores to buffers: always
+/// without [`clamp_once`] (`once`), else if its programs can (`stores`, asked
+/// only then).
+fn dispatch_stores(once: bool, stores: impl FnOnce() -> bool) -> bool {
+    !once || stores()
+}
+
+#[cfg(test)]
+mod clamp_once_tests {
+    use super::{Recorded, batch_after, dispatch_stores};
+
+    /// What the methods of `State` did to the open batch before
+    /// `VICTORY_CLAMP_ONCE`.
+    #[derive(Clone, Copy, Debug)]
+    enum Before {
+        /// `buffers_written`, after every dispatch.
+        BuffersWritten,
+        /// `drew`, and whether the draw's programs can store to buffers.
+        Drew(bool),
+        Copied,
+        Synced,
+        /// `batched` in another host list.
+        FirstUse,
+    }
+
+    /// [`Before`] as the methods wrote it (`wrote` of the open batch, `None`:
+    /// none), `mode` for `batches()`.
+    fn before(open: Option<bool>, what: Before, mode: u8) -> Option<bool> {
+        match what {
+            Before::BuffersWritten => match open {
+                Some(_) if mode == 2 => Some(true),
+                _ => None,
+            },
+            Before::Drew(stores) => {
+                if stores {
+                    None
+                } else {
+                    open
+                }
+            }
+            Before::Copied | Before::FirstUse => None,
+            Before::Synced => {
+                if open == Some(true) {
+                    None
+                } else {
+                    open
+                }
+            }
+        }
+    }
+
+    /// Without the switch every open batch, in every mode, after every kind
+    /// of work, is what it was before; and whether a dispatch's programs
+    /// store is not even asked.
+    #[test]
+    fn without_the_switch_a_batch_ends_where_it_did() {
+        for mode in 0..=2u8 {
+            for open in [None, Some(false), Some(true)] {
+                for stores in [false, true] {
+                    let dispatch = Recorded::Dispatch { stores: dispatch_stores(false, || panic!("asked")) };
+                    let pairs = [
+                        (dispatch, Before::BuffersWritten),
+                        (Recorded::Draw { stores }, Before::Drew(stores)),
+                        (Recorded::Copy, Before::Copied),
+                        (Recorded::Wait, Before::Synced),
+                        (Recorded::Recording, Before::FirstUse),
+                    ];
+                    for (now, was) in pairs {
+                        assert_eq!(
+                            batch_after(open, now, mode),
+                            before(open, was, mode),
+                            "mode {mode}, open {open:?}, {now:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One step of a list: an indirect execution of one record (a dispatch
+    /// or a draw, whose programs store to buffers or not), or work recorded
+    /// between executions.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Indirect { dispatch: bool, stores: bool },
+        Dispatch { stores: bool },
+        Draw { stores: bool },
+        Copy,
+        Barrier,
+        /// The recording ends: the list is submitted, the next one begins.
+        Ends,
+    }
+
+    /// The steps through [`batch_after`] as `State` takes them (`batched`
+    /// waits before a draw; an execution then records its own work): for
+    /// each indirect execution, the index of the step that recorded the
+    /// pass whose records it reads.
+    fn run(steps: &[Step], mode: u8, once: bool) -> Vec<usize> {
+        let mut open: Option<bool> = None;
+        let mut pass = 0;
+        let mut read = Vec::new();
+        let dispatch = |stores: bool| Recorded::Dispatch { stores: dispatch_stores(once, || stores) };
+        for (i, &step) in steps.iter().enumerate() {
+            let recorded = match step {
+                Step::Indirect { dispatch: kind_dispatch, stores } => {
+                    if !kind_dispatch {
+                        open = batch_after(open, Recorded::Wait, mode);
+                    }
+                    if open.is_none() {
+                        open = Some(false);
+                        pass = i;
+                    }
+                    read.push(pass);
+                    if kind_dispatch { dispatch(stores) } else { Recorded::Draw { stores } }
+                }
+                Step::Dispatch { stores } => dispatch(stores),
+                Step::Draw { stores } => Recorded::Draw { stores },
+                Step::Copy => Recorded::Copy,
+                Step::Barrier => Recorded::Wait,
+                Step::Ends => Recorded::Recording,
+            };
+            open = batch_after(open, recorded, mode);
+        }
+        read
+    }
+
+    /// The passes `run` records.
+    fn passes(steps: &[Step], mode: u8, once: bool) -> usize {
+        let mut read = run(steps, mode, once);
+        read.dedup();
+        read.len()
+    }
+
+    const TILE: Step = Step::Indirect { dispatch: true, stores: false };
+    const CULL: Step = Step::Dispatch { stores: true };
+
+    /// The title's tile classes: dispatches of programs that store to no
+    /// buffer, each of one record of the same argument buffer. Without the
+    /// switch a pass for each (`VICTORY_INDIRECT_BATCH=1`), or for each
+    /// after a barrier (`=2`); with it one pass for all.
+    #[test]
+    fn dispatches_that_store_nothing_share_one_pass() {
+        let side_by_side = [TILE; 6];
+        let waited = [TILE, Step::Barrier, TILE, Step::Barrier, TILE, Step::Barrier, TILE];
+        assert_eq!(passes(&side_by_side, 1, false), 6);
+        assert_eq!(passes(&side_by_side, 2, false), 1);
+        assert_eq!(passes(&waited, 2, false), 4);
+        for mode in [1, 2] {
+            assert_eq!(passes(&side_by_side, mode, true), 1);
+            assert_eq!(passes(&waited, mode, true), 1);
+        }
+        // Direct dispatches and draws that store to nothing between them.
+        let between =
+            [TILE, Step::Dispatch { stores: false }, Step::Barrier, Step::Draw { stores: false }, TILE];
+        assert_eq!(passes(&between, 1, false), 2);
+        assert_eq!(passes(&between, 1, true), 1);
+    }
+
+    /// Clamped, written, clamped again: whatever may write arguments ends
+    /// the batch with the switch as without it.
+    #[test]
+    fn a_record_is_clamped_again_once_written() {
+        for mode in [1, 2] {
+            for written in [
+                [Step::Dispatch { stores: true }, Step::Barrier],
+                [Step::Indirect { dispatch: true, stores: true }, Step::Barrier],
+                [Step::Draw { stores: true }, Step::Barrier],
+                [Step::Copy, Step::Barrier],
+                [Step::Ends, Step::Barrier],
+            ] {
+                let steps = [TILE, TILE, written[0], written[1], TILE, TILE];
+                let read = run(&steps, mode, true);
+                assert_eq!(read[read.len() - 2..], [4, 4], "mode {mode}, {written:?}: {read:?}");
+                assert_eq!(passes(&steps, mode, true), 2, "mode {mode}, {written:?}");
+            }
+        }
+        // Without a wait, `VICTORY_INDIRECT_BATCH=2` reads past a dispatch
+        // that stores as it did before (its own question); the switch does
+        // not change that.
+        let unwaited = [TILE, CULL, TILE];
+        assert_eq!(run(&unwaited, 2, true), run(&unwaited, 2, false));
+    }
+
+    /// The frame ends: the next list clamps its records anew.
+    #[test]
+    fn a_new_recording_clamps_anew() {
+        let steps = [TILE, TILE, Step::Ends, TILE, TILE];
+        for mode in [1, 2] {
+            assert_eq!(run(&steps, mode, true), [0, 0, 3, 3]);
+        }
+    }
+
+    /// Lists of random steps: with the switch, no execution reads a pass
+    /// recorded before something that may have written its record (in
+    /// `VICTORY_INDIRECT_BATCH=2`: before a dispatch that stores and a wait
+    /// after it), and no list records more passes than without it.
+    #[test]
+    fn no_execution_reads_past_a_write() {
+        let mut seed = 0x0C1A_3D0C_E5EE_D001u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..4000 {
+            let steps: Vec<Step> = (0..next() % 40)
+                .map(|_| {
+                    let r = next();
+                    let stores = r & 16 == 0 && r & 32 == 0;
+                    match r % 8 {
+                        0..=2 => Step::Indirect { dispatch: r & 8 == 0, stores },
+                        3 => Step::Dispatch { stores },
+                        4 => Step::Draw { stores },
+                        5 => Step::Barrier,
+                        6 => Step::Copy,
+                        _ if r & 64 == 0 => Step::Ends,
+                        _ => Step::Barrier,
+                    }
+                })
+                .collect();
+            for mode in [1, 2] {
+                let read = run(&steps, mode, true);
+                let executions = steps.iter().enumerate().filter(|(_, s)| matches!(s, Step::Indirect { .. }));
+                for ((at, _), &pass) in executions.zip(&read) {
+                    // From the execution that recorded the pass (its own
+                    // work comes after the pass) to this one (whose own
+                    // work comes after it reads).
+                    let span = &steps[pass..=at];
+                    let mut stored = false;
+                    for (k, &step) in span.iter().enumerate() {
+                        // Whether the step waits before it reads, may write
+                        // any argument, or is a dispatch that may (which
+                        // `=2` marks for the next wait).
+                        let (waits, writes, marks) = match step {
+                            Step::Copy | Step::Ends => (false, true, false),
+                            Step::Draw { stores } => (false, stores, false),
+                            Step::Indirect { dispatch: false, stores } => (k > 0, stores, false),
+                            Step::Indirect { dispatch: true, stores } | Step::Dispatch { stores } => (false, false, stores),
+                            Step::Barrier => (true, false, false),
+                        };
+                        let what = || format!("round {round} mode {mode}: {steps:?} read {read:?}");
+                        assert!(!(waits && stored), "{}", what());
+                        if k + 1 == span.len() {
+                            break;
+                        }
+                        assert!(!writes, "{}", what());
+                        if marks {
+                            assert_eq!(mode, 2, "{}", what());
+                            stored = true;
+                        }
+                    }
+                }
+                assert!(passes(&steps, mode, true) <= passes(&steps, mode, false), "round {round}: {steps:?}");
+            }
+        }
+    }
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -4742,7 +5106,8 @@ impl State {
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        self.buffers_written();
+        let once = clamp_once();
+        self.dispatched(p, once);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -4751,6 +5116,11 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            // Ours, after a dispatch that may have left the batch open:
+            // taken as one that stores ([`clamp_once`]).
+            if once {
+                self.recorded(Recorded::Dispatch { stores: true });
+            }
         }
     }
 
@@ -6251,36 +6621,52 @@ impl State {
 }
 
 impl State {
-    /// Shaders that can write buffers were recorded: arguments may be others
-    /// from here on.
-    fn buffers_written(&mut self) {
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+    /// `recorded` was recorded: the open batch goes on, is marked, or ends
+    /// ([`batch_after`]).
+    fn recorded(&mut self, recorded: Recorded) {
+        let open = self.batch.as_ref().map(|b| b.wrote);
+        match (batch_after(open, recorded, batches()), &mut self.batch) {
+            (Some(wrote), Some(batch)) => batch.wrote = wrote,
+            (_, batch) => *batch = None,
         }
     }
 
-    /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
-    /// if its shaders can store to buffers).
-    fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+    /// A dispatch with the pipeline `p` was recorded: arguments may be
+    /// others from here on, unless with [`clamp_once`] (`once`) its programs
+    /// store to no buffer.
+    fn dispatched(&mut self, p: &HostPipeline, once: bool) {
+        if self.batch.is_none() {
+            return;
         }
+        let stores = dispatch_stores(once, || p.stages.iter().any(|stage| stage.translated().stores));
+        #[cfg(feature = "diagnostics")]
+        if !stores {
+            crate::copystat::add(crate::copystat::C::IndirectKept, 1);
+        }
+        self.recorded(Recorded::Dispatch { stores });
+    }
+
+    /// A draw with the pipeline `p` was recorded (as a dispatch if its
+    /// shaders can store to buffers).
+    fn drew(&mut self, p: Option<&HostPipeline>) {
+        if self.batch.is_none() {
+            return;
+        }
+        let stores = p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores));
+        self.recorded(Recorded::Draw { stores });
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        self.recorded(Recorded::Copy);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
         self.last_depth_state = 0;
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
-        }
+        self.recorded(Recorded::Wait);
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -6300,7 +6686,7 @@ impl State {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
-            self.batch = None;
+            self.recorded(Recorded::Recording);
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
@@ -6631,8 +7017,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        let once = kind == DISPATCH && clamp_once();
         if kind == DISPATCH {
-            self.buffers_written();
+            self.dispatched(p, once);
         } else {
             self.drew(Some(p));
         }
@@ -6649,6 +7036,10 @@ impl State {
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                // Ours: taken as a dispatch that stores ([`clamp_once`]).
+                if once {
+                    self.recorded(Recorded::Dispatch { stores: true });
+                }
             }
         }
         // The scratch buffer stays readable as arguments: the next draw of
