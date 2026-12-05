@@ -1108,12 +1108,66 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// Whether host root signatures are interned by their serialized blob (`VICTORY_ROOT_INTERN=1`; off by default):
+/// every host pipeline whose root signature serializes to the same bytes, static samplers included, gets the
+/// one object made first from them ([`ROOTS`]), not one of its own.
+///
+/// Why: each host pipeline made its own root signature (independent audit, section 4.6, lines of main 307c3ac6:
+/// `pipeline/host.rs:458-913`, `1101-1146`), so the test in `crate::draw` `State::bind` whether the host list
+/// already has the pipeline's root signature (`draw.rs:2609-2621`) compares objects that differ for every
+/// pipeline: every pipeline switch sets the root signature again, and Direct3D 12 drops every root argument
+/// when it changes, even between pipelines of one layout. Interned, a switch within one layout keeps the
+/// signature and its arguments: stage 1 of the design "bind by change", which stages 2 and 3 (skipping
+/// arguments that repeat) build on.
+///
+/// Size: A. At most the root signature sets of a frame, one per pipeline switch today (D), and what vkd3d-proton
+/// does again at the next draw after one (its time on the translating threads: 14.6 ms a frame at the boat,
+/// 30.2 on the street, M). How many switches stay within one layout is what the stage 0 line counts (#112:
+/// distinct root signature objects against distinct blobs among the pipelines drawn). The Windows runtime
+/// already hands back one object for equal blobs, so there this changes nothing; whether vkd3d-proton does is
+/// not known (A).
+///
+/// The same pipelines are made: the blob, and with it the pipeline's name in the pipeline library, is the same
+/// bytes either way, and only the root signature object the description points at may be another one made from
+/// those bytes. An interned root signature lives until the process ends (one per distinct blob).
+///
+/// Not in `VICTORY_AB`: it takes effect when a pipeline is made, most of them in the first minutes, and a
+/// pipeline made while it was on keeps its shared object after; an in-run phase would not compare on against
+/// off. Compare two runs.
+fn root_intern() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_ROOT_INTERN");
+        if on {
+            tracing::info!("host root signatures are interned by their serialized blob (VICTORY_ROOT_INTERN)");
+        }
+        on
+    })
+}
+
+/// The host root signatures made with [`root_intern`] on, by device and blob.
+static ROOTS: super::interned::ByBlob<ID3D12RootSignature> = super::interned::ByBlob::new();
+
+/// The root signature the parameters and static samplers make (graphics with an input layout, or `compute`),
+/// with its serialized blob: interned by the blob with `VICTORY_ROOT_INTERN=1` ([`root_intern`]).
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    root_signature_interned(device, params, samplers, compute, root_intern())
+}
+
+/// [`root_signature`], interned by its blob if `intern`, else made afresh as before the switch.
+fn root_signature_interned(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    intern: bool,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use windows::core::Interface;
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1151,7 +1205,18 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        if !intern {
+            return Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()));
+        }
+        let root = ROOTS.get_or_make(device.as_raw() as usize, bytes, || device.CreateRootSignature(0, bytes))?;
+        let [kept, asked, shared] = ROOTS.counts();
+        if asked.is_power_of_two() {
+            tracing::info!(
+                "interned root signatures (VICTORY_ROOT_INTERN): {kept} kept for {asked} pipelines' askings, {shared} \
+                 of them given one made before"
+            );
+        }
+        Ok((root, bytes.to_vec()))
     }
 }
 
@@ -1612,6 +1677,113 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// A root signature layout of `dwords` words of user data and one root view, as a pipeline's.
+    fn layout(dwords: u32) -> Vec<D3D12_ROOT_PARAMETER1> {
+        vec![
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: dwords,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ]
+    }
+
+    /// Interned (`VICTORY_ROOT_INTERN`), two equal layouts give one root signature object and two unequal ones two;
+    /// the blob is the same bytes interned or not.
+    #[test]
+    fn equal_layouts_give_one_root_signature_and_unequal_ones_two() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let (a, b) = (layout(12), layout(13));
+        let Ok((first, first_blob)) = root_signature_interned(&host.device, &a, &[], true, true) else {
+            eprintln!("the adapter refuses directly indexed heaps; skipped");
+            return;
+        };
+        let (again, again_blob) = root_signature_interned(&host.device, &layout(12), &[], true, true).unwrap();
+        let (other, other_blob) = root_signature_interned(&host.device, &b, &[], true, true).unwrap();
+        assert_eq!(first_blob, again_blob);
+        assert_ne!(first_blob, other_blob);
+        assert_eq!(first.as_raw(), again.as_raw(), "equal layouts: one object");
+        assert_ne!(first.as_raw(), other.as_raw(), "unequal layouts: two objects");
+        // A graphics layout of the same parameters is another blob (its input-layout flag), so another object.
+        let (graphics, graphics_blob) = root_signature_interned(&host.device, &a, &[], false, true).unwrap();
+        assert_ne!(first_blob, graphics_blob);
+        assert_ne!(first.as_raw(), graphics.as_raw());
+        // Not interned: the same bytes.
+        let (_, own_blob) = root_signature_interned(&host.device, &a, &[], true, false).unwrap();
+        assert_eq!(first_blob, own_blob);
+    }
+
+    /// Interned or not, a pipeline is made the same: the same bytes name it in the pipeline library, and a
+    /// pipeline made with the interned object is made as one with an object of its own.
+    #[test]
+    fn pipelines_are_made_the_same_with_interned_root_signatures() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::core::s;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        const CS: &str = "[numthreads(1, 1, 1)] void main() {}";
+        let mut blob: Option<ID3DBlob> = None;
+        // SAFETY: the source and names live through the call.
+        let compiled = unsafe {
+            D3DCompile(CS.as_ptr().cast(), CS.len(), s!("cs"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut blob, None)
+        };
+        let Some(blob) = compiled.ok().and(blob) else {
+            eprintln!("no shader compiler; skipped");
+            return;
+        };
+        // SAFETY: the blob's bytes live while it does.
+        let cs = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let params = layout(12);
+        let Ok((own, own_blob)) = root_signature_interned(&host.device, &params, &[], true, false) else {
+            eprintln!("the adapter refuses directly indexed heaps; skipped");
+            return;
+        };
+        let (interned, interned_blob) = root_signature_interned(&host.device, &params, &[], true, true).unwrap();
+        assert_eq!(own_blob, interned_blob);
+        assert_eq!(
+            super::super::library::name("compute", &own_blob, &[cs], ""),
+            super::super::library::name("compute", &interned_blob, &[cs], ""),
+            "the same name in the pipeline library"
+        );
+        let make = |root: &ID3D12RootSignature| {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(root) },
+                CS: code(cs),
+                ..Default::default()
+            };
+            // SAFETY: the description points at live data.
+            unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
+        };
+        let (with_own, with_interned) = (make(&own), make(&interned));
+        assert_eq!(
+            with_own.as_ref().err(),
+            with_interned.as_ref().err(),
+            "made alike, or refused alike"
+        );
     }
 }
 
