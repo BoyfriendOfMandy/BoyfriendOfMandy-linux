@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: ContainerBytes,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -86,11 +86,122 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+/// The names a container is searched for after its first pipeline may
+/// have been made (`make::left_out` asks them of compute containers at
+/// every pipeline's creation): what a container let go of still answers
+/// ([`ContainerBytes::contains`]). A name searched for outside this list
+/// would get a wrong answer from a container let go: add it here.
+const SEARCHED: [&[u8]; 10] = [
+    b"CS_RaytracingResolve",
+    b"CS_ScreenProbes_ActivateRays",
+    b"CSComputeSkinning",
+    b"CSGenerateHairVB",
+    b"CS_ScreenProbes_TraceRays",
+    b"_BVH",
+    b"Voxels",
+    b"Fallback",
+    b"CS_RaytraceVBuffer",
+    b"CS_Primary_GatherCopy",
+];
+
+/// A shader container's bytes as the title passed them, until they are let
+/// go ([`let_go`], `VICTORY_FREE_CONTAINERS`), and what is asked of them
+/// later, kept when they are.
+pub(crate) struct ContainerBytes {
+    /// `None` once let go. Shared, so that a reader keeps what it has while
+    /// they are let go.
+    bytes: Mutex<Option<Arc<Vec<u8>>>>,
+    /// Their length, for the log of a pipeline's first bind.
+    length: usize,
+    /// What they answered when they were let go.
+    answers: OnceLock<Answers>,
+}
+
+/// What a container let go of answers in place of its bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Answers {
+    /// Bit n: the bytes hold `SEARCHED[n]`.
+    names: u16,
+    /// A program of the ray-tracing structure builder (`of_builder`).
+    builder: bool,
+}
+
+impl ContainerBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> ContainerBytes {
+        ContainerBytes {
+            length: bytes.len(),
+            bytes: Mutex::new(Some(Arc::new(bytes))),
+            answers: OnceLock::new(),
+        }
+    }
+
+    /// The bytes; `None` once let go.
+    fn get(&self) -> Option<Arc<Vec<u8>>> {
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Their length, kept when they are let go.
+    fn length(&self) -> usize {
+        self.length
+    }
+
+    /// Whether the bytes hold `name` anywhere: searched while they are
+    /// here, else as they answered when let go (one of [`SEARCHED`]).
+    fn contains(&self, name: &[u8]) -> bool {
+        if let Some(bytes) = self.get() {
+            return bytes.windows(name.len()).any(|w| w == name);
+        }
+        let at = SEARCHED.iter().position(|&searched| searched == name);
+        debug_assert!(at.is_some(), "a container let go was asked for a name not in SEARCHED");
+        let names = self.answers.get().map_or(0, |a| a.names);
+        at.is_some_and(|at| names >> at & 1 != 0)
+    }
+
+    /// Whether these are a program of the ray-tracing structure builder:
+    /// `of_bytes` on the bytes, or as they answered when let go.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn builder(&self, of_bytes: impl FnOnce(&[u8]) -> bool) -> bool {
+        match self.get() {
+            Some(bytes) => of_bytes(&bytes),
+            None => self.answers.get().is_some_and(|a| a.builder),
+        }
+    }
+
+    /// Lets the bytes go, keeping what [`ContainerBytes::contains`] and
+    /// [`ContainerBytes::builder`] will be asked (`builder`: the latter's
+    /// answer from the bytes). Their length the first time, `None` when
+    /// they were let go already.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn let_go(&self, builder: impl FnOnce(&[u8]) -> bool) -> Option<usize> {
+        let mut held = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = held.as_ref()?;
+        let names = SEARCHED.iter().enumerate().fold(0u16, |names, (at, name)| {
+            names | u16::from(bytes.windows(name.len()).any(|w| w == *name)) << at
+        });
+        // The answers first: a reader that finds the bytes gone reads them.
+        let _ = self.answers.set(Answers { names, builder: builder(bytes) });
+        *held = None;
+        Some(self.length)
+    }
+
+    /// Another holder of the same bytes (a twin of the shader), not let go
+    /// with these.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn share(&self) -> ContainerBytes {
+        ContainerBytes {
+            bytes: Mutex::new(self.get()),
+            length: self.length,
+            answers: OnceLock::new(),
+        }
+    }
+}
+
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code. None of them is ever let go,
+/// but for containers with `VICTORY_FREE_CONTAINERS` ([`free_containers`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -110,6 +221,85 @@ pub(crate) fn kept() -> [u64; 7] {
         library::SAVED.load(Relaxed),
         library::TRIMMED_BYTES.load(Relaxed),
     ]
+}
+
+/// `VICTORY_FREE_CONTAINERS=1` (off by default; `VICTORY_AB` can name it
+/// in diagnostics builds): once a host pipeline is made, the title's bytes
+/// of its vertex and compute shaders are let go, and what is asked of them
+/// later is kept ([`ContainerBytes`]).
+///
+/// Why: the audit's section 4.9 (PC memory spent by policy) and slice 01's
+/// 3.7: the containers of the 60,000 to 84,000 pipelines the title creates
+/// were kept for the whole run (`crates/victory-gpu/src/pipeline.rs:92-94`),
+/// though a shader is translated once and its translation kept.
+///
+/// What is kept, because something reads it after a host pipeline is made:
+/// - pixel shaders' bytes: the twin translated for draws under the
+///   console's sample mask ([`Shader::masked`], made at the first such draw)
+///   and the link of a mesh pipeline's signatures (`host::HostPipeline::new`,
+///   `linked_shader`) translate them again; mesh shaders' bytes, for that
+///   link;
+/// - every container's length (the log of a pipeline's first bind) and,
+///   for those let go, whether they hold each name a pipeline's creation
+///   searches for ([`SEARCHED`], `make::left_out`) and whether they are a
+///   program of the structure builder ([`of_builder`]): the title creates
+///   more pipelines of a container after the first is made;
+/// - every container while the book of pipelines (`VICTORY_PIPELINE_BOOK`:
+///   it writes a container's bytes when a pipeline first names it),
+///   pipelines from pieces (`VICTORY_PIPELINE_PIECES`) or the views shaders
+///   pick (`VICTORY_PICKED_WRITES`: it reads a shader's programs at its first
+///   draw) are on ([`containers_asked_again`]).
+///
+/// Not readers: the pipeline library and the shader cache (keyed by hashes,
+/// they read the bytes only to translate, which is done), replay (it records
+/// the host's calls, with the translated code), and a lost device (the
+/// layer makes nothing again; the title is told).
+///
+/// Size: not measured (A). The memory line ("memory kept beside the lines
+/// below: N shader containers M MB") counts the containers kept less those
+/// let go, so a run with the switch and one without give it.
+#[cfg(windows)]
+fn free_containers() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FREE_CONTAINERS") {
+        return on && !containers_asked_again();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FREE_CONTAINERS") && !containers_asked_again())
+}
+
+/// Whether a switch is on under which a container's bytes are read after a
+/// host pipeline is made of it ([`free_containers`]).
+#[cfg(windows)]
+fn containers_asked_again() -> bool {
+    known::on() || pieces::enabled() || crate::picked::on()
+}
+
+/// A host pipeline was made of `shaders` (`make`): with
+/// [`free_containers`], their bytes that nothing reads again are let go.
+#[cfg(windows)]
+fn made_of(shaders: &[Arc<Shader>]) {
+    if free_containers() {
+        let_go(shaders);
+    }
+}
+
+/// Lets go of the bytes of the vertex and compute shaders among `shaders`
+/// whose translations are kept (see [`free_containers`] for why only those).
+#[cfg(windows)]
+fn let_go(shaders: &[Arc<Shader>]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for shader in shaders {
+        let translated = matches!(shader.translated.get(), Some(Some(_)));
+        if !translated || !matches!(shader.stage, "vertex" | "compute") {
+            continue;
+        }
+        let builder = |bytes: &[u8]| shader.stage == "compute" && spilled(bytes);
+        if let Some(length) = shader.container.let_go(builder) {
+            KEPT[0].fetch_sub(1, Relaxed);
+            KEPT[1].fetch_sub(length as u64, Relaxed);
+        }
+    }
 }
 
 /// The shared container for `bytes`.
@@ -152,7 +342,7 @@ fn shader_keyed(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program
                 program: find_program.then(|| victory_shader::pieces::program_of_pieces(&bytes)).flatten(),
                 #[cfg(windows)]
                 stock: OnceLock::new(),
-                container: bytes.into_owned(),
+                container: ContainerBytes::new(bytes.into_owned()),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -191,14 +381,16 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container, self.masked);
+                // (a container is let go only once its translation is kept)
+                let container = self.container.get().unwrap_or_default();
+                let done = translate(&container, self.masked);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -225,7 +417,7 @@ impl Shader {
                 // a container from pieces that did not translate is kept
                 // for the next run, which refuses it (`pieces::refuse_untranslated`)
                 if done.is_err() {
-                    pieces::note_untranslated(&self.container);
+                    pieces::note_untranslated(&container);
                 }
                 done.ok()
             })
@@ -255,7 +447,9 @@ pub(crate) fn note_unbuilt(this: This, shape: impl FnOnce() -> String) {
             return;
         }
         let room = seen.values().filter(|&&named| named).count() < 256;
-        let named = room && p.shaders.iter().any(|s| pieces::is_pieces(&s.container));
+        // (containers are not let go while pieces are made: `containers_asked_again`)
+        let named = room
+            && p.shaders.iter().any(|s| s.container.get().is_some_and(|bytes| pieces::is_pieces(&bytes)));
         seen.insert(this as usize, named);
         if !named {
             return;
@@ -293,7 +487,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
-                    container: self.container.clone(),
+                    container: self.container.share(),
                     ambient: None,
                     // (as a stock twin, whose "-mask" hash no list names, a
                     // twin from pieces stands for no program of the title's)
@@ -322,14 +516,16 @@ impl Shader {
 
     /// Whether the program carries `name` (one of `known::NAMES`): in its own container, or for a shader from pieces, which holds no names as text, in a title container of the same program that the book of earlier runs has.
     pub(crate) fn has_name(&self, name: &[u8]) -> bool {
-        self.container.windows(name.len()).any(|w| w == name)
-            || self.program.is_some_and(|p| known::program_named(&p, name))
+        self.container.contains(name) || self.program.is_some_and(|p| known::program_named(&p, name))
     }
 
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::Container;
-        let c = Container::parse(&self.container).ok()?;
+        // (containers are not let go while the views shaders pick are
+        // asked for: `containers_asked_again`)
+        let bytes = self.container.get()?;
+        let c = Container::parse(&bytes).ok()?;
         victory_shader::native_programs(c.native_part()?.data).ok()
     }
 }
@@ -426,12 +622,16 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use victory_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
+    shader.stage == "compute" && shader.container.builder(spilled)
+}
+
+/// Whether a compute container holds a program of the structure builder
+/// (one with a spilled user-data table).
+#[cfg(windows)]
+fn spilled(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -601,7 +801,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.length(), hash = %shader.hash, "first bind");
     }
 }
 
@@ -1023,7 +1223,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.get().unwrap().to_vec()))
             .collect()
     }
 
@@ -1186,5 +1386,120 @@ mod tests {
         assert!(lone.is(&lone.hash));
         assert!(!lone.is(&stock.hash));
         assert!(!lone.is(&made.hash));
+    }
+
+    /// Bytes holding the names of `SEARCHED` whose bits `mask` sets, apart
+    /// and between other bytes, `seed` making them a container of their own.
+    fn bytes_naming(mask: u16, seed: &str) -> Vec<u8> {
+        let mut bytes = format!("DXBC {seed} ").into_bytes();
+        for (at, name) in SEARCHED.iter().enumerate() {
+            if mask >> at & 1 != 0 {
+                bytes.extend(*name);
+            }
+            bytes.extend(b"\0-\0");
+        }
+        bytes
+    }
+
+    /// `VICTORY_FREE_CONTAINERS`: a container let go answers every name it
+    /// is searched for, its length and whether it is the structure
+    /// builder's as its bytes did, for every set of the names searched for.
+    #[test]
+    fn a_container_let_go_answers_as_its_bytes_did() {
+        for mask in 0..1u16 << SEARCHED.len() {
+            let bytes = bytes_naming(mask, "answers");
+            let kept = ContainerBytes::new(bytes.clone());
+            let gone = ContainerBytes::new(bytes.clone());
+            let builder = mask % 3 == 0;
+            assert_eq!(gone.let_go(|of| of == bytes.as_slice() && builder), Some(bytes.len()));
+            assert!(gone.get().is_none());
+            // once only
+            assert_eq!(gone.let_go(|_| unreachable!()), None);
+            for name in SEARCHED {
+                assert_eq!(gone.contains(name), kept.contains(name), "{mask:#x}");
+            }
+            assert_eq!(gone.length(), kept.length());
+            assert_eq!(gone.builder(|_| unreachable!()), builder);
+            assert_eq!(kept.builder(|of| of == bytes.as_slice() && builder), builder);
+            // a twin of one let go holds nothing to let go
+            assert!(gone.share().get().is_none());
+        }
+    }
+
+    /// A translation as good as any for what is let go (nothing reads it).
+    #[cfg(windows)]
+    fn translation() -> Translated {
+        Translated {
+            host: victory_shader::emit::HostShader {
+                stage: victory_shader::HwStage::Cs,
+                dxil: Vec::new(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+            },
+            mesh_requires_link: false,
+            threads: None,
+            used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false,
+            stores_by_address: false,
+            picks: Default::default(),
+        }
+    }
+
+    /// Once a host pipeline is made, the bytes of its vertex and compute
+    /// shaders are let go, those of a shader whose translation is not kept
+    /// (failed, or not made) are not, nor those of pixel and mesh shaders,
+    /// which are translated again later (a twin for draws under the sample
+    /// mask, the link of a mesh pipeline). A twin made after its pixel
+    /// shader's pipeline has the bytes; the readers of a pipeline's creation
+    /// get what they got before.
+    #[cfg(windows)]
+    #[test]
+    fn only_translated_vertex_and_compute_containers_are_let_go() {
+        let made = |stage: &'static str, mask: u16, translated: Option<Option<Translated>>| {
+            let bytes = bytes_naming(mask, &format!("let go {stage} {}", translated.is_some()));
+            let shader = shader_keyed(stage, std::borrow::Cow::Owned(bytes.clone()), false);
+            if let Some(translation) = translated {
+                let _ = shader.translated.set(translation);
+            }
+            (shader, bytes)
+        };
+        let (vertex, _) = made("vertex", 0, Some(Some(translation())));
+        let (compute, compute_bytes) = made("compute", 0b101, Some(Some(translation())));
+        let (pixel, pixel_bytes) = made("pixel", 0, Some(Some(translation())));
+        let (mesh, _) = made("mesh", 0, Some(Some(translation())));
+        let (failed, _) = made("compute", 0b10, Some(None));
+        let (pending, _) = made("compute", 0b11, None);
+        let builder_before = of_builder(std::slice::from_ref(&compute));
+        let named_before: Vec<bool> = SEARCHED.iter().map(|n| compute.has_name(n)).collect();
+
+        let_go(&[vertex.clone(), pixel.clone()]);
+        let_go(std::slice::from_ref(&compute));
+        let_go(&[mesh.clone(), pixel.clone()]);
+        let_go(std::slice::from_ref(&failed));
+        let_go(std::slice::from_ref(&pending));
+
+        assert!(vertex.container.get().is_none());
+        assert!(compute.container.get().is_none());
+        assert_eq!(pixel.container.get().as_deref(), Some(&pixel_bytes));
+        assert!(mesh.container.get().is_some());
+        assert!(failed.container.get().is_some());
+        assert!(pending.container.get().is_some());
+        assert_eq!(pixel.masked().container.get().as_deref(), Some(&pixel_bytes));
+        // What a pipeline's creation asks of the compute container.
+        assert_eq!(of_builder(std::slice::from_ref(&compute)), builder_before);
+        let named_after: Vec<bool> = SEARCHED.iter().map(|n| compute.has_name(n)).collect();
+        assert_eq!(named_after, named_before);
+        assert_eq!(named_after.iter().filter(|&&n| n).count(), 2);
+        assert_eq!(compute.container.length(), compute_bytes.len());
+        // The title passes the same bytes again: the same shader, translated.
+        let again = shader("compute", &compute_bytes);
+        assert!(Arc::ptr_eq(&again, &compute));
+        assert!(again.translated().is_some());
     }
 }

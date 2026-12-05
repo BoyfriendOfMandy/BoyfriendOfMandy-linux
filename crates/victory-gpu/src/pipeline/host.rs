@@ -720,14 +720,17 @@ impl HostPipeline {
             let mut ps = code(1);
             if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
+                // (pixel and mesh containers are never let go: `super::free_containers`)
+                let bytes = |s: &Shader| s.container.get().ok_or_else(|| format!("{s:?}: its container was let go"));
                 linked_ps = stages
                     .get(1)
-                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .map(|(pixel, _)| linked_shader(&bytes(pixel)?, MeshLink::Pixel))
                     .transpose()
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
                     .ok()?;
                 let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                linked_ms = bytes(mesh_shader)
+                    .and_then(|container| linked_shader(&container, MeshLink::Mesh(pixel_dxil)))
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
                     .ok()?;
                 let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
