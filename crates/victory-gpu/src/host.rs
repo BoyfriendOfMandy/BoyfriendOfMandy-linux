@@ -13536,6 +13536,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         ownstamps::line(frames);
         late_line(frames);
+        crate::fence::line(frames);
         let line = crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         let card_clock = card_clock_line(frames, ms);
