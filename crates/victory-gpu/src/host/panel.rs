@@ -240,7 +240,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Hos
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         generated(fps, crate::streamline::shown_per_frame()),
         rays.to_owned(),
-        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
+        // (Queued, not busy: with submissions sent ahead the card always has some, whether it computes or not.)
+        format!("GPU QUEUED {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
@@ -572,9 +573,9 @@ fn first_start_of_build() -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Sample {
     fps: f64,
-    /// A frame's time, the card's busy part of it and the submitting thread's wait for the card.
+    /// A frame's time and the submitting thread's wait for the card (the sign of a card limit; the card's
+    /// queue never running empty is not one, see [`advice`]).
     ms: f64,
-    gpu_ms: f64,
     wait_ms: f64,
     /// Pipelines being made, and draws a frame skipped for want of one.
     making: u64,
@@ -599,7 +600,11 @@ fn advice(s: &Sample) -> Vec<String> {
         }
     };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
-    let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
+    // The card limits the frame when the submitting thread stands waiting for it. Its queue never running empty
+    // says nothing either way: with submissions sent ahead the card's idle time (`card_idle`) is near zero by
+    // construction, and an RTX 5090 whose queue was never empty gained nothing from DLSS at 56 % of the pixels
+    // (independent audit, 2026-12-05).
+    let gpu = s.wait_ms >= s.ms * 0.25;
     let gpu_help = if s.rays {
         "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
@@ -609,7 +614,7 @@ fn advice(s: &Sample) -> Vec<String> {
     } else {
         "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
     };
-    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
+    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU (THE CPU WAITS {:.0} OF EVERY {:.0} MS FOR IT)", s.wait_ms, s.ms);
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
         add(
@@ -629,8 +634,7 @@ fn advice(s: &Sample) -> Vec<String> {
         } else {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
         };
-        let idle = (s.ms - s.gpu_ms).max(0.0);
-        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+        add(format!("LIMIT: YOUR CPU (IT WAITS {:.1} OF EVERY {:.0} MS FOR THE GPU)", s.wait_ms, s.ms), help);
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
         add(
@@ -726,7 +730,6 @@ impl Advisor {
         let sample = Sample {
             fps: 1e3 / ms.max(0.001),
             ms,
-            gpu_ms: ms - (c[1] / 1e3).min(ms),
             wait_ms: c[3] / 1e3,
             making: crate::pipeline::making(),
             dropped: c[8],
@@ -861,7 +864,6 @@ mod tests {
         let base = Sample {
             fps: 20.0,
             ms: 50.0,
-            gpu_ms: 46.0,
             wait_ms: 1.0,
             budget: 10.0,
             vram: 6.0,
@@ -869,19 +871,22 @@ mod tests {
             dlss: Some("quality"),
             ..Sample::default()
         };
-        let lines = advice(&base);
-        assert!(lines[1].starts_with("LIMIT: YOUR GPU"), "{lines:?}");
+        // The submitting thread waits long for the card: the card is the limit.
+        let lines = advice(&Sample { wait_ms: 20.0, ..base });
+        assert!(lines[1].starts_with("LIMIT: YOUR GPU (THE CPU WAITS 20 OF EVERY 50 MS"), "{lines:?}");
         assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
-        let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
-        assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
-        let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
+        // The card's queue never empty (46 of 50 ms) but the thread hardly waits for it: not the card.
+        let cpu = advice(&base);
+        assert!(cpu[1].starts_with("LIMIT: YOUR CPU (IT WAITS 1.0 OF EVERY 50 MS"), "{cpu:?}");
+        assert!(!cpu.iter().any(|l| l.contains("DLSS")), "{cpu:?}");
+        let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, wait_ms: 20.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
         let skipped = advice(&Sample { dropped: 47.0, ..base });
         assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
-        let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
+        let compiling = advice(&Sample { making: 247, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
         let first = FIRST_START.map(str::to_owned);
         for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
