@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -117,8 +117,17 @@ struct Entry<W> {
 }
 
 struct State<W> {
-    /// In the order of the title's calls, whatever queue they were made on.
+    /// In the order of the title's calls, whatever queue they were made on
+    /// (empty while [`State::by_queue`]).
     items: VecDeque<Entry<W>>,
+    /// While [`State::by_queue`]: each queue's entries, in the order of the
+    /// title's calls ([`by_queue`]). A queue keeps its place once it has one.
+    queues: Vec<(usize, VecDeque<Entry<W>>)>,
+    /// Whether the entries are in `queues` rather than in `items`. Only the
+    /// thread that does what is in the line changes it ([`Lane::step`]).
+    by_queue: bool,
+    /// The entries `queues` holds.
+    held: usize,
     /// The number the next entry gets.
     next: u64,
     /// The queue whose entry is being done now (it is no longer in `items`;
@@ -138,6 +147,88 @@ struct State<W> {
 }
 
 impl<W> State<W> {
+    /// The entries in the line.
+    fn len(&self) -> usize {
+        self.items.len() + self.held
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every entry in the line: in the line's order without
+    /// [`State::by_queue`], queue by queue with it.
+    fn entries(&self) -> impl Iterator<Item = &Entry<W>> {
+        self.items.iter().chain(self.queues.iter().flat_map(|(_, entries)| entries.iter()))
+    }
+
+    /// Whether `queue` has anything in the line.
+    fn has(&self, queue: usize) -> bool {
+        if self.by_queue {
+            self.queues.iter().any(|(q, entries)| *q == queue && !entries.is_empty())
+        } else {
+            self.items.iter().any(|e| e.queue == queue)
+        }
+    }
+
+    /// The entries of `queue` ([`State::by_queue`]), a place made for them if
+    /// it has none.
+    fn queue(&mut self, queue: usize) -> &mut VecDeque<Entry<W>> {
+        let at = match self.queues.iter().position(|(q, _)| *q == queue) {
+            Some(at) => at,
+            None => {
+                self.queues.push((queue, VecDeque::new()));
+                self.queues.len() - 1
+            }
+        };
+        &mut self.queues[at].1
+    }
+
+    /// Adds `entry` at the end of the line.
+    fn push_back(&mut self, entry: Entry<W>) {
+        if self.by_queue {
+            self.held += 1;
+            self.queue(entry.queue).push_back(entry);
+        } else {
+            self.items.push_back(entry);
+        }
+    }
+
+    /// The entries kept by queue (`by_queue`) or in one line, in the same
+    /// order: the line's order is that of the entries' numbers, and entries
+    /// that share a number (the parts of one entry, [`Lane::unfold`]) are of
+    /// one queue and lie together, so each queue's entries in the line's
+    /// order are its own in order, and the line is the queues' entries merged
+    /// by number.
+    fn keep(&mut self, by_queue: bool) {
+        if self.by_queue == by_queue {
+            return;
+        }
+        if by_queue {
+            let items = std::mem::take(&mut self.items);
+            self.by_queue = true;
+            for entry in items {
+                self.push_back(entry);
+            }
+        } else {
+            let mut items = VecDeque::with_capacity(self.held);
+            loop {
+                let oldest = self
+                    .queues
+                    .iter_mut()
+                    .filter_map(|(_, entries)| Some((entries.front()?.number, entries)))
+                    .min_by_key(|(number, _)| *number);
+                let Some((_, entries)) = oldest else {
+                    break;
+                };
+                items.extend(entries.pop_front());
+            }
+            self.items = items;
+            self.held = 0;
+            self.by_queue = false;
+        }
+    }
+
     fn floor(&self, queue: usize) -> u64 {
         self.floors.iter().find(|f| f.0 == queue).map_or(0, |f| f.1)
     }
@@ -157,13 +248,33 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// Whether it keeps its entries by queue whatever the switch says (the
+    /// tests'); `None`: as [`by_queue`] says.
+    mode: Option<bool>,
+    /// [`State::by_queue`], for a look without the lock: only the thread that
+    /// does what is in the line changes either.
+    in_queues: AtomicBool,
 }
 
 impl<W: Work> Lane<W> {
     pub(super) const fn new() -> Self {
+        Self::with_mode(None)
+    }
+
+    /// A line that keeps its entries by queue or in one line, whatever the
+    /// switch says.
+    #[cfg(test)]
+    const fn by(by_queue: bool) -> Self {
+        Self::with_mode(Some(by_queue))
+    }
+
+    const fn with_mode(mode: Option<bool>) -> Self {
         Lane {
             state: Mutex::new(State {
                 items: VecDeque::new(),
+                queues: Vec::new(),
+                by_queue: false,
+                held: 0,
                 next: 0,
                 running: None,
                 asked: 0,
@@ -174,6 +285,8 @@ impl<W: Work> Lane<W> {
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            mode,
+            in_queues: AtomicBool::new(false),
         }
     }
 
@@ -186,7 +299,7 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what, mark });
+        state.push_back(Entry { number, queue, what, mark });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -207,7 +320,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running == Some(queue) || state.has(queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -220,7 +333,7 @@ impl<W: Work> Lane<W> {
     /// Has the line looked at: something an entry stands at may have moved.
     pub(super) fn wake(&self) {
         let mut state = self.lock();
-        if state.items.is_empty() {
+        if state.is_empty() {
             return;
         }
         state.asked += 1;
@@ -232,10 +345,10 @@ impl<W: Work> Lane<W> {
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
         let folded: Vec<W::Ask> =
-            self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
+            self.lock().entries().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() {
+        if state.is_empty() && state.running.is_none() {
             return;
         }
         state.asked += 1;
@@ -271,9 +384,9 @@ impl<W: Work> Lane<W> {
                 // About to stand: whether lists before it are still being
                 // translated ([`WAIT_LISTS`]). Only counted; what it waits
                 // for is as before.
-                let stands = (state.asked == state.served).then(|| (Instant::now(), stands_for_lists(&state.items)));
+                let stands = (state.asked == state.served).then(|| (Instant::now(), stands_for_lists(state.entries())));
                 while state.asked == state.served {
-                    if state.items.is_empty() {
+                    if state.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
@@ -317,9 +430,39 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// [`Lane::unfold`] with the entries kept by queue: the parts of `entry`,
+    /// the first of its queue, take its place at the front of its queue.
+    fn unfold_first(state: &mut State<W>, entry: Entry<W>) {
+        let began = Instant::now();
+        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let parts = entry.what.unfold();
+        STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        state.runs -= runs;
+        state.runs += parts.iter().filter(|p| p.runs()).count();
+        state.held += parts.len();
+        let entries = state.queue(queue);
+        for what in parts.into_iter().rev() {
+            entries.push_front(Entry { number, queue, what, mark });
+        }
+    }
+
+    /// Whether the entries are kept by queue for this step ([`by_queue`]),
+    /// moved to the way asked for if they are not (under the lock only then).
+    fn keep_by_queue(&self) -> bool {
+        let want = self.mode.unwrap_or_else(by_queue);
+        if self.in_queues.load(Relaxed) != want {
+            self.lock().keep(want);
+            self.in_queues.store(want, Relaxed);
+        }
+        want
+    }
+
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
+        if self.keep_by_queue() {
+            return self.step_by_queue(limit);
+        }
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -431,6 +574,177 @@ impl<W: Work> Lane<W> {
         }
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
+            entry.what.marked(mark.max(floor));
+        }
+        entry.what.go(forced);
+        {
+            let mut state = self.lock();
+            state.running = None;
+            state.presents -= usize::from(shows);
+            state.runs -= runs;
+        }
+        self.moved.notify_all();
+        true
+    }
+
+    /// [`Lane::step`] with the entries kept by queue ([`by_queue`]): the same
+    /// entry done the same way, with what is before it and behind it as
+    /// before. Each queue's first entry is the front of its own entries, not
+    /// found by a walk over the line; an entry is taken from the front of its
+    /// queue, not from the middle of the line (which moved every entry
+    /// behind it); and the line's lock is taken fewer times: the oldest
+    /// first entry is taken under the lock its look took when it stands at
+    /// nothing, a met wait's mark is raised only when there is a mark, and
+    /// the queue's mark is read under the last lock that a submission's
+    /// look for what goes along takes.
+    fn step_by_queue(&self, limit: u64) -> bool {
+        // Each queue's first entry, oldest first, and what it stands at (not
+        // asked when the oldest stands at nothing).
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        // Whether one of them stands for others not known yet.
+        let mut folded = false;
+        let taken = {
+            let mut state = self.lock();
+            for (queue, entries) in &state.queues {
+                if let Some(e) = entries.front().filter(|e| e.number < limit) {
+                    heads.push((e.number, *queue, None, e.what.shows()));
+                    folded |= e.what.folded();
+                }
+            }
+            heads.sort_unstable_by_key(|h| h.0);
+            let Some(&(_, oldest, ..)) = heads.first() else {
+                return false;
+            };
+            // The oldest stands at nothing: it is the one that goes (as a
+            // present, it is behind nothing), whatever the others stand at.
+            if state.queue(oldest).front().is_some_and(|e| e.what.ask().is_none())
+                && let Some(entry) = state.queue(oldest).pop_front()
+            {
+                state.held -= 1;
+                state.running = Some(oldest);
+                Some((entry, false))
+            } else {
+                for head in &mut heads {
+                    head.2 = state.queue(head.1).front().and_then(|e| e.what.ask());
+                }
+                None
+            }
+        };
+        let (mut entry, forced) = match taken {
+            Some(taken) => taken,
+            None => {
+                let first = heads[0].0;
+                let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+                    Some(ask) => W::met(ask),
+                    // A present comes behind everything given before it.
+                    None => !shows || *number == first || !super::forces(),
+                });
+                let (number, queue, forced) = match ready {
+                    Some(head) => (head.0, head.1, false),
+                    None => {
+                        // Nothing is free to run: as in `step`.
+                        if folded {
+                            return false;
+                        }
+                        let state = self.lock();
+                        if !super::forces() || !state.entries().any(|e| e.number < limit && e.what.shows()) {
+                            return false;
+                        }
+                        (first, heads[0].1, true)
+                    }
+                };
+                let mut state = self.lock();
+                // (Nobody else takes anything out, and what comes in goes to
+                // the end.)
+                if state.queue(queue).front().is_none_or(|e| e.number != number) {
+                    return false;
+                }
+                let Some(entry) = state.queue(queue).pop_front() else {
+                    return false;
+                };
+                state.held -= 1;
+                state.running = Some(queue);
+                (entry, forced)
+            }
+        };
+        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        // The highest mark of what it is made of (`crate::heap_marks`).
+        let mut mark = entry.mark;
+        if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+            // A wait that goes: what its queue has behind it was written
+            // before it was met, which is now at the latest. (A mark of 0
+            // raises nothing: a queue without one is at 0.)
+            let later = W::mark_later();
+            if later != 0 {
+                self.lock().raise(entry.queue, later);
+            }
+        }
+        if entry.what.folded() {
+            // Its parts take its place, at the front of its queue.
+            let mut state = self.lock();
+            state.running = None;
+            Self::unfold_first(&mut state, entry);
+            drop(state);
+            self.moved.notify_all();
+            return true;
+        }
+        // The queue's mark, if read under the last lock of the look for what
+        // goes along (only this thread raises it).
+        let mut floor = None;
+        // What follows it in its queue, if that can go with it.
+        while runs > 0 && !forced {
+            let next = {
+                let mut state = self.lock();
+                let entries = state.queue(entry.queue);
+                let next = if entries.front().is_some_and(|e| e.number < limit) { entries.pop_front() } else { None };
+                match next {
+                    Some(next) => {
+                        state.held -= 1;
+                        next
+                    }
+                    None => {
+                        floor = Some(state.floor(entry.queue));
+                        break;
+                    }
+                }
+            };
+            // (Back where it was: parts of one submission share a number.)
+            if next.what.folded() {
+                let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                let mut state = self.lock();
+                if free {
+                    Self::unfold_first(&mut state, next);
+                    continue;
+                }
+                state.held += 1;
+                state.queue(entry.queue).push_front(next);
+                floor = Some(state.floor(entry.queue));
+                break;
+            }
+            let Entry { number, queue, what, mark: theirs } = next;
+            let waits = what.ask().is_some() && what.raises();
+            match entry.what.take_along(what) {
+                Ok(run) => {
+                    runs += usize::from(run);
+                    mark = mark.max(theirs);
+                    if waits {
+                        let later = W::mark_later();
+                        if later != 0 {
+                            self.lock().raise(queue, later);
+                        }
+                    }
+                }
+                Err(what) => {
+                    let mut state = self.lock();
+                    state.held += 1;
+                    state.queue(queue).push_front(Entry { number, queue, what, mark: theirs });
+                    floor = Some(state.floor(entry.queue));
+                    break;
+                }
+            }
+        }
+        if runs > 0 {
+            let floor = floor.unwrap_or_else(|| self.lock().floor(entry.queue));
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
@@ -720,8 +1034,8 @@ impl Work for Job {
 /// Whether the line, about to stand with nothing free to run, holds a
 /// submission whose lists are still being translated: what the list
 /// threads keep it waiting for ([`WAIT_LISTS`]).
-fn stands_for_lists<W: Work>(items: &VecDeque<Entry<W>>) -> bool {
-    items.iter().any(|e| e.what.folded() && e.what.ask().is_some_and(|ask| !W::met(&ask)))
+fn stands_for_lists<'a, W: Work + 'a>(items: impl IntoIterator<Item = &'a Entry<W>>) -> bool {
+    items.into_iter().any(|e| e.what.folded() && e.what.ask().is_some_and(|ask| !W::met(&ask)))
 }
 
 /// The list types of Direct3D's queues: drawing, compute, copy.
@@ -815,6 +1129,52 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| {
         (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
     })
+}
+
+/// Whether the line keeps each queue's entries apart (`VICTORY_LINE_BY_QUEUE=1`;
+/// off by default: one line for all queues, as before; `VICTORY_AB` can name
+/// it, and the entries are moved from one way to the other at the next step).
+///
+/// What: [`Lane::step`] found each queue's first entry by a walk over the
+/// whole line, took entries out of its middle (moving every entry behind
+/// them), and took the line's lock four to six times for one entry. Kept by
+/// queue, each queue's first entry is the front of its own entries and is
+/// taken from there, and the lock is taken two to five times
+/// (`Lane::step_by_queue`). The order in which entries are done, what goes
+/// along with what, and the marks each is told are the same: the lane's
+/// tests run both ways, and one test does 200 random lines both ways and
+/// compares what was done and what the line held after each step.
+///
+/// Why: the independent audit, section 5 item 11 (`g/queue/behind.rs:322-445`
+/// and `282` then): "each step of the line locks its state four to six
+/// times". The thread that does this is the one that prepares every
+/// submission, which occupied 36.0 of 37.7 ms of a frame (the audit's 4.5,
+/// M), and the title's threads that put work in the line wait for the same
+/// lock.
+///
+/// Size (D): the line holds up to [`runs_most`] submissions (64 by default)
+/// with their waits and signals, so a walk is over up to some hundreds of
+/// entries, for each of the 28 to 80 submissions of a frame, and a removal
+/// from the middle moves up to that many entries of some hundred bytes each
+/// (A). The lock is taken one or two times fewer per entry. Not measured: a
+/// microsecond or a few per submission (A), so tenths of a millisecond a
+/// frame at most, on that thread.
+///
+/// Not done, and why: waking on events instead of looking every millisecond
+/// while the line stands ([`Lane::serve`]). Every event the layer sees already
+/// wakes the line at once: the title's fence signals and every landing
+/// (`crate::queue::release_held`), lists translated
+/// (`crate::queue::line_moved`), anything put in the line. The millisecond is
+/// for what no event tells: values in memory the title's processor writes
+/// without a call (a part's wait, `Job::Value`), and fence values, whose
+/// memory the console hands to the title.
+fn by_queue() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LINE_BY_QUEUE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LINE_BY_QUEUE"))
 }
 
 /// The line is about to be left for the way without it: everything in it is
@@ -1153,7 +1513,11 @@ mod tests {
     /// along with others, the highest of all.
     #[test]
     fn a_submission_needs_what_was_written_before_it_and_its_queues_waits() {
-        let lane = Lane::new();
+        both(a_submission_needs_what_was_written_before_it_and_its_queues_waits_either_way);
+    }
+
+    fn a_submission_needs_what_was_written_before_it_and_its_queues_waits_either_way(by_queue: bool) {
+        let lane = Lane::by(by_queue);
         let log: Log = Default::default();
         let f = fence();
         let run = |name| T::Run(name, log.clone());
@@ -1200,16 +1564,28 @@ mod tests {
         crate::fence::completed(f as This)
     }
 
-    fn look(lane: &Lane<T>) {
+    fn look<W: Work>(lane: &Lane<W>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    /// Runs a test of the line with its entries in one line, then kept by
+    /// queue ([`by_queue`]): what it asserts holds both ways.
+    fn both(test: fn(bool)) {
+        for by_queue in [false, true] {
+            test(by_queue);
+        }
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only
     /// what is behind it on its own queue, and the oldest goes first.
     #[test]
     fn queues_keep_their_order_and_wait_for_each_others_fences() {
-        let lane = Lane::new();
+        both(queues_keep_their_order_and_wait_for_each_others_fences_either_way);
+    }
+
+    fn queues_keep_their_order_and_wait_for_each_others_fences_either_way(by_queue: bool) {
+        let lane = Lane::by(by_queue);
         let log: Log = Default::default();
         let f = fence();
         let run = |name| T::Run(name, log.clone());
@@ -1231,7 +1607,11 @@ mod tests {
     /// cannot take, which stays at its place; the counts come out even.
     #[test]
     fn submissions_take_those_behind_them_along() {
-        let lane = Lane::new();
+        both(submissions_take_those_behind_them_along_either_way);
+    }
+
+    fn submissions_take_those_behind_them_along_either_way(by_queue: bool) {
+        let lane = Lane::by(by_queue);
         let log: Log = Default::default();
         let f = fence();
         let part = |name| T::Group(vec![name], log.clone(), Vec::new());
@@ -1247,19 +1627,24 @@ mod tests {
             *log.lock().unwrap(),
             ["a+b+c", "other queue+behind a's signal", "d", "held", "present", "next frame"],
             "{:?}",
-            lane.lock().items.len()
+            lane.lock().len()
         );
         look(&lane);
         assert_eq!(log.lock().unwrap().last().unwrap(), "later");
         let state = lane.lock();
-        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+        assert_eq!((state.presents, state.runs, state.len()), (0, 0, 0));
     }
 
     /// A wait that nothing meets holds its queue until a present, which
     /// comes behind everything given before it and before what comes after.
     #[test]
     fn a_present_goes_behind_everything_before_it_met_or_not() {
-        let lane = Lane::new();
+        both(a_present_goes_behind_everything_before_it_met_or_not_either_way);
+    }
+
+    fn a_present_goes_behind_everything_before_it_met_or_not_either_way(by_queue: bool) {
+        FORCED_HERE.set(0);
+        let lane = Lane::by(by_queue);
         let log: Log = Default::default();
         let f = fence();
         let run = |name| T::Run(name, log.clone());
@@ -1279,7 +1664,7 @@ mod tests {
         assert_eq!(log.lock().unwrap().last().unwrap(), "held again");
         assert_eq!(FORCED_HERE.get(), 1);
         let state = lane.lock();
-        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+        assert_eq!((state.presents, state.runs, state.len()), (0, 0, 0));
     }
 
     /// With the thread: a fence behind a submission is not reached before the
@@ -1287,7 +1672,11 @@ mod tests {
     /// and a drain comes back when everything was done.
     #[test]
     fn the_title_goes_on_and_is_told_in_order() {
-        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        both(the_title_goes_on_and_is_told_in_order_either_way);
+    }
+
+    fn the_title_goes_on_and_is_told_in_order_either_way(by_queue: bool) {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::by(by_queue)));
         std::thread::spawn(|| lane.serve());
         let log: Log = Default::default();
         let f = fence();
@@ -1406,7 +1795,11 @@ mod tests {
     /// is as before: the submission runs once its lists are done.
     #[test]
     fn the_line_counts_the_time_it_stands_for_lists() {
-        let lane: &'static Lane<F> = Box::leak(Box::new(Lane::new()));
+        both(the_line_counts_the_time_it_stands_for_lists_either_way);
+    }
+
+    fn the_line_counts_the_time_it_stands_for_lists_either_way(by_queue: bool) {
+        let lane: &'static Lane<F> = Box::leak(Box::new(Lane::by(by_queue)));
         std::thread::spawn(|| lane.serve());
         let log: Log = Default::default();
         let at = |s: &AtomicU64| s.load(Relaxed);
@@ -1461,5 +1854,333 @@ mod tests {
         let per = |i: usize| (i as f64 + 1.0) / 2.0;
         assert_eq!(line, [per(BUSY), per(UNFOLDING), per(WAIT_LISTS), per(ROOM), per(AT_PRESENT)]);
         assert_eq!(kinds, [per(BUSY_DIRECT), per(BUSY_COMPUTE), per(BUSY_COPY)]);
+    }
+
+    /// What the random lines' test is made of: a flag a job stands at (a value
+    /// the CPU or a signal sets).
+    type Flag = Arc<std::sync::atomic::AtomicBool>;
+
+    /// A job of the random lines' test: it stands at flags, puts what it does
+    /// in the log, takes others along, and may stand for parts not known yet.
+    enum R {
+        /// Stands at the flag; a forced one is logged.
+        Wait(Flag, Log),
+        Run(String, Log),
+        /// Takes others of its kind (three at most), met waits and signals
+        /// along.
+        Group(Vec<String>, Log, Vec<(Flag, String)>),
+        Signal(Flag, String, Log),
+        Present(String, Log),
+        /// Stands for its parts until its flag is set.
+        Lists(Flag, Vec<R>, String),
+    }
+
+    impl R {
+        /// What it is, for the order of a line.
+        fn tag(&self) -> String {
+            match self {
+                R::Wait(..) => "wait".into(),
+                R::Run(name, _) | R::Signal(_, name, _) | R::Present(name, _) | R::Lists(_, _, name) => name.clone(),
+                R::Group(names, ..) => names.join("+"),
+            }
+        }
+    }
+
+    thread_local! {
+        /// The marks the random lines' jobs are given, counted up (every
+        /// third one a wait is given is 0, which raises nothing).
+        static R_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static R_LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    impl Work for R {
+        type Ask = Flag;
+        fn ask(&self) -> Option<Flag> {
+            match self {
+                R::Wait(flag, _) | R::Lists(flag, ..) => Some(flag.clone()),
+                _ => None,
+            }
+        }
+        fn met(ask: &Flag) -> bool {
+            ask.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn shows(&self) -> bool {
+            matches!(self, R::Present(..))
+        }
+        fn runs(&self) -> bool {
+            matches!(self, R::Run(..) | R::Group(..) | R::Lists(..))
+        }
+        fn folded(&self) -> bool {
+            matches!(self, R::Lists(..))
+        }
+        fn unfold(self) -> Vec<R> {
+            match self {
+                R::Lists(_, parts, _) => parts,
+                other => vec![other],
+            }
+        }
+        fn take_along(&mut self, next: R) -> Result<bool, R> {
+            let R::Group(names, _, signals) = self else {
+                return Err(next);
+            };
+            match next {
+                R::Group(more, ..) if names.len() < 3 => {
+                    names.extend(more);
+                    Ok(true)
+                }
+                R::Wait(flag, _) if R::met(&flag) || signals.iter().any(|(s, _)| Arc::ptr_eq(s, &flag)) => Ok(false),
+                R::Signal(flag, name, _) => {
+                    signals.push((flag, name));
+                    Ok(false)
+                }
+                other => Err(other),
+            }
+        }
+        fn go(self, forced: bool) {
+            match self {
+                R::Wait(_, log) => log.lock().unwrap().push(format!("a wait went, forced {forced}")),
+                R::Lists(..) => {}
+                R::Run(name, log) | R::Present(name, log) => {
+                    log.lock().unwrap().push(format!("{name} forced {forced}"));
+                }
+                R::Signal(flag, name, log) => {
+                    log.lock().unwrap().push(name);
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                R::Group(names, log, signals) => {
+                    let mut log = log.lock().unwrap();
+                    log.push(names.join("+"));
+                    for (flag, name) in signals {
+                        log.push(name);
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        fn mark_now() -> u64 {
+            R_NOW.set(R_NOW.get() + 1);
+            R_NOW.get()
+        }
+        fn mark_later() -> u64 {
+            R_LATER.set(R_LATER.get() + 1);
+            if R_LATER.get().is_multiple_of(3) { 0 } else { 100 + R_LATER.get() }
+        }
+        fn marked(&mut self, mark: u64) {
+            let (tag, log) = match self {
+                R::Run(name, log) => (name.clone(), log),
+                R::Group(names, log, _) => (names.join("+"), log),
+                _ => return,
+            };
+            log.lock().unwrap().push(format!("{tag} marked {mark}"));
+        }
+    }
+
+    /// A job of a random line, before it is made: flags by number.
+    #[derive(Clone)]
+    enum Planned {
+        Wait(usize),
+        Run,
+        Group,
+        Signal(usize),
+        Present,
+        Lists(usize, Vec<Planned>),
+    }
+
+    /// What is done to a random line.
+    #[derive(Clone)]
+    enum Op {
+        Push(usize, Vec<Planned>),
+        /// `push_behind`, with `always`.
+        Behind(usize, bool, Planned),
+        /// The CPU sets a flag.
+        Set(usize),
+        /// A look at all that is in the line.
+        Look,
+        /// The limit of a later [`Op::LookUpTo`] is taken.
+        Limit,
+        LookUpTo,
+    }
+
+    /// A small generator of numbers (xorshift).
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        /// A job; the part of a submission known late (`nested`) is a
+        /// submission or a wait, as `jobs_of` makes them.
+        fn job(&mut self, flags: usize, nested: bool) -> Planned {
+            match self.below(20) {
+                0..=5 => Planned::Run,
+                6..=10 => Planned::Group,
+                11..=13 => Planned::Wait(self.below(flags as u64) as usize),
+                _ if nested => Planned::Run,
+                14..=16 => Planned::Signal(self.below(flags as u64) as usize),
+                17 => Planned::Present,
+                _ => {
+                    let parts = (0..1 + self.below(3)).map(|_| self.job(flags, true)).collect();
+                    Planned::Lists(self.below(flags as u64) as usize, parts)
+                }
+            }
+        }
+
+        fn ops(&mut self, flags: usize, count: usize) -> Vec<Op> {
+            (0..count)
+                .map(|_| match self.below(20) {
+                    0..=7 => {
+                        let queue = 1 + self.below(3) as usize;
+                        Op::Push(queue, (0..1 + self.below(4)).map(|_| self.job(flags, false)).collect())
+                    }
+                    8..=9 => {
+                        let queue = 1 + self.below(3) as usize;
+                        let flag = self.below(flags as u64) as usize;
+                        let job = if self.below(2) == 0 { Planned::Signal(flag) } else { Planned::Wait(flag) };
+                        Op::Behind(queue, self.below(2) == 0, job)
+                    }
+                    10..=12 => Op::Set(self.below(flags as u64) as usize),
+                    13..=16 => Op::Look,
+                    17 => Op::Limit,
+                    _ => Op::LookUpTo,
+                })
+                .collect()
+        }
+    }
+
+    /// Does `ops` on a line kept one way: the log of what was done, and what
+    /// the line held after each step (presents, submissions, entries).
+    fn random_line(ops: &[Op], flags: usize, by_queue: bool) -> (Vec<String>, Vec<(usize, usize, usize)>) {
+        R_NOW.set(0);
+        R_LATER.set(0);
+        let lane: Lane<R> = Lane::by(by_queue);
+        let log: Log = Default::default();
+        let flags: Vec<Flag> = (0..flags).map(|_| flag(false)).collect();
+        let mut named = 0;
+        let mut make = |job: &Planned| -> R {
+            fn made(job: &Planned, flags: &[Flag], log: &Log, named: &mut usize) -> R {
+                *named += 1;
+                let name = format!("j{named}");
+                match job {
+                    Planned::Wait(f) => R::Wait(flags[*f].clone(), log.clone()),
+                    Planned::Run => R::Run(name, log.clone()),
+                    Planned::Group => R::Group(vec![name], log.clone(), Vec::new()),
+                    Planned::Signal(f) => R::Signal(flags[*f].clone(), format!("{name} sets {f}"), log.clone()),
+                    Planned::Present => R::Present(name, log.clone()),
+                    Planned::Lists(f, parts) => {
+                        let parts = parts.iter().map(|p| made(p, flags, log, named)).collect();
+                        R::Lists(flags[*f].clone(), parts, name)
+                    }
+                }
+            }
+            made(job, &flags, &log, &mut named)
+        };
+        let mut held = Vec::new();
+        let mut limit = 0;
+        for op in ops {
+            match op {
+                Op::Push(queue, jobs) => {
+                    let jobs: Vec<R> = jobs.iter().map(&mut make).collect();
+                    lane.push(*queue, jobs);
+                }
+                Op::Behind(queue, always, job) => {
+                    let job = make(job);
+                    let now = match &job {
+                        R::Signal(flag, name, _) => Some((flag.clone(), name.clone())),
+                        _ => None,
+                    };
+                    lane.push_behind(*queue, *always, job, || {
+                        if let Some((flag, name)) = now {
+                            log.lock().unwrap().push(format!("{name} at once"));
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
+                Op::Set(f) => flags[*f].store(true, std::sync::atomic::Ordering::SeqCst),
+                Op::Look => look(&lane),
+                Op::Limit => limit = lane.lock().next,
+                Op::LookUpTo => lane.look(limit),
+            }
+            let state = lane.lock();
+            held.push((state.presents, state.runs, state.len()));
+        }
+        // Everything set, until the line is empty.
+        for flag in &flags {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        for _ in 0..64 {
+            look(&lane);
+        }
+        let state = lane.lock();
+        held.push((state.presents, state.runs, state.len()));
+        assert_eq!((state.presents, state.runs, state.len()), (0, 0, 0), "the line was left empty");
+        drop(state);
+        let log = log.lock().unwrap().clone();
+        (log, held)
+    }
+
+    /// Random lines on several queues, with waits met by the CPU and by
+    /// signals, submissions that take others along, presents that force
+    /// waits, and submissions whose parts are known late, kept by queue
+    /// ([`by_queue`]) and in one line: the same is done in the same order,
+    /// with the same marks, and the line holds the same after each step.
+    #[test]
+    fn a_line_kept_by_queue_does_what_one_line_does() {
+        for seed in 1..=200u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let flags = 2 + dice.below(5) as usize;
+            let count = 40 + dice.below(120) as usize;
+            let ops = dice.ops(flags, count);
+            let one = random_line(&ops, flags, false);
+            let by = random_line(&ops, flags, true);
+            assert!(!one.0.is_empty(), "seed {seed}: something was done");
+            assert_eq!(one.0, by.0, "seed {seed}: what was done");
+            assert_eq!(one.1, by.1, "seed {seed}: what the line held");
+        }
+    }
+
+    /// The entries in one line, by number, queue and what they are.
+    fn order(state: &State<R>) -> Vec<(u64, usize, String)> {
+        state.items.iter().map(|e| (e.number, e.queue, e.what.tag())).collect()
+    }
+
+    /// Kept by queue and back in one line, a line is what it was, parts of
+    /// one entry that share its number with it; and kept by queue, each
+    /// queue's entries are its own in the line's order.
+    #[test]
+    fn a_line_kept_by_queue_and_back_is_the_same_line() {
+        let lane: Lane<R> = Lane::by(false);
+        let log: Log = Default::default();
+        let run = |name: &str| R::Run(name.into(), log.clone());
+        let (stands, translated) = (flag(false), flag(true));
+        lane.push(1, [run("a")]);
+        lane.push(2, [R::Wait(stands.clone(), log.clone()), run("b")]);
+        let parts = vec![R::Wait(stands.clone(), log.clone()), run("part 1"), run("part 2")];
+        lane.push(1, [R::Lists(translated, parts, "lists".into())]);
+        lane.push(3, [run("c")]);
+        lane.push(2, [run("d")]);
+        lane.push(1, [run("e")]);
+        // The lists unfold, their parts stand at the wait.
+        look(&lane);
+        let mut state = lane.lock();
+        let before = order(&state);
+        assert_eq!(
+            before.iter().map(|(n, q, t)| format!("{n} {q} {t}")).collect::<Vec<_>>(),
+            ["1 2 wait", "2 2 b", "3 1 wait", "3 1 part 1", "3 1 part 2", "5 2 d", "6 1 e"]
+        );
+        state.keep(true);
+        assert!(state.items.is_empty() && state.by_queue);
+        assert_eq!(state.len(), before.len());
+        for (queue, entries) in &state.queues {
+            let theirs: Vec<_> = before.iter().filter(|e| e.1 == *queue).cloned().collect();
+            let kept: Vec<_> = entries.iter().map(|e| (e.number, e.queue, e.what.tag())).collect();
+            assert_eq!(kept, theirs, "queue {queue}");
+        }
+        state.keep(false);
+        assert_eq!(order(&state), before);
+        assert_eq!((state.held, state.by_queue), (0, false));
     }
 }
