@@ -66,6 +66,47 @@ fn the_pool_calls_every_number_once() {
     }
 }
 
+/// The one pool (`VICTORY_ONE_POOL=1`, `crate::spread`) does what each of the
+/// four pools does, from many callers at once: every number once, and the
+/// same bytes written.
+#[test]
+fn the_one_pool_does_what_the_four_did() {
+    type Spread = fn(usize, &(dyn Fn(usize) + Sync));
+    let ways: [(&str, Spread); 4] = [
+        ("landing", each),
+        ("under", each_under),
+        ("views", |count, f| each_view(false, count, f)),
+        ("records", |count, f| each_view(true, count, f)),
+    ];
+    let made = |caller: usize, way: usize, i: usize| (i.wrapping_mul(0x9e37_79b9) ^ (caller << 24) ^ (way << 20)).rotate_left(13);
+    std::thread::scope(|s| {
+        for caller in 0..12usize {
+            s.spawn(move || {
+                let mut random = Random(0x5eed ^ caller as u64);
+                for _ in 0..60 {
+                    let count = random.next() % 200;
+                    for (way, (name, spread)) in ways.iter().enumerate() {
+                        let mut results = Vec::new();
+                        for one_pool in [false, true] {
+                            crate::spread::set_on_here(Some(one_pool));
+                            let calls: Vec<AtomicU32> = (0..count).map(|_| AtomicU32::new(0)).collect();
+                            let out: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                            spread(count, &|i| {
+                                calls[i].fetch_add(1, Ordering::Relaxed);
+                                out[i].store(made(caller, way, i), Ordering::Relaxed);
+                            });
+                            crate::spread::set_on_here(None);
+                            assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{name}, {count}: each once");
+                            results.push(out.into_iter().map(AtomicUsize::into_inner).collect::<Vec<_>>());
+                        }
+                        assert_eq!(results[0], results[1], "{name}, {count}: the same bytes both ways");
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// A job that panics is told to the caller, and the pool goes on.
 #[test]
 fn a_panicking_job_reaches_the_caller() {

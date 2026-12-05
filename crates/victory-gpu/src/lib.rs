@@ -149,6 +149,9 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+/// One pool of helpers for every spread of work (`VICTORY_ONE_POOL=1`).
+#[cfg(windows)]
+mod spread;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
