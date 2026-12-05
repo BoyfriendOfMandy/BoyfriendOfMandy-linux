@@ -1212,11 +1212,12 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 /// and write-combined title buffers' copies (`VICTORY_WC_BAR=1`), both
 /// `crate::shadow::mapped_bytes`; the memory submissions send from
 /// (`VICTORY_SEND_BAR=1`); and the marks of sampled texture slots
-/// (`VICTORY_SAMPLED_MARKS=1`, 512 KiB). The frame log's
+/// (`VICTORY_SAMPLED_MARKS=1`, 512 KiB); the root-view reach record
+/// (`VICTORY_ROOT_REACH=1`, 1 MiB). The frame log's
 /// `vram_bar_windows_mb`. (The placement check's buffer there, in a
 /// diagnostics build, is let go at once.)
 pub(crate) fn mapped_card_bytes() -> u64 {
-    crate::shadow::mapped_bytes() + send::mapped_bytes() + crate::sampled::mapped_bytes()
+    crate::shadow::mapped_bytes() + send::mapped_bytes() + crate::sampled::mapped_bytes() + crate::reach::mapped_bytes()
 }
 
 /// What of that is alive now, for the memory line (`MADE` counts what was

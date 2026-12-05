@@ -2064,13 +2064,7 @@ thread_local! {
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_ROOT_VIEW_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(u64::MAX, |mb| mb << 20)
-    });
+    let limit = root_view_limit();
     let shadow = crate::shadow::find(address, 1)?;
     let len = shadow
         .left(address)
@@ -2086,6 +2080,30 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+/// `VICTORY_ROOT_VIEW_MB`: the most of a root SRV bound as a root descriptor [`root_view`]
+/// refreshes, in bytes; no limit unless set.
+fn root_view_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_ROOT_VIEW_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb << 20)
+    })
+}
+
+/// `VICTORY_ROOT_UAV_MB`: the most of a root UAV `State::root_uav` binds, refreshes and copies
+/// back, in bytes; no limit unless set.
+fn root_uav_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_ROOT_UAV_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb << 20)
+    })
 }
 
 macro_rules! once {
@@ -3210,7 +3228,16 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let root = self.roots_ref(compute).get(usize::from(slot));
+                    if srv {
+                        // (`VICTORY_ROOT_REACH=1`: the window refreshed for the view)
+                        let limit = if tabled { u64::MAX } else { root_view_limit() };
+                        crate::reach::bound(stage.reach, slot, || match root {
+                            Some(&Root::View(address)) => crate::reach::window(address, limit),
+                            _ => 0,
+                        });
+                    }
+                    let Some(&Root::View(address)) = root
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
@@ -3284,6 +3311,22 @@ impl State {
                     }
                     continue;
                 }
+                if slot == victory_shader::emit::SLOT_REACH {
+                    // Ours: where loads through root views record how far they read, the
+                    // program's own block (`VICTORY_ROOT_REACH=1`).
+                    if let Some(gpu) = crate::reach::gpu(stage.reach) {
+                        census!(RootView);
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_SAMPLED {
                     // Ours: where shaders mark the texture slots they read.
                     if let Some(gpu) = crate::sampled::gpu() {
@@ -3307,6 +3350,10 @@ impl State {
                         None
                     }
                 };
+                // (`VICTORY_ROOT_REACH=1`: the window refreshed for the view)
+                crate::reach::bound(stage.reach, slot, || {
+                    address.map_or(0, |a| crate::reach::window(a, root_uav_limit()))
+                });
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
@@ -3337,13 +3384,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
-        static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let limit = *LIMIT.get_or_init(|| {
-            std::env::var("VICTORY_ROOT_UAV_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map_or(u64::MAX, |mb| mb << 20)
-        });
+        let limit = root_uav_limit();
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
             if !s.unordered() {
