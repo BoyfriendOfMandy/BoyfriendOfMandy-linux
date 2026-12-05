@@ -1,3 +1,38 @@
+# The title's busiest thread waits on our fence (2026-12-05, night)
+
+Measured (M), derived (D) or assumed (A):
+- **The split (M).** Session P's kept profiles, through #95's tables, split the busiest title thread:
+  - 4.96 ms a frame of its own code, 19.31 ms in the kernel and 3.71 ms in Wine at the boat;
+  - 5.92, 21.07 and 3.29 ms on the street.
+
+  So the "15-19 ms of the title's own code" of the second paper is withdrawn (paper v4 carries a correction).
+- **The loop (M, decompile, owner-local, in our own words).** The title's hottest function asks an object's method in
+  slot 0x60 for an address, then loops until the 64-bit value there reaches a target. Each round it uses AMD's
+  `monitorx`/`mwaitx` and two small title calls.
+- **What it polls (D).** Our fence's slot 0x60 returns the address of its value (`fence.rs`, `gpu_address`), so the
+  thread polls one of our fences. That the object is a fence is the inference; it also explains why no title code
+  writes the location.
+- **When we write it (M, code).** At landing: when the card has run a flight, the relay fetches and merges the
+  copy-backs of every flight in the landing, then tells the title (`relay_land`). A landing takes all the flights the
+  card has run, so a signal also waits for the flights behind it. Landing's copy-back was about 9 ms a frame at the
+  boat (session J, "copy 9.0").
+- **What follows.** The busiest title thread is not a stage with its own floor: it waits for our chain, the card and
+  our landing. The second author's model (D on A): frame time is at least the larger of the busiest stage's
+  occupancy and the fence path's latency over k, the frames the title runs ahead.
+- **A caveat on session P (A).** Its profile sampled cycles, and a core halted in `mwaitx` gives none. So 19.31 ms of
+  kernel is an upper bound and 4.96 ms of title code a lower bound.
+
+Built for it (all off unless asked for, or diagnostics only):
+- #98 `perf_cpu --busiest N`;
+- #99 `VICTORY_RELAY_EACH`, rows `relayeach` and `abrelayeach`: a landing stops at the first thing that tells the
+  title. Upstream measured -8 ms where a small card made the title wait, and nothing where the card was the wall;
+- #100 `perf_cpu --event task-clock`;
+- #101 the fence-path line: asked → sent → taken for landing → told, and the frames ahead;
+- #102 five card-memory size columns for the VRAM census.
+
+Order: row 1 (card or chain) with the fence path beside it, then rows 17 and 16. Row 45 (a cheaper wait loop) is for
+the collaborator's Intel PC, where our loader turns `mwaitx` into `pause` and the loop spins.
+
 # The adoption rule, amended by the owner (2026-12-05)
 
 Identical base runs swing about 9 % in one session, so "beats base and base2" cannot see an effect of a few percent.
