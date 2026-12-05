@@ -396,6 +396,10 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// The block of the root-view reach record its program writes (`crate::reach`, with
+    /// `VICTORY_ROOT_REACH=1`): 0 for a program that writes none, or for one past the
+    /// record's blocks (block 0 takes what those write and is never read).
+    pub(crate) reach: u32,
 }
 
 impl Stage {
@@ -516,6 +520,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                reach: 0,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -553,10 +558,11 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // address and its fault notes, the reach record.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_SAMPLED
                             || slot == victory_shader::emit::SLOT_MEET
+                            || slot == victory_shader::emit::SLOT_REACH
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
@@ -607,6 +613,9 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            if t.root_uavs.contains(&victory_shader::emit::SLOT_REACH) {
+                stage.reach = crate::reach::block(shader.stage, &shader.hash, &t.root_srvs, &t.root_uavs);
             }
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1837,6 +1846,7 @@ mod bakes_review {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            reach: 0,
         }
     }
 

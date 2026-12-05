@@ -148,6 +148,9 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 mod sampled;
+/// How far each program reads each root view (`VICTORY_ROOT_REACH=1`, diagnostics builds).
+#[cfg(windows)]
+mod reach;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]

@@ -60,6 +60,12 @@ mod trips;
 mod waits;
 #[cfg(test)]
 mod waits_tests;
+/// How far each program reads each root view (`VICTORY_ROOT_REACH`), a child module so it
+/// shares the emitter's state.
+mod reach;
+pub use reach::root_reach_on;
+#[cfg(test)]
+mod reach_tests;
 
 type Why = &'static str;
 
@@ -3153,6 +3159,8 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        // A root view read as a view ([`Lower::note_reach`]).
+        let mut view = None;
         let h = if a.param == CODE {
             None
         } else {
@@ -3169,7 +3177,11 @@ impl<'a> Lower<'a> {
                     off = byte;
                     Some(h)
                 }
-                None => Some(self.handle((b, i), &src, false, (11, 0))?),
+                None => {
+                    let h = self.handle((b, i), &src, false, (11, 0))?;
+                    view = Some((h, src));
+                    Some(h)
+                }
             }
         };
         let c = self.cur;
@@ -3215,6 +3227,9 @@ impl<'a> Lower<'a> {
                 }
             };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        if let Some((h, src)) = view {
+            self.note_reach(&src, h, off, sub.map_or(4 * n, |(width, _)| width / 8), guard);
         }
         Ok(())
     }
@@ -9329,6 +9344,9 @@ impl<'a> Lower<'a> {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
+                if !root {
+                    self.note_reach(src, h, addr, 4 * count, None);
+                }
                 return Ok(());
             }
             let c = self.cur;
@@ -9353,6 +9371,10 @@ impl<'a> Lower<'a> {
                     x = self.s.m.select(c, sane, x, zero);
                 }
                 self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            // (a scalar load runs whatever EXEC holds: no lane guard)
+            if !root {
+                self.note_reach(src, h, addr, 4 * count, None);
             }
             return Ok(());
         }
@@ -15055,6 +15077,7 @@ impl<'a> Lower<'a> {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
+                self.note_reach(src, h, byte, bits / 8, guard);
                 return Ok(());
             }
             let d = data.as_ref().ok_or("buffer store data")?;
@@ -15258,8 +15281,13 @@ impl<'a> Lower<'a> {
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
+            // (the element's bytes: `format_load` reads them whole)
+            let element = buffer_format(f).map_or(0, |(bits, _)| bits.iter().sum::<u32>() / 8);
+            self.note_reach(src, h, off, element, guard);
             return Ok(());
         }
+        // The raw view and byte a raw load read at ([`Lower::note_reach`]).
+        let mut read = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -15285,6 +15313,7 @@ impl<'a> Lower<'a> {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    read = Some((h, byte));
                     self.buffer_op(
                         c,
                         "rawBufferLoad.f32",
@@ -15311,6 +15340,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    read = Some((h, off));
                     self.buffer_op(
                         c,
                         "rawBufferLoad.f32",
@@ -15360,6 +15390,9 @@ impl<'a> Lower<'a> {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        if let Some((h, at)) = read {
+            self.note_reach(src, h, at, 4 * count, guard);
         }
         Ok(())
     }
@@ -16633,7 +16666,7 @@ mod tests {
     }
 
     /// [`lower_with`] in wave64 if `wave64`.
-    fn lower_wave(
+    pub(super) fn lower_wave(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,

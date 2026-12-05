@@ -79,6 +79,19 @@ pub const SLOT_SAMPLED: u8 = 251;
 /// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
 /// (the largest host view heap, raw twins included).
 pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// With `VICTORY_ROOT_REACH=1` (diagnostics builds): the root UAV `u<SLOT_REACH>` in
+/// [`ROOT_CBV_SPACE`] where loads through a root view record how far they read
+/// (`lower/reach.rs`). The host binds each program's own block of it, [`REACH_BLOCK_BYTES`]
+/// long: for title root parameter `p` below [`REACH_SLOTS`], dword `2p` the furthest byte past
+/// the view's start a load read, dword `2p + 1` the most a read went past the end of the view
+/// the host bound (0: none). Both only grow (atomic maximums).
+pub const SLOT_REACH: u8 = 250;
+/// Title root parameters a block of [`SLOT_REACH`] has a place for: 0 to 63. A D3D12 root
+/// signature holds 64 dwords, so it has at most 64 parameters (A: the console's limit is taken
+/// to be the PC's).
+pub const REACH_SLOTS: u8 = 64;
+/// Bytes of a program's block of [`SLOT_REACH`]: two dwords for each of [`REACH_SLOTS`].
+pub const REACH_BLOCK_BYTES: u32 = REACH_SLOTS as u32 * 8;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
