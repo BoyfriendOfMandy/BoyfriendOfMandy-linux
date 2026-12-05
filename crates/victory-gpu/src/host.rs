@@ -4846,6 +4846,20 @@ fn relay_each() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_RELAY_EACH"))
 }
 
+/// Each of `writes` (a list's bottom-of-pipe writes: address, what, bytes)
+/// that stores a value into a live fence's value, to `stamp` with the
+/// fence value's address and the value (diagnostics: `crate::fence_path`).
+#[cfg(feature = "diagnostics")]
+fn stamp_fence_writes(writes: impl Iterator<Item = (usize, crate::queue::Written, usize)>, stamp: fn(usize, u64)) {
+    for (at, what, bytes) in writes {
+        if let crate::queue::Written::Value(value) = what
+            && let Some(start) = crate::fence::value_at(at, bytes)
+        {
+            stamp(start, value);
+        }
+    }
+}
+
 /// Of the first `n` things of the line, how many a landing takes with
 /// [`relay_each`]: up to and with the first that `tells` (the title), else all
 /// `n`.
@@ -6007,6 +6021,8 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
+    #[cfg(feature = "diagnostics")]
+    crate::fence_path::sent(crate::fence::value_address(fence as crate::object::This), value);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
     LINE_MOVED.notify_one();
@@ -6419,7 +6435,21 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                #[cfg(feature = "diagnostics")]
+                for item in &items {
+                    match item {
+                        Late::Signal(fence, value) => {
+                            crate::fence_path::taken(crate::fence::value_address(*fence as crate::object::This), *value);
+                        }
+                        Late::Write(at, what, bytes) => {
+                            stamp_fence_writes(std::iter::once((*at, *what, *bytes)), crate::fence_path::taken);
+                        }
+                        Late::Run(_) => {}
+                    }
+                }
+                host.relay_land(items, &mut fetch);
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -6613,6 +6643,8 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::fence_path::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let constants = place::CONSTANTS.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -8317,6 +8349,8 @@ impl Host {
                 written: flight_written,
                 textures: if lazy::narrow() { sent.texture_back_ranges } else { Vec::new() },
             }));
+            #[cfg(feature = "diagnostics")]
+            stamp_fence_writes(sent.writes.iter().copied(), crate::fence_path::sent);
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
         };
@@ -8369,6 +8403,8 @@ impl Host {
                 written: flight_written,
                 textures: if lazy::narrow() { sent.texture_back_ranges } else { Vec::new() },
             }));
+            #[cfg(feature = "diagnostics")]
+            stamp_fence_writes(sent.writes.iter().copied(), crate::fence_path::sent);
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);

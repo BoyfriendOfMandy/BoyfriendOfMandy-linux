@@ -188,6 +188,8 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::fence_path::told(value_address(this), value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -206,10 +208,22 @@ pub(crate) fn set(this: This, value: u64) {
 /// bottom-of-pipe write there tells the title what the fence holds, as a
 /// signal does (the relay's `VICTORY_RELAY_EACH` lands up to the first such).
 pub(crate) fn holds_value(at: usize, bytes: usize) -> bool {
+    value_at(at, bytes).is_some()
+}
+
+/// The address of the live fence value that `bytes` at `at` reach into.
+pub(crate) fn value_at(at: usize, bytes: usize) -> Option<usize> {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     live.range(..at + bytes)
         .next_back()
-        .is_some_and(|(&start, _)| at < start + size_of::<u64>())
+        .map(|(&start, _)| start)
+        .filter(|&start| at < start + size_of::<u64>())
+}
+
+/// Where the fence's value lives: what slot 0x60 hands the title.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn value_address(this: This) -> usize {
+    (&raw const fence(this).value) as usize
 }
 
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
@@ -229,6 +243,8 @@ pub(crate) fn written(at: usize, bytes: usize) {
     let fence = unsafe { &*(fence as *const Fence) };
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let value = fence.value.load(Ordering::Acquire);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::fence_path::told(start, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
