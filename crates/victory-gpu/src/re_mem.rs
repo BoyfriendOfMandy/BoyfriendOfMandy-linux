@@ -95,12 +95,6 @@ fn chain_maps() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RE_CHAIN_MAPS").is_some_and(|v| v == "1"))
 }
 
-/// Frames skipped before the walk: none. The walk passes over our own frames by address (`chain_of`), and how many
-/// of them sit above the title's call depends on inlining, which differs between this hook and the other
-/// (`crate::re_mem`, `crate::re_place`). A fixed count of 2 swallowed the title's innermost frame in one of the
-/// two and not the other, so the placer's keys never met the table's. Both must stay at 0 to agree.
-const SKIP: u32 = 0;
-
 /// The watch's page and the kernel's (`crate::watch`).
 const PAGE: u64 = crate::watch::PAGE as u64;
 const KERNEL_PAGE: u64 = 4096;
@@ -1384,7 +1378,7 @@ impl State {
 // The hooks (one call each at the sites of §1 B).
 
 fn key(entry: Entry) -> (ContextKey, [u32; 6], u8) {
-    victory_re::context_key(entry, SKIP)
+    victory_re::hook_key(entry)
 }
 
 /// What a hook does when it records, out of line: at the hooked site, all a hook adds when off is the switch's
