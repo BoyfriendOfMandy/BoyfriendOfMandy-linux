@@ -4275,6 +4275,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     gpu_only_freed(at, len);
     crate::shadow::write_combined_freed(at, len);
+    crate::shadow::gpu_readonly_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

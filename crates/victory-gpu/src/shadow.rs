@@ -2870,6 +2870,263 @@ fn is_write_combined(start: u64, len: u64) -> bool {
         .any(|&(from, to)| from <= start && start + len <= to)
 }
 
+/// Title memory the title asked for with a read-only GPU page protection
+/// (the console's `PAGE_GRAPHICS_READONLY`, `PAGE_GRAPHICS_EXECUTE` or
+/// `PAGE_GRAPHICS_EXECUTE_READ`, and neither of its read-write ones), told
+/// by the runtime ([`title_memory_gpu_readonly`]): disjoint `[start, end)`
+/// ranges in order, joined where they touch.
+///
+/// The console's GPU cannot store to such pages. The title places one
+/// buffer over neighbouring ranges of both kinds (constants its processor
+/// writes, then pools its shaders write) and binds one unordered-access
+/// view over all of it, so a shader's declared writes cover the read-only
+/// part too: it is kept from refreshes, compared after every submission,
+/// and every fill out of it waits for flights or is done on the card.
+/// With `VICTORY_GPU_RO_SKIP=1` those ranges are left out of what shaders
+/// are declared to write ([`Shadow::shader_writes`]).
+///
+/// Upstream 62312dfd (Mikael Järvinen), as Darner carries it; off by
+/// default here, where upstream has it on (`notes/TRACKING-COSTS.md`).
+static GPU_READONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The lowest start and the highest end in [`GPU_READONLY`] (0 and 0: none),
+/// for a look without the lock where shaders' writes are declared.
+static GPU_READONLY_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn gpu_readonly_bounds(all: &[(u64, u64)]) {
+    let (lo, hi) = match (all.first(), all.last()) {
+        (Some(&(first, _)), Some(&(_, last))) => (first, last),
+        _ => (0, 0),
+    };
+    GPU_READONLY_BOUNDS[0].store(lo, Ordering::Relaxed);
+    GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
+}
+
+/// Whether what shaders are declared to write leaves out GPU-read-only title
+/// memory (`VICTORY_GPU_RO_SKIP=1`; off by default: all of the declared
+/// range, as before). Off with [`gpu_ro_check`], which needs the whole range
+/// compared.
+pub(crate) fn gpu_ro_skip() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GPU_RO_SKIP_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("GPU-read-only title memory is left out of what shaders are declared to write (VICTORY_GPU_RO_SKIP)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`gpu_ro_skip`], for this thread's tests.
+    static GPU_RO_SKIP_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The check for [`gpu_ro_skip`] (`VICTORY_GPU_RO_CHECK=1`; off by default):
+/// the whole declared ranges stay declared, and a piece of a card copy the
+/// compare finds changed inside GPU-read-only memory is warned of
+/// (`CardPlan::check_gpu_ro` in `crate::host`). A run with no such warning
+/// says the switch leaves out nothing shaders write.
+pub(crate) fn gpu_ro_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_RO_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: bytes of GPU-read-only memory left out of
+/// shaders' declared writes ([`gpu_ro_skip`]), and bytes of it declared
+/// written with the switch off (what it would leave out).
+pub(crate) static GPU_RO_LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title asked for `[at, at + len)` with a GPU protection that lets the
+/// GPU read and not write.
+pub fn title_memory_gpu_readonly(at: usize, len: usize) {
+    let start = at as u64;
+    let Some(end) = start.checked_add(len as u64) else {
+        return;
+    };
+    if len == 0 {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut joined = Vec::with_capacity(all.len() + 1);
+    let (mut from, mut to, mut put) = (start, end, false);
+    for &(a, b) in all.iter() {
+        if b < from {
+            joined.push((a, b));
+        } else if a > to {
+            if !put {
+                joined.push((from, to));
+                put = true;
+            }
+            joined.push((a, b));
+        } else {
+            (from, to) = (from.min(a), to.max(b));
+        }
+    }
+    if !put {
+        joined.push((from, to));
+    }
+    *all = joined;
+    gpu_readonly_bounds(&all);
+    drop(all);
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len = format_args!("{len:#x}"),
+        skipped = gpu_ro_skip(),
+        "title memory the GPU reads and cannot write (VICTORY_GPU_RO_SKIP=1 leaves it out of shaders' declared writes)"
+    );
+}
+
+/// `[at, at + len)` is no GPU-read-only memory (any more): asked for anew
+/// with another protection, or let go.
+pub fn title_memory_gpu_writable(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut left = Vec::with_capacity(all.len() + 1);
+    for &(a, b) in all.iter() {
+        if b <= start || a >= end {
+            left.push((a, b));
+        } else {
+            if a < start {
+                left.push((a, start));
+            }
+            if b > end {
+                left.push((end, b));
+            }
+        }
+    }
+    *all = left;
+    gpu_readonly_bounds(&all);
+}
+
+/// The title let go of `[at, at + len)`, or with `len` 0 of the allocation
+/// at `at`, whose length is not known here: the range that begins there
+/// goes, and one that reaches over `at` is cut there. A range that begins
+/// inside such an allocation stays until its address is asked for again:
+/// every new allocation's range is forgotten first (the runtime's
+/// `note_gpu_protection`).
+pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
+    let start = at as u64;
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
+        return;
+    }
+    if len != 0 {
+        title_memory_gpu_writable(at, len);
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let before = all.clone();
+    all.retain_mut(|r| {
+        if r.0 >= start {
+            return r.0 != start;
+        }
+        r.1 = r.1.min(start);
+        true
+    });
+    if *all != before {
+        gpu_readonly_bounds(&all);
+    }
+}
+
+/// Whether `[start, start + len)` holds GPU-read-only memory.
+pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0 || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, _)| a < end)
+}
+
+/// `[start, start + len)` without its GPU-read-only memory: `None` if it
+/// holds none (nothing looked up but the bounds, for nearly every range),
+/// else what is left of it, `(from, to)` in order.
+fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    let end = start.saturating_add(len);
+    if len == 0 || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return None;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = all.partition_point(|&(_, b)| b <= start);
+    if all.get(i).is_none_or(|&(a, _)| a >= end) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = start;
+    while let Some(&(a, b)) = all.get(i) {
+        if a >= end {
+            break;
+        }
+        if a > at {
+            out.push((at, a));
+        }
+        at = at.max(b.min(end));
+        if at >= end {
+            break;
+        }
+        i += 1;
+    }
+    if at < end {
+        out.push((at, end));
+    }
+    Some(out)
+}
+
+/// What shaders that may write `[address, address + len)` through a view
+/// are declared to write: the range itself, or with `skip` what is left of
+/// it without GPU-read-only memory ([`writable_subranges`]); and the bytes
+/// of such memory in the range.
+fn shader_ranges(address: u64, len: u64, skip: bool) -> (Vec<(u64, u64)>, u64) {
+    match writable_subranges(address, len) {
+        None => (vec![(address, address + len)], 0),
+        Some(left) => {
+            let read_only = len - left.iter().map(|&(a, b)| b - a).sum::<u64>();
+            (if skip { left } else { vec![(address, address + len)] }, read_only)
+        }
+    }
+}
+
+/// With [`gpu_ro_check`]: a compare found `[at, at + len)` changed by
+/// shaders (a piece of a card copy, or the stretch of a piece of a copy in
+/// the PC's memory that differs from its snapshot). Counted, and warned of,
+/// if all of it is GPU-read-only memory: [`gpu_ro_skip`] would not have
+/// landed it. A stretch only partly in such memory cannot be told (its
+/// changed bytes may all lie outside): counted apart. Since the start:
+/// wholly inside, partly inside.
+pub(crate) static GPU_RO_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn gpu_ro_check_found(at: u64, len: u64) {
+    let Some(left) = writable_subranges(at, len) else {
+        return;
+    };
+    if !left.is_empty() {
+        GPU_RO_CHECKED[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let n = GPU_RO_CHECKED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            found = n,
+            changed = format_args!("{at:#x}..{:#x}", at + len),
+            "VICTORY_GPU_RO_CHECK: a compare found bytes changed on the card inside GPU-read-only title memory: \
+             VICTORY_GPU_RO_SKIP=1 would not bring them back"
+        );
+    }
+}
+
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
 /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
@@ -4248,6 +4505,39 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// Shaders of `list` may write `[address, address + len)` through an
+    /// unordered-access view: [`Shadow::gpu_writes`] of it, and with
+    /// [`gpu_ro_skip`] of what is left of it without the memory the title
+    /// asked for as read-only to the GPU ([`shader_ranges`]). Not for what
+    /// our own lists write (a copy's destination): that is
+    /// [`Shadow::gpu_writes`]' still.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let within = len.min(self.left(address));
+        // (Nearly always: nothing read-only there, by one look at the bounds.)
+        if within == 0 || self.place.is_some() || self.gpu_only || !overlaps_gpu_readonly(address, within) {
+            return self.gpu_writes(list, address, len);
+        }
+        let skip = gpu_ro_skip();
+        let (ranges, read_only) = shader_ranges(address, within, skip);
+        GPU_RO_LEFT[usize::from(!skip)].fetch_add(read_only, Ordering::Relaxed);
+        if skip {
+            static SAID: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            let said = said.get_or_insert_with(Default::default);
+            if said.len() < 64 && said.insert((address, within)) {
+                tracing::info!(
+                    declared = format_args!("{address:#x}..{:#x}", address + within),
+                    left_out_mb = format_args!("{:.1}", read_only as f64 / 1e6),
+                    kept = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect::<Vec<_>>().join(", "),
+                    "GPU-read-only memory left out of a shader's declared writes (VICTORY_GPU_RO_SKIP)"
+                );
+            }
+        }
+        for (from, to) in ranges {
+            self.gpu_writes(list, from, to - from);
+        }
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
@@ -4448,6 +4738,9 @@ impl Shadow {
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
                 };
+                if gpu_ro_check() {
+                    gpu_ro_check_found((start + at + first) as u64, n as u64);
+                }
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
                 let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
@@ -7545,6 +7838,212 @@ pub(crate) fn exact_line(frames: f64) {
         reused as f64 / frames,
         pooled_bytes >> 20,
     );
+}
+
+#[cfg(test)]
+mod gpu_readonly_tests {
+    use super::{
+        GPU_RO_CHECKED, GPU_RO_SKIP_IN_TEST, Shadow, gpu_readonly_freed, gpu_ro_check_found, gpu_ro_skip, overlaps_gpu_readonly,
+        shader_ranges, title_memory_gpu_readonly, title_memory_gpu_writable, writable_subranges,
+    };
+    use std::sync::atomic::Ordering;
+
+    /// (Upstream 62312dfd's.) One buffer over constants the GPU only reads
+    /// and, behind them, pools shaders write: what is left is the pools.
+    #[test]
+    fn the_read_only_front_is_cut_off_and_the_rest_kept() {
+        let base = 0x7e10_0000_0000usize;
+        let (ro, rw) = (0x0100_0000usize, 0x09e0_0000usize);
+        let all = (ro + rw) as u64;
+        title_memory_gpu_readonly(base, ro);
+        title_memory_gpu_writable(base + ro, rw);
+        assert_eq!(writable_subranges(base as u64, all), Some(vec![((base + ro) as u64, base as u64 + all)]));
+        assert!(overlaps_gpu_readonly(base as u64, 0x1000));
+        assert!(overlaps_gpu_readonly((base + ro - 0x1000) as u64, 0x2000));
+        assert!(!overlaps_gpu_readonly((base + ro) as u64, 0x1000));
+        assert_eq!(writable_subranges((base + ro) as u64, rw as u64), None);
+        gpu_readonly_freed(base, ro + rw);
+        assert_eq!(writable_subranges(base as u64, all), None);
+    }
+
+    /// (Upstream's.) A read-only stretch in the middle leaves two ranges, a
+    /// range wholly read-only none, and a range that holds none is `None`.
+    #[test]
+    fn a_read_only_middle_leaves_both_sides() {
+        let base = 0x7e20_0000_0000usize;
+        title_memory_gpu_readonly(base + 0x2_0000, 0x3_0000);
+        assert_eq!(writable_subranges((base + 0x2_0000) as u64, 0x3_0000), Some(vec![]));
+        assert_eq!(writable_subranges((base + 0x3_0000) as u64, 0x1_0000), Some(vec![]));
+        assert_eq!(
+            writable_subranges(base as u64, 0x8_0000),
+            Some(vec![(base as u64, (base + 0x2_0000) as u64), ((base + 0x5_0000) as u64, (base + 0x8_0000) as u64)])
+        );
+        assert_eq!(writable_subranges(base as u64, 0x4_0000), Some(vec![(base as u64, (base + 0x2_0000) as u64)]));
+        assert_eq!(writable_subranges(base as u64, 0x2_0000), None);
+        assert_eq!(writable_subranges((base + 0x5_0000) as u64, 0x3_0000), None);
+        gpu_readonly_freed(base + 0x2_0000, 0);
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x3_0000));
+    }
+
+    /// (Upstream's.) Ranges that touch or overlap are one, and a part made
+    /// writable again cuts it.
+    #[test]
+    fn ranges_join_and_are_cut() {
+        let base = 0x7e30_0000_0000usize;
+        title_memory_gpu_readonly(base, 0x2_0000);
+        title_memory_gpu_readonly(base + 0x2_0000, 0x2_0000);
+        title_memory_gpu_readonly(base + 0x3_0000, 0x3_0000);
+        assert_eq!(writable_subranges(base as u64, 0x6_0000), Some(vec![]));
+        title_memory_gpu_writable(base + 0x2_0000, 0x2_0000);
+        assert_eq!(writable_subranges(base as u64, 0x6_0000), Some(vec![((base + 0x2_0000) as u64, (base + 0x4_0000) as u64)]));
+        assert!(overlaps_gpu_readonly(base as u64, 0x1_0000));
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x2_0000));
+        assert!(overlaps_gpu_readonly((base + 0x5_0000) as u64, 0x1_0000));
+        gpu_readonly_freed(base, 0x6_0000);
+        assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    /// An allocation let go with no length takes the range that begins at it,
+    /// and cuts one that reaches over its start.
+    #[test]
+    fn an_allocation_let_go_takes_its_notes() {
+        let base = 0x7e40_0000_0000usize;
+        title_memory_gpu_readonly(base, 0x4_0000);
+        gpu_readonly_freed(base + 0x1_0000, 0);
+        assert!(overlaps_gpu_readonly(base as u64, 0x1_0000));
+        assert!(!overlaps_gpu_readonly((base + 0x1_0000) as u64, 0x3_0000));
+        gpu_readonly_freed(base, 0);
+        assert!(!overlaps_gpu_readonly(base as u64, 0x4_0000));
+    }
+
+    /// Off (the default), what shaders declare is the range as it is,
+    /// whatever is noted of it; on, what is left of it.
+    #[test]
+    fn the_declared_range_is_cut_only_with_the_switch() {
+        assert!(std::env::var_os("VICTORY_GPU_RO_SKIP").is_none(), "the test wants the default");
+        assert!(!gpu_ro_skip(), "off unless asked for");
+        let base = 0x7e50_0000_0000u64;
+        title_memory_gpu_readonly(base as usize + 0x1000, 0x2000);
+        assert_eq!(shader_ranges(base, 0x8000, false), (vec![(base, base + 0x8000)], 0x2000));
+        assert_eq!(shader_ranges(base, 0x8000, true), (vec![(base, base + 0x1000), (base + 0x3000, base + 0x8000)], 0x2000));
+        // Nothing read-only in it: the same either way.
+        assert_eq!(shader_ranges(base + 0x3000, 0x5000, true), (vec![(base + 0x3000, base + 0x8000)], 0));
+        assert_eq!(shader_ranges(base + 0x3000, 0x5000, false), (vec![(base + 0x3000, base + 0x8000)], 0));
+        // All of it read-only: nothing is declared.
+        assert_eq!(shader_ranges(base + 0x1000, 0x2000, true), (vec![], 0x2000));
+        gpu_readonly_freed(base as usize, 0x8000);
+        GPU_RO_SKIP_IN_TEST.set(Some(true));
+        assert!(gpu_ro_skip());
+        GPU_RO_SKIP_IN_TEST.set(None);
+    }
+
+    fn xorshift(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 11) as usize
+    }
+
+    const LEN: usize = 4 << 16;
+    /// The GPU-read-only part of each test memory: on no boundary of a 64 KiB piece.
+    const RO: (usize, usize) = ((1 << 16) + 4096, (2 << 16) + 8192);
+
+    /// A submission whose shaders declare `[from, to)` of a copy of title
+    /// memory written and write `writes` (offset, value) into the copy:
+    /// declared as [`Shadow::shader_writes`] declares it with the switch as
+    /// `skip`, snapshot, compare and landing as the submission does them
+    /// (`Shadow::writing`, `Shadow::copy_back`). Title memory and the copy
+    /// afterwards.
+    fn land(skip: bool, from: usize, to: usize, writes: &[(usize, u8)]) -> (Vec<u8>, Vec<u8>) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: memory of the test's own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(title, 0);
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        bytes.iter_mut().enumerate().for_each(|(i, b)| *b = (i / 7) as u8);
+        let mut side = bytes.to_vec();
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), LEN as u64, false);
+        title_memory_gpu_readonly(title + RO.0, RO.1 - RO.0);
+        let (ranges, _) = shader_ranges((title + from) as u64, (to - from) as u64, skip);
+        let ranges: Vec<(usize, usize)> = ranges.into_iter().map(|(a, b)| (a as usize, b as usize)).collect();
+        {
+            // (The snapshots noted are taken by whoever asks next: one submission at a time here.)
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            for &(a, b) in &ranges {
+                copy.writing(a, b - a);
+            }
+            super::take_snapshots();
+        }
+        for &(at, value) in writes {
+            side[at] = value;
+        }
+        for &(a, b) in &ranges {
+            copy.copy_back(a, b - a);
+        }
+        copy.copy_back_done(&ranges);
+        gpu_readonly_freed(title, LEN);
+        let now = bytes.to_vec();
+        // SAFETY: the allocation above; the copy is never looked at again.
+        unsafe { VirtualFree(title as *mut _, 0, MEM_RELEASE) };
+        (now, side)
+    }
+
+    /// The same declared ranges and the same shader writes with the switch
+    /// off and on: where the shaders write only what the GPU may write (as
+    /// on the console, whose GPU cannot store to the rest), title memory and
+    /// the copy end the same, byte for byte, and hold every write.
+    #[test]
+    fn what_lands_is_the_same_with_read_only_memory_left_out() {
+        let mut seed = 0x0bad_5eed_1234_5678u64;
+        for round in 0..60 {
+            let from = xorshift(&mut seed) % (LEN / 2);
+            let to = from + 1 + xorshift(&mut seed) % (LEN - from - 1);
+            let mut writes: Vec<(usize, u8)> = Vec::new();
+            for _ in 0..xorshift(&mut seed) % 40 {
+                let at = from + xorshift(&mut seed) % (to - from);
+                if !(RO.0..RO.1).contains(&at) {
+                    writes.push((at, 0x80 | xorshift(&mut seed) as u8));
+                }
+            }
+            // (Bytes next to the read-only part, on both sides.)
+            for at in [RO.0.wrapping_sub(1), RO.1] {
+                if (from..to).contains(&at) {
+                    writes.push((at, 0xee));
+                }
+            }
+            let (off, on) = (land(false, from, to, &writes), land(true, from, to, &writes));
+            assert_eq!(off.0, on.0, "round {round}: title memory, {from:#x}..{to:#x}");
+            assert_eq!(off.1, on.1, "round {round}: the copy");
+            let mut last = std::collections::HashMap::new();
+            for &(at, value) in &writes {
+                last.insert(at, value);
+            }
+            assert!(last.iter().all(|(&at, &value)| on.0[at] == value), "round {round}: every write is in title memory");
+        }
+    }
+
+    /// What the switch gives up, and the check is for: a store into memory
+    /// the title called read-only to the GPU comes back only with the
+    /// switch off, and the check tells such a stretch from one that only
+    /// reaches into such memory.
+    #[test]
+    fn a_store_into_read_only_memory_is_what_the_check_finds() {
+        let at = RO.0 + 100;
+        let (off, on) = (land(false, 0, LEN, &[(at, 0xaa)]), land(true, 0, LEN, &[(at, 0xaa)]));
+        assert_eq!(off.0[at], 0xaa);
+        assert_ne!(on.0[at], 0xaa, "left out: not compared, not landed");
+        let base = 0x7e60_0000_0000u64;
+        title_memory_gpu_readonly(base as usize + 0x1_0000, 0x1_0000);
+        let before = [0, 1].map(|i| GPU_RO_CHECKED[i].load(Ordering::Relaxed));
+        gpu_ro_check_found(base, 0x1_0000);
+        gpu_ro_check_found(base + 0x1_8000, 0x100);
+        gpu_ro_check_found(base + 0x1_ff00, 0x200);
+        let after = [0, 1].map(|i| GPU_RO_CHECKED[i].load(Ordering::Relaxed));
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 1]);
+        gpu_readonly_freed(base as usize, 0x2_0000);
+    }
 }
 
 #[cfg(test)]

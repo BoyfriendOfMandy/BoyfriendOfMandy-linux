@@ -3178,6 +3178,25 @@ impl CardPlan {
         }
     }
 
+    /// `VICTORY_GPU_RO_CHECK=1`: the pieces the compare found changed that
+    /// lie in GPU-read-only title memory are told
+    /// (`crate::shadow::gpu_ro_check_found`). Not those [`lazy`] picked: a
+    /// piece it held back from a hash pass differs by the processor's bytes.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::shadow::gpu_ro_check() {
+            return;
+        }
+        for r in self.ranges.iter().filter(|r| !r.picked && !r.lazy && r.compared) {
+            let base = r.shadow.span().0;
+            for p in 0..r.span.pieces {
+                if differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    crate::shadow::gpu_ro_check_found(base + lo as u64, (hi - lo) as u64);
+                }
+            }
+        }
+    }
+
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
@@ -7630,6 +7649,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 plan.lazy_found(differs);
                 let flags = plan
                     .ranges
@@ -8046,6 +8066,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         plan.lazy_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
@@ -12939,6 +12960,20 @@ impl Meter {
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+            // GPU-read-only memory in what shaders declared written: left out
+            // (`VICTORY_GPU_RO_SKIP=1`), or what the switch would leave out;
+            // and with `VICTORY_GPU_RO_CHECK=1` what the compares found
+            // changed there since the start.
+            let [left, would] = [0, 1].map(|i| crate::shadow::GPU_RO_LEFT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if left + would > 0.0 || crate::shadow::gpu_ro_check() {
+                let [inside, partly] = [0, 1].map(|i| crate::shadow::GPU_RO_CHECKED[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "GPU-read-only title memory in shaders' declared writes per frame: {left:.1} MB left out (VICTORY_GPU_RO_SKIP=1), \
+                     {would:.1} MB declared as before (what the switch would leave out); the check (VICTORY_GPU_RO_CHECK=1: now {}) \
+                     found {inside} changed stretches wholly in such memory since the start, {partly} partly in it",
+                    if crate::shadow::gpu_ro_check() { "on" } else { "off" }
                 );
             }
         }
