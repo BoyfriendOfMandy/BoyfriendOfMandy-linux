@@ -1,0 +1,321 @@
+From: VIctory <noreply@localhost>
+Subject: [PATCH] ntdll: Skip uniform runs of page protection bytes in get_vprot_range_size().
+
+NtQueryVirtualMemory(MemoryBasicInformation) and the other users of
+get_committed_size() find the end of a region by reading one vprot byte
+per page (8 at a time) up to the end of the view, while holding the
+virtual mutex.  On sparse multi-GB reservations and placeholders this is
+0.1-0.2 ms per call (24 GB untouched reservation: ~100 us for a random
+address, ~200 us from its base), and applications that query such
+ranges often (e.g. per page while remapping) spend most of their time
+there with every other virtual memory call blocked on the mutex.
+
+Keep, after each 1 << pages_vprot_shift block of protection bytes, an
+exact bitmap per level of aligned units of 64, 4096 and 262144 pages: a
+clear bit means that all the bytes of the unit are equal.  The writers
+(set_page_vprot*() and friends) update the bits of the units they touch;
+units entirely inside a filled range are known to be uniform, and units
+entirely inside a range rewritten by a per-byte function of the old value
+keep their state, so the cost stays proportional to the bytes written.
+The range scan then skips the largest uniform aligned unit at each step.
+Results are unchanged; the summary costs 2 KB per 4 GB of address space.
+
+Measured on the same 24 GB cases: 0.65-0.78 us per call.
+
+This is a patch to Wine (dlls/ntdll/unix/virtual.c) and is licensed, like Wine,
+under the GNU Lesser General Public License, version 2.1 or later (LGPL-2.1+).
+Base: Valve's wine as used by GE-Proton11-16 (wine 0be231de + wine-staging
+6cc805ea + GE's wine patches). Apply with: patch -Np1 (from the wine tree).
+---
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1285,6 +1285,102 @@
+ }
+ 
+ 
++#ifdef _WIN64
++/* Summary of uniform runs in the page protection table, so that range scans can skip
++ * large areas with equal vprot bytes (e.g. sparse multi-GB reservations) instead of
++ * reading one byte per page.
++ *
++ * Each block of pages_vprot covers 1 << pages_vprot_shift pages and is followed by
++ * bitmaps for 3 levels of aligned units: a unit at level l covers 1 << (6 * l) pages
++ * (64, 4096 and 262144 pages). A clear bit means that all the vprot bytes of the unit
++ * are equal, so its first byte gives the value for the whole unit. A set bit means the
++ * unit is mixed. The bitmaps are exact: they are updated whenever vprot bytes change,
++ * and a fresh (zeroed) block is consistent since all its bytes are equal. */
++#define VPROT_SUMMARY_LEVELS 3
++#define VPROT_SUMMARY_SHIFT  6
++#define VPROT_SUMMARY_WORDS  (((1 << 20) >> 12) + ((1 << 20) >> 18) + 1)  /* 256 + 4 + 1 */
++
++C_ASSERT( VPROT_SUMMARY_LEVELS * VPROT_SUMMARY_SHIFT < 20 );
++
++static inline UINT64 *vprot_summary_bits( BYTE *block, unsigned int level )
++{
++    static const unsigned int offsets[VPROT_SUMMARY_LEVELS + 1] = { 0, 0, (1 << 20) >> 12, ((1 << 20) >> 12) + ((1 << 20) >> 18) };
++    return (UINT64 *)(block + pages_vprot_mask + 1) + offsets[level];
++}
++
++static inline BOOL vprot_unit_is_mixed( BYTE *block, unsigned int level, size_t unit )
++{
++    return (vprot_summary_bits( block, level )[unit / 64] >> (unit % 64)) & 1;
++}
++
++/* recompute the summary bit of a unit from its vprot bytes or from its child units */
++static void update_vprot_unit( BYTE *block, unsigned int level, size_t unit )
++{
++    static const UINT64 word_from_byte = 0x101010101010101ull;
++    unsigned int shift = level * VPROT_SUMMARY_SHIFT, i;
++    UINT64 *bits = vprot_summary_bits( block, level );
++    size_t first = unit << shift;
++    BYTE value = block[first];
++    BOOL mixed = FALSE;
++
++    if (level == 1)
++    {
++        const UINT64 *ptr = (const UINT64 *)(block + first);
++        UINT64 word = word_from_byte * value;
++
++        for (i = 0; i < 64 / sizeof(UINT64); i++) if (ptr[i] != word) { mixed = TRUE; break; }
++    }
++    /* the 64 children of the unit are exactly one word of the level below */
++    else if (vprot_summary_bits( block, level - 1 )[unit]) mixed = TRUE;
++    else
++    {
++        for (i = 1; i < 64; i++)
++            if (block[first + ((size_t)i << (shift - VPROT_SUMMARY_SHIFT))] != value) { mixed = TRUE; break; }
++    }
++
++    if (mixed) bits[unit / 64] |= (UINT64)1 << (unit % 64);
++    else bits[unit / 64] &= ~((UINT64)1 << (unit % 64));
++}
++
++/***********************************************************************
++ *           update_vprot_summary
++ *
++ * Update the summary after the vprot bytes [start, end) of a block were changed.
++ * If fill is set the whole range was set to a single value; otherwise every byte of
++ * the range was replaced by the same function of its old value, so units that were
++ * uniform and lie entirely within the range are still uniform.
++ */
++static void update_vprot_summary( BYTE *block, size_t start, size_t end, BOOL fill )
++{
++    unsigned int level;
++
++    for (level = 1; level <= VPROT_SUMMARY_LEVELS; level++)
++    {
++        unsigned int shift = level * VPROT_SUMMARY_SHIFT;
++        UINT64 *bits = vprot_summary_bits( block, level );
++        size_t unit = start >> shift, last = (end - 1) >> shift;
++
++        while (unit <= last)
++        {
++            BOOL inside = (unit << shift) >= start && ((unit + 1) << shift) <= end;
++
++            if (inside && !(unit % 64) && unit + 63 <= last && ((unit + 64) << shift) <= end &&
++                (fill || !bits[unit / 64]))
++            {
++                /* 64 units entirely within the range, all uniform afterwards */
++                bits[unit / 64] = 0;
++                unit += 64;
++                continue;
++            }
++            if (inside && fill) bits[unit / 64] &= ~((UINT64)1 << (unit % 64));
++            else if (!inside || vprot_unit_is_mixed( block, level, unit )) update_vprot_unit( block, level, unit );
++            unit++;
++        }
++    }
++}
++#endif
++
++
+ /***********************************************************************
+  *           get_vprot_range_size
+  *
+@@ -1296,6 +1392,62 @@
+ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vprot )
+ {
+     static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
++#ifdef _WIN64
++    SIZE_T curr_idx, start_idx, end_idx;
++    UINT_PTR vprot_word, mask_word;
++    unsigned int level;
++    BYTE *block;
++    size_t offset;
++
++    TRACE("base %p, size %p, mask %#x.\n", base, (void *)size, mask);
++
++    curr_idx = start_idx = (size_t)base >> page_shift;
++    end_idx = start_idx + (size >> page_shift);
++
++    block = pages_vprot[curr_idx >> pages_vprot_shift];
++    *vprot = block[curr_idx & pages_vprot_mask];
++    vprot_word = word_from_byte * *vprot;
++    mask_word = word_from_byte * mask;
++
++    while (curr_idx < end_idx)
++    {
++        offset = curr_idx & pages_vprot_mask;
++        if (!offset) block = pages_vprot[curr_idx >> pages_vprot_shift];
++
++        /* skip the largest aligned uniform unit that starts here and fits in the range */
++        for (level = VPROT_SUMMARY_LEVELS; level; level--)
++        {
++            unsigned int shift = level * VPROT_SUMMARY_SHIFT;
++
++            if (offset & (((size_t)1 << shift) - 1)) continue;
++            if (end_idx - curr_idx < ((size_t)1 << shift)) continue;
++            if (!vprot_unit_is_mixed( block, level, offset >> shift )) break;
++        }
++        if (level)
++        {
++            if ((*vprot ^ block[offset]) & mask) break;
++            curr_idx += (size_t)1 << (level * VPROT_SUMMARY_SHIFT);
++            continue;
++        }
++
++        if (!(offset % sizeof(UINT_PTR)) && end_idx - curr_idx >= sizeof(UINT_PTR))
++        {
++            if ((vprot_word ^ *(const UINT_PTR *)(block + offset)) & mask_word)
++            {
++                /* the word differs, so this stops within it */
++                while (!((*vprot ^ block[offset]) & mask)) { offset++; curr_idx++; }
++                break;
++            }
++            curr_idx += sizeof(UINT_PTR);
++            continue;
++        }
++
++        if ((*vprot ^ block[offset]) & mask) break;
++        curr_idx++;
++    }
++    if (curr_idx == end_idx) return size;
++    return (curr_idx - start_idx) << page_shift;
++#else
+     static const UINT_PTR index_align_mask = sizeof(UINT_PTR) - 1;
+     SIZE_T curr_idx, start_idx, end_idx, aligned_start_idx;
+     UINT_PTR vprot_word, mask_word;
+@@ -1309,11 +1461,7 @@
+     aligned_start_idx = ROUND_SIZE( 0, start_idx, index_align_mask );
+     if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
+ 
+-#ifdef _WIN64
+-    vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift] + (curr_idx & pages_vprot_mask);
+-#else
+     vprot_ptr = pages_vprot + curr_idx;
+-#endif
+     *vprot = *vprot_ptr;
+ 
+     /* Page count page table is at least the multiples of sizeof(UINT_PTR)
+@@ -1326,9 +1474,6 @@
+     mask_word = word_from_byte * mask;
+     for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
+     {
+-#ifdef _WIN64
+-        if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
+-#endif
+         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
+         {
+             for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
+@@ -1337,6 +1482,7 @@
+         }
+     }
+     return size;
++#endif
+ }
+ 
+ /***********************************************************************
+@@ -1350,13 +1496,16 @@
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
+-    while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
++    while (idx < end)
+     {
+-        size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+-        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
+-        idx += dir_size;
++        BYTE *block = pages_vprot[idx >> pages_vprot_shift];
++        size_t start = idx & pages_vprot_mask;
++        size_t count = min( pages_vprot_mask + 1 - start, end - idx );
++
++        memset( block + start, vprot, count );
++        update_vprot_summary( block, start, start + count, TRUE );
++        idx += count;
+     }
+-    memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
+@@ -1374,10 +1523,15 @@
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
+-    for ( ; idx < end; idx++)
++    while (idx < end)
+     {
+-        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+-        *ptr = (*ptr & ~clear) | set;
++        BYTE *block = pages_vprot[idx >> pages_vprot_shift];
++        size_t i, start = idx & pages_vprot_mask;
++        size_t count = min( pages_vprot_mask + 1 - start, end - idx );
++
++        for (i = start; i < start + count; i++) block[i] = (block[i] & ~clear) | set;
++        update_vprot_summary( block, start, start + count, FALSE );
++        idx += count;
+     }
+ #else
+     for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+@@ -1397,12 +1551,25 @@
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+-    for ( ; idx < end; idx++)
++    while (idx < end)
+     {
+-        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+-        if (!is_vprot_exec_write( *ptr )) continue;
+-        *ptr |= VPROT_WRITEWATCH;
+-        ret = TRUE;
++        BYTE *block = pages_vprot[idx >> pages_vprot_shift];
++        size_t i, start = idx & pages_vprot_mask;
++        size_t count = min( pages_vprot_mask + 1 - start, end - idx );
++        BOOL changed = FALSE;
++
++        for (i = start; i < start + count; i++)
++        {
++            if (!is_vprot_exec_write( block[i] )) continue;
++            block[i] |= VPROT_WRITEWATCH;
++            changed = TRUE;
++        }
++        if (changed)
++        {
++            update_vprot_summary( block, start, start + count, FALSE );
++            ret = TRUE;
++        }
++        idx += count;
+     }
+ #endif
+     return ret;
+@@ -1419,16 +1586,17 @@
+ #ifdef _WIN64
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+-    size_t i;
++    size_t i, block_size = ROUND_SIZE( 0, pages_vprot_mask + 1 + VPROT_SUMMARY_WORDS * sizeof(UINT64), host_page_mask );
+     void *ptr;
+ 
+     assert( end <= pages_vprot_size << pages_vprot_shift );
+     for (i = idx >> pages_vprot_shift; i < (end + pages_vprot_mask) >> pages_vprot_shift; i++)
+     {
+         if (pages_vprot[i]) continue;
+-        if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
++        /* the summary bitmaps follow the vprot bytes, zeroed means uniform */
++        if ((ptr = anon_mmap_alloc( block_size, PROT_READ | PROT_WRITE )) == MAP_FAILED)
+         {
+-            ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
++            ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), block_size );
+             return FALSE;
+         }
+         pages_vprot[i] = ptr;

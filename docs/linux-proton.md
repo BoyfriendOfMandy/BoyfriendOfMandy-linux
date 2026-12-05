@@ -281,6 +281,123 @@ of whatever it draws or computes. Keep the two the launcher already leaves out:
 
 This got past the first shader only to stop at the second.
 
+## Slow VirtualQuery on large sparse reservations (a Wine patch)
+
+**Symptom.** Single frames of several hundred milliseconds, on entering the
+world and in a streaming-heavy outdoor section (the drive after the prison
+escape), while the median frame rate stays normal. They come when the title
+remaps pages (`CopyPageMappings`) inside its multi-GB sparse reservations and
+placeholders, and the layer asks Wine about each page with `VirtualQuery`.
+
+**Cause.** In Wine, `NtQueryVirtualMemory` finds the end of a region in
+`get_vprot_range_size()` (`dlls/ntdll/unix/virtual.c`) by reading one
+protection byte per page, 8 at a time, up to the end of the view. It does this
+while holding the virtual memory mutex. On a 24 GB reservation that is 0.1–0.2
+ms per call, and every other thread's memory call waits on the mutex meanwhile.
+
+**The patch.** `scripts/linux/wine/ntdll-vprot-range.patch.txt` keeps, next to
+Wine's page protection table, a small exact summary of where the protection
+bytes are all equal (aligned runs of 64, 4096 and 262144 pages), and the scan
+skips those runs. The results are the same as before; the summary costs 2 KB
+per 4 GB of address space. It changes only the unix side of ntdll
+(`files/lib/wine/x86_64-unix/ntdll.so`). It is a patch to Wine, so it is under
+Wine's licence (LGPL-2.1 or later). The file ends in `.txt` because of the
+asset policy's allowed extensions.
+
+### Measured
+
+Cost per `VirtualQuery` call (`vqtest bench`, on one laptop):
+
+| Case | GE-Proton11-16 | with the patch |
+|---|---|---|
+| 24 GB reservation, untouched, random address | 103 µs | 0.78 µs |
+| 24 GB reservation, from its base address | 202 µs | 0.65 µs |
+| 24 GB placeholder, random address | 99 µs | 0.74 µs |
+| 24 GB reservation, 1 committed page per 64 MB | 0.91 µs | 0.73 µs |
+
+The title, on an RTX 5090 PC (NVIDIA 620.73.04, GE-Proton11-16, Series X
+profile, 1440p): the same release build in every run, from a warm shader cache, on
+the drive after the prison escape. Only Proton's unix `ntdll.so` differed. The
+runs were interleaved, and each was measured over its last 240 s:
+
+| Run | Frames over 100 ms | Worst frame | Median fps |
+|---|---|---|---|
+| GE-Proton11-16, 1 | 32 | 433 ms | 35.9 |
+| GE-Proton11-16, 2 | 31 | 742 ms | 34.8 |
+| GE-Proton11-16, 3 | 34 | 388 ms | 36.5 |
+| with the patch, 1 | 9 | 213 ms | 37.4 |
+| with the patch, 2 | 11 | 184 ms | 36.2 |
+
+The frame of 600–800 ms on entering the world is gone. The median frame rate
+does not change: the slow seconds left in that section are CPU throughput,
+which this does not touch.
+
+### Building and using it
+
+`scripts/linux/wine/build-ntdll-vq.sh` rebuilds only GE-Proton's unix
+`ntdll.so` with the patch. It puts the result in a copy of your installed
+GE-Proton named `<tag>-vq`, and never changes the original. It needs `git`,
+`patch`, `make`, `gcc`, `autoconf`, `bison`, `flex`, `perl`, `python3` and the
+mingw-w64 compilers. The download is about 1 GB (proton-ge-custom with its
+`wine` and `wine-staging` submodules), and the build takes a few minutes.
+
+```sh
+scripts/linux/wine/build-ntdll-vq.sh --tag GE-Proton11-16 --workdir ~/build/ge-vq
+```
+
+It:
+
+1. clones proton-ge-custom at the tag, or uses `--src DIR`;
+2. runs GE's own wine prepare steps, the "WINE PATCHING" section of
+   `patches/protonprep-valve-staging.sh`, and fails if any of their patches
+   does not apply;
+3. applies the patch;
+4. configures wine with GE's compiler flags and builds `dlls/ntdll/ntdll.so`
+   only;
+5. copies the installed `GE-Proton11-16` (or `GE-Proton11-16-x86_64`) from
+   `~/.local/share/Steam/compatibilitytools.d` to `GE-Proton11-16-vq` next to
+   it, replaces that copy's `ntdll.so`, and renames the tool in its
+   `compatibilitytool.vdf`.
+
+`--proton DIR` picks another installed GE-Proton, `--dest-root DIR` puts the
+copy elsewhere, and `--build-only` stops after the build. Running it again
+skips the steps that are already done.
+
+Then restart Steam and choose `GE-Proton11-16-vq`, or point `play.sh` or
+`umu-run` at it:
+
+```sh
+PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-16-vq" ...
+```
+
+### Checking it
+
+`scripts/linux/wine/vqtest-compare.sh` builds `vqtest.exe` from
+`vqtest.c.txt` with mingw and runs it under two Protons, each in a fresh
+prefix inside its workdir. The test makes random reserve, commit, protect,
+decommit, placeholder, section-view and write-watch changes, and writes the
+result of every `VirtualQuery` to a dump. The dumps of the two Protons must be
+identical. It also prints the bench above for both.
+
+```sh
+C=~/.local/share/Steam/compatibilitytools.d
+scripts/linux/wine/vqtest-compare.sh --workdir /tmp/vqtest \
+    "$C/GE-Proton11-16-x86_64" "$C/GE-Proton11-16-vq"
+```
+
+It ends with `RESULT: identical VirtualQuery results`, or exits with 1.
+
+### Caveats
+
+- A GE-Proton update replaces Wine. Run the script again with the new tag,
+  then run the check again. If the patch no longer applies, the script stops
+  and says so.
+- How its correctness was checked: a fuzz of the real Wine functions (14 seeds
+  of 40–60 thousand random changes, checked against the old scan after each
+  one, 0 differences), and the comparison above (8 seeds × 3000 steps, about
+  2.2 million results, identical to stock GE-Proton11-16).
+- It is not in Wine or in Proton yet. Use it as a local fix.
+
 ## Also seen
 
 - `no host pipeline library: pipelines are not kept` appears in the layer's
