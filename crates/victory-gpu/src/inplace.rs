@@ -288,6 +288,10 @@ struct Views {
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
+    /// By the address of a 64 KiB page: the section and offset it showed
+    /// last, kept after it goes (`crate::view_census`; empty in a build that
+    /// does not count).
+    last: BTreeMap<usize, (usize, u64)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -298,13 +302,16 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
+    last: BTreeMap::new(),
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
+    crate::view_census::locked(crate::view_census::Lock::Views);
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
+    crate::view_census::locked(crate::view_census::Lock::Views);
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -325,6 +332,9 @@ pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
     let whole = {
         let mut v = views_mut();
+        if crate::view_census::COUNTING {
+            crate::view_census::section_gone(&mut v.last, section);
+        }
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -343,10 +353,15 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+            let page = (section, offset + (k * K64) as u64);
+            let shown = v.pages.entry(page).or_default();
             shown.push(at + k * K64);
-            let twice = shown.len() == 2;
+            let (twice, elsewhere) = (shown.len() == 2, shown.len() >= 2);
             v.pages_twice += usize::from(twice);
+            if crate::view_census::COUNTING {
+                let before = crate::view_census::shown_over(&mut v.last, at + k * K64, page);
+                crate::view_census::shown(before, elsewhere);
+            }
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -376,6 +391,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
+        crate::view_census::gone(bytes.div_ceil(K64));
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
@@ -1436,6 +1452,31 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 5 * K64, 2 * K64), None, "into the other section");
         assert_eq!(stretch_in(&views, at + 6 * K64, K64), Some((at + 6 * K64, K64, 8, 16 * K64 as u64)));
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
+    }
+
+    /// Pages shown again where they were are counted apart from pages shown
+    /// over another page and from the first at an address, a page shown at a
+    /// second address is counted as such, and pages taken away are counted
+    /// (`crate::view_census`; other tests may count beside this one).
+    #[test]
+    fn pages_shown_again_are_counted() {
+        let at = 0x7_6100_0000usize;
+        let (a, b) = (0x5eed_0001usize, 0x5eed_0002usize);
+        let before = crate::view_census::shown_so_far();
+        title_memory_view(at, 2 * K64, a, 0);
+        views_gone(at, 2 * K64);
+        assert_eq!(views().last.get(&(at + K64)), Some(&(a, K64 as u64)), "kept after it went");
+        // Back over the same page; over another; and the first page again at a second address.
+        title_memory_view(at, K64, a, 0);
+        title_memory_view(at + K64, K64, b, 0);
+        title_memory_view(at + 8 * K64, K64, a, 0);
+        let after = crate::view_census::shown_so_far();
+        let counted: Vec<u64> = after.iter().zip(before).map(|(after, before)| after - before).collect();
+        let [shown, same, other, twice, gone] = [0, 1, 2, 3, 4].map(|i| counted[i]);
+        assert!(shown >= 5 && same >= 1 && other >= 1 && twice >= 1 && gone >= 2, "{counted:?}");
+        views_gone(at, 9 * K64);
+        title_memory_section_gone(a);
+        assert!(views().last.values().all(|page| page.0 != a), "a section let go is forgotten");
     }
 
     /// What the runtime forgets when memory is mapped anew.

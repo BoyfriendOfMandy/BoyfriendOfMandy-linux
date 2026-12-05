@@ -1602,6 +1602,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Asking);
     // Only the GPU uses it: watched, and never written by the title. (No
     // guard is set, nor the kernel asked.)
     if gpu_only(start, end) {
@@ -2683,6 +2684,7 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     let mut g = guards();
     if open(&mut g, at, at + 1) != 0 {
         g.opened(at / BLOCK);
@@ -2691,6 +2693,7 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Asking);
     let g = guards();
     for &page in pages {
         if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
@@ -2803,6 +2806,7 @@ fn reserved_like_a_placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -3205,8 +3209,16 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // (Told by what the holder and this thread were doing: `crate::view_census`, diagnostics builds.)
+            let holder = crate::view_census::guards_holder();
+            let began = crate::view_census::now();
+            let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::view_census::guards_waited(holder, began);
+            g
+        }
     };
+    crate::view_census::guards_taken();
     settle(&mut g);
     g
 }
@@ -3404,6 +3416,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Asking);
     let g = guards();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
@@ -3637,6 +3650,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     if !guard_batch() || !light() || guard_asks() {
         return;
     }
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Asking);
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gpu_only(r.0, r.1))
@@ -4032,6 +4046,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     // (The harness's read watch: its closed pages in the range are opened, or the kernel's write would fail.)
     #[cfg(feature = "diagnostics")]
     crate::re_read::kernel_writing(at, len);
@@ -4066,6 +4081,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     // (The harness's read watch: its closed pages in the range are opened, or the kernel's write would fail.)
     #[cfg(feature = "diagnostics")]
     crate::re_read::kernel_writing(at, len);
@@ -4227,6 +4243,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -4335,8 +4352,12 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+/// ([`title_memory_remapping`]); and the change as `crate::view_census`
+/// counts it.
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    #[allow(dead_code)] crate::view_census::Change,
+);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -4496,7 +4517,7 @@ pub fn title_memory_remapping() -> Remapping {
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(changing, crate::view_census::change_begins())
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -4566,6 +4587,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     gpu_only_freed(at, len);
     crate::shadow::write_combined_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, len);
@@ -4759,6 +4781,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
@@ -4783,6 +4806,8 @@ pub(crate) fn install() {
     /// The handler ([`on_write`] counts it with `VICTORY_WINE_COUNT=1`).
     unsafe fn look(info: *mut EXCEPTION_POINTERS) -> i32 {
         let _fault = crate::timeline::span("a fault looked at");
+        // (For the guards' lock's waits by holder and waiter: no allocation, a thread-local or two.)
+        let _doing = crate::view_census::doing(crate::view_census::Doing::Fault);
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
@@ -5930,6 +5955,30 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A wait for the guards' lock is counted by what its holder and its
+    /// waiter were doing (`crate::view_census`): a thread told of a write
+    /// holds it, and one asking waits.
+    #[test]
+    fn waits_for_the_guards_are_told_by_holder_and_waiter() {
+        use crate::view_census::{Doing, doing, waits_so_far};
+        let before = waits_so_far(Doing::Told, Doing::Asking);
+        let (holding, held) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _told = doing(Doing::Told);
+                let _g = guards();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            });
+            held.recv().unwrap();
+            s.spawn(|| {
+                let _asking = doing(Doing::Asking);
+                drop(guards());
+            });
+        });
+        assert!(waits_so_far(Doing::Told, Doing::Asking) > before);
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

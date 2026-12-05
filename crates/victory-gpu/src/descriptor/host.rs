@@ -1309,6 +1309,7 @@ fn note_remapped(
     per_heap: bool,
     revisit: bool,
 ) -> u64 {
+    crate::view_census::locked(crate::view_census::Lock::Descriptors);
     if per_heap {
         return notices.lock().unwrap_or_else(|e| e.into_inner()).note(start, end, most);
     }
