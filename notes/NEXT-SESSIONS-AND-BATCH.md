@@ -1,3 +1,35 @@
+# The owner's decisions, and what the measurements since session O say (2026-12-05)
+
+Decisions (they bind the plans below and every later one):
+- **Real frame rate first.** Frame generation is an optional extra on top, never the way to a target. A switch is
+  adopted for what it does to rendered frames.
+- **Quality settings after the worst case.** Lowering the title's own quality (view distance, small-object culling,
+  shadows, lighting, a Series S identity), as ReVIctory's and Darner's defaults do, waits until the worst case is
+  optimised.
+- **Decompiling:** only the functions the harness names, the processor profile's 40 hottest included; local only,
+  never in the repository (docs/reverse-engineering.md). Round 3 (the 40 hottest) is not run for now: the profile
+  showed no spinning and the title's hottest function at 2.9 ms a frame.
+- **A direct Vulkan back end** is measured before it is chosen: how much of our cost exists only because of Direct3D
+  12's shape (the profiler's layer-by-module table). If it is large, the route is gradual, through vkd3d-proton's
+  Vulkan interop on the hottest path (descriptors) first.
+- **Patching the title** only where the reverse engineering shows a small hook checked by hash pays (the flush hook,
+  #92), not a rewrite of its renderer.
+
+What the measurements say (sessions O, P, P2; the fourth report; round 1 of the decompile):
+- The 5090 is not held back by the card's pixels: DLSS at 56 % of the scene's pixels changed nothing (session O).
+- Processor time a frame at the boat: our layer 243 ms, the title's own code 85, the kernel 60, the driver,
+  vkd3d-proton and Wine about 78 (session P). No thread is fully busy: the frame is held by the chain of hand-offs
+  (title thread 74 %, submit 61 %, each list thread 56 % of a 38 ms frame; session P2).
+- The title's own code fits a six-core PC at 30 fps; the overhead around it does not. The earlier "~290 ms a frame
+  for the title" counted our code and the kernel on the title's threads.
+- Our hottest function takes a read lock on the views table: 35 ms a frame at the boat, 51 on the street (#89's
+  switches). Memory tracking's costliest areas: 38.5, 26.6 and 16.2 ms a frame in harness sessions.
+- The title announces the bytes it wrote for the card through a cache-line flush helper (round 1); #92 hooks it and
+  counts per area how much of the tracked changes it announced (session R).
+
+Next sessions: Q (#87, #89 switches), R (#92: flushhook, flushcheck), then a session with the profiler's
+busiest-threads and layer-by-module tables and the stack sample of the title's busiest thread.
+
 # The three big causes of the stand-in: what the code says (2026-12-04, after session O)
 
 Session O's counts at the end of each run: `object` 2,626 to 2,736 slots as old as the run, `queued` 1,426 to
