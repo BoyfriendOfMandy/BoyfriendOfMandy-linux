@@ -460,17 +460,28 @@ pub fn notice_at_start() -> Vec<String> {
     notice_of(f, f.dlss_fg_supported, f.fsr_loaded && !f.dlss_fg_supported)
 }
 
+/// The notice's line naming the card, in the name's own case (the new look writes it so; the
+/// notice, in capitals). Only what the picture's letters draw: "Intel(R) Arc(TM)" and the like
+/// keep their letters.
+fn gpu_line(adapter: &str) -> String {
+    let name: String = adapter.trim().chars().filter(|c| c.is_ascii_alphanumeric() || " .,:()/-+".contains(*c)).collect();
+    let mut gpu = format!("GPU: {name}");
+    gpu.truncate(52);
+    gpu
+}
+
+/// [`gpu_line`] of this card, when the notice names it.
+pub(crate) fn notice_gpu_line() -> Option<String> {
+    FACTS.get().filter(|f| !f.adapter.is_empty()).map(|f| gpu_line(&f.adapter))
+}
+
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();
     }
     let mut lines = Vec::new();
     if !f.adapter.is_empty() {
-        // (Only what the picture's font draws: "Intel(R) Arc(TM)" and the like keep their letters.)
-        let name: String = f.adapter.trim().chars().filter(|c| c.is_ascii_alphanumeric() || " .,:()/-+".contains(*c)).collect();
-        let mut gpu = format!("GPU: {}", name.to_ascii_uppercase());
-        gpu.truncate(52);
-        lines.push(gpu);
+        lines.push(gpu_line(&f.adapter).to_ascii_uppercase());
     }
     // A card DLSS Frame Generation was asked of and did not run on.
     let no_dlss_fg = f.dlss_fg_asked && !f.dlss_fg_supported;

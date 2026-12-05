@@ -30,6 +30,7 @@ use super::font::{colours, glyph};
 use super::overlay::canvas::{Canvas, PixelFormat};
 use super::overlay::history::{self, History};
 use super::overlay::look::{self, Tone};
+use super::overlay::words::sentence_case;
 use super::overlay::{self, Layout, classic};
 use super::{Host, HostList, transition};
 
@@ -875,6 +876,9 @@ const NOTICE_COLUMNS: u32 = 52;
 pub(super) struct Notice {
     lines: Vec<String>,
     shape: Shape,
+    /// Its lines in the new look, in sentences, and their box's columns.
+    sentences: Vec<String>,
+    sentence_columns: u32,
     since: Option<Instant>,
     buffers: Option<Buffers>,
     written: bool,
@@ -886,12 +890,31 @@ pub(super) struct Notice {
 impl Notice {
     pub(super) fn new() -> Notice {
         // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
-        let warmup = super::menu::warmup_seconds().map(super::menu::warmup_notice).unwrap_or_default();
-        let lines: Vec<String> =
-            warmup.into_iter().chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
+        let seconds = super::menu::warmup_seconds();
+        let warmup = seconds.map(super::menu::warmup_notice).unwrap_or_default();
+        let card = crate::streamline::notice();
+        let lines: Vec<String> = warmup.into_iter().chain(card.iter().cloned()).map(|l| l.to_ascii_uppercase()).collect();
         let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
         let shape = Shape { columns, lines: lines.len() as u32 };
-        Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false, lines_box: LinesBox::new() }
+        let card: Vec<String> = card.iter().map(|l| l.to_ascii_uppercase()).collect();
+        let sentences: Vec<String> = seconds
+            .map(super::menu::warmup_notice_in_sentences)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(notice_in_sentences(&card, crate::streamline::notice_gpu_line()))
+            .collect();
+        let sentence_columns = sentences.iter().map(|l| l.chars().count() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
+        Notice {
+            done: lines.is_empty(),
+            lines,
+            shape,
+            sentences,
+            sentence_columns,
+            since: None,
+            buffers: None,
+            written: false,
+            lines_box: LinesBox::new(),
+        }
     }
 
     /// Records the copy of the notice onto `back` (as [`Panel::draw`]), at
@@ -913,13 +936,13 @@ impl Notice {
         if !overlay::classic() {
             let target = Target { host, list: &list.list, back, size: (width, height), format };
             let t = overlay::type_for(height);
-            let shape = (self.shape.columns, self.shape.lines);
+            let shape = (self.sentence_columns, self.sentences.len() as u32);
             let Some(fresh) = self.lines_box.ready(&target, &t, shape) else {
                 self.done = true;
                 return;
             };
             if fresh {
-                let lines: Vec<(String, Tone)> = self.lines.iter().cloned().zip(look::notice_tones(&self.lines)).collect();
+                let lines: Vec<(String, Tone)> = self.sentences.iter().cloned().zip(look::notice_tones(&self.sentences)).collect();
                 self.lines_box.paint(&t, &lines, shape);
             }
             let top = t.px(48.0);
@@ -981,6 +1004,25 @@ const FIRST_START: [&str; 2] = [
     "SHOWN FOR 1 MINUTE ON THE FIRST START OF A NEW BUILD, TO SAY WHAT",
     "THE GAME IS DOING. KEEP IT ON: F2, OR F1 > WHAT LIMITS FPS (F2)",
 ];
+
+/// [`FIRST_START`] in the new look: the same, in sentences, naming the menu's line as the new
+/// look's menu does (`overlay::menu_look`).
+const FIRST_START_IN_SENTENCES: [&str; 2] = [
+    "Shown for a minute on the first start of a new build, to say what",
+    "the game is doing. Keep it: F2, or F1 \u{203a} Frame rate advice (F2)",
+];
+
+/// The start's notice in the new look: in sentences, the card's name in its own case (`gpu`,
+/// the line naming it, when the notice has one).
+fn notice_in_sentences(lines: &[String], gpu: Option<String>) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| match &gpu {
+            Some(gpu) if gpu.to_ascii_uppercase() == *line => gpu.clone(),
+            _ => sentence_case(line),
+        })
+        .collect()
+}
 
 /// Whether this is the first start of this build here: its mark
 /// (`%LOCALAPPDATA%\victory\advisor-shown\<build>`) is written now, so the next start is not.
@@ -1205,7 +1247,7 @@ impl Advisor {
             let shape = (ADVISOR.columns, ADVISOR.lines);
             let Some(fresh) = self.lines_box.ready(&target, &t, shape) else { return };
             if std::mem::take(&mut self.changed) || fresh {
-                let lines = self.shown_lines();
+                let lines: Vec<String> = self.shown_lines(FIRST_START_IN_SENTENCES).iter().map(|l| sentence_case(l)).collect();
                 let lines: Vec<(String, Tone)> = lines.iter().cloned().zip(look::advisor_tones(&lines, ADVICE_LINES)).collect();
                 self.lines_box.paint(&t, &lines, shape);
             }
@@ -1220,7 +1262,7 @@ impl Advisor {
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        let lines = self.changed.then(|| self.shown_lines());
+        let lines = self.changed.then(|| self.shown_lines(FIRST_START));
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
@@ -1233,12 +1275,12 @@ impl Advisor {
 
 impl Advisor {
     /// The box's lines: the advice, and on the first start of a build not asked for, the
-    /// first start's word under it.
-    fn shown_lines(&self) -> Vec<String> {
+    /// first start's word under it (`first_start`: [`FIRST_START`], or in the new look its words).
+    fn shown_lines(&self, first_start: [&str; 2]) -> Vec<String> {
         let mut lines = self.lines.clone();
         lines.resize(ADVICE_LINES, String::new());
         if self.first && !advisor_shown().load(Ordering::Relaxed) {
-            lines.extend(FIRST_START.map(str::to_owned));
+            lines.extend(first_start.map(str::to_owned));
         }
         lines.resize(ADVISOR.lines as usize, String::new());
         lines
@@ -1346,6 +1388,34 @@ mod tests {
             if let (Some(c), Some(p)) = (colours(format), pixel_format(format)) {
                 assert_eq!(c[0].len(), p.bytes());
             }
+        }
+    }
+
+    /// The advisor and the notice in the new look: the same words in sentences, fitting their
+    /// boxes, every letter in the typeface; the card's name as the card gives it.
+    #[test]
+    fn the_advisor_and_the_notice_read_as_sentences() {
+        let base = Sample { fps: 24.0, ms: 41.3, wait_ms: 18.0, budget: 11.2, vram: 10.9, rays: true, dropped: 3.0, dlss: Some("quality"), ..Sample::default() };
+        for sample in [base, Sample { making: 40, ..base }, Sample { cap: 24.0, ..base }, Sample { wait_ms: 1.0, framegen: 2, ..base }] {
+            for line in advice(&sample).iter().map(String::as_str).chain(FIRST_START_IN_SENTENCES) {
+                let sentence = sentence_case(line);
+                assert_eq!(sentence.to_ascii_uppercase(), line.to_ascii_uppercase(), "{line}");
+                assert!(sentence.chars().count() <= ADVISOR.columns as usize, "{sentence}");
+                assert!(sentence.chars().all(|c| overlay::typeface::index(c).is_some()), "{sentence}");
+                assert!(!sentence.contains(" FPS") && !sentence.contains(" MS "), "{sentence}");
+            }
+        }
+        assert_eq!(sentence_case(&advice(&base)[1]), "Limit: your GPU (the CPU waits 18 of every 41 ms for it)");
+        let notice = ["GPU: NVIDIA GEFORCE RTX 5070", "FRAME GEN: DLSS, SUPPORTED HERE (F1 MENU: 2X-6X)"].map(str::to_owned);
+        let shown = notice_in_sentences(&notice, Some("GPU: NVIDIA GeForce RTX 5070".to_owned()));
+        assert_eq!(shown, ["GPU: NVIDIA GeForce RTX 5070", "Frame gen: DLSS, supported here (F1 menu: 2x-6x)"]);
+        let shown = notice_in_sentences(&notice, Some("GPU: Another card".to_owned()));
+        assert_eq!(shown[0], "GPU: NVIDIA GeForce RTX 5070");
+        let warmup = super::super::menu::warmup_notice_in_sentences(45);
+        assert_eq!(warmup.len(), super::super::menu::warmup_notice(45).len());
+        for line in &warmup {
+            assert!(line.chars().count() <= NOTICE_COLUMNS as usize, "{line}");
+            assert!(line.chars().all(|c| overlay::typeface::index(c).is_some()), "{line}");
         }
     }
 

@@ -5,21 +5,28 @@
 use super::canvas::{Canvas, Colour, Rect};
 use super::classic::Reading;
 use super::history::{self, History};
+use super::menu_look;
 use super::typeface::{Letters, Weight};
 
-/// The colours, sRGB.
+/// The colours, sRGB: a deep indigo box with violet for this project (its name, the headings,
+/// the line picked, the stripe along each box's top), unlike the old look's white dots on black
+/// and the other fork's amber on slate; green, amber and red say how a number fares and appear
+/// nowhere else.
 pub(crate) mod palette {
     use super::Colour;
 
-    /// The box, a picked line's band and the graph's well, and the box's edge.
-    pub(crate) const BOX: Colour = Colour(16, 18, 24);
-    pub(crate) const RAISED: Colour = Colour(30, 34, 45);
-    pub(crate) const EDGE: Colour = Colour(56, 63, 80);
-    /// Text: numbers and what matters, and labels.
-    pub(crate) const TEXT: Colour = Colour(236, 239, 244);
-    pub(crate) const LABEL: Colour = Colour(150, 158, 176);
-    /// Section headings and a setting's value.
-    pub(crate) const ACCENT: Colour = Colour(125, 170, 255);
+    /// The box, a raised band (a title, the graph's well), the line picked, and the box's edge.
+    pub(crate) const BOX: Colour = Colour(20, 17, 32);
+    pub(crate) const RAISED: Colour = Colour(34, 29, 54);
+    pub(crate) const PICKED: Colour = Colour(53, 42, 92);
+    pub(crate) const EDGE: Colour = Colour(66, 56, 106);
+    /// Text: numbers and what matters, labels, and the author's line.
+    pub(crate) const TEXT: Colour = Colour(240, 238, 248);
+    pub(crate) const LABEL: Colour = Colour(163, 156, 190);
+    pub(crate) const FAINT: Colour = Colour(116, 108, 148);
+    /// This project's own colour, violet: its name, the headings, a setting's value, the line
+    /// picked and each box's top.
+    pub(crate) const ACCENT: Colour = Colour(167, 139, 250);
     /// How a number fares: well, so-so, badly.
     pub(crate) const GOOD: Colour = Colour(74, 222, 128);
     pub(crate) const FAIR: Colour = Colour(251, 191, 36);
@@ -333,17 +340,23 @@ pub(crate) fn compact(t: &Type, c: &Compact, history: &History, now: f64) -> Can
     canvas
 }
 
-/// The box's edge, and a bar down its left side in `accent` if given.
+/// The box's edge, this project's violet stripe along its top, and a bar down its left side in
+/// `accent` if given.
 fn frame(canvas: &mut Canvas, t: &Type, accent: Option<Colour>) {
     let r = canvas.rect();
     let one = t.px(1.0);
-    canvas.fill(Rect::new(0, 0, r.width, one), palette::EDGE);
     canvas.fill(Rect::new(0, r.bottom() - one as i32, r.width, one), palette::EDGE);
     canvas.fill(Rect::new(0, 0, one, r.height), palette::EDGE);
     canvas.fill(Rect::new(r.right() - one as i32, 0, one, r.height), palette::EDGE);
+    canvas.fill(Rect::new(0, 0, r.width, stripe(t)), palette::ACCENT);
     if let Some(colour) = accent {
         canvas.fill(Rect::new(0, 0, t.px(3.0), r.height), colour);
     }
+}
+
+/// The violet stripe's height.
+fn stripe(t: &Type) -> u32 {
+    t.px(2.0)
 }
 
 /// What the detailed layout shows; each number as the stats panel has always given it
@@ -435,6 +448,8 @@ const MEMORY_LINES: usize = 4;
 struct DetailedParts {
     size: (u32, u32),
     pad: i32,
+    /// The header's height (this project's name on a band).
+    header: i32,
     right_x: i32,
     /// The headings' baselines: performance, the card and the picture, memory and the build.
     headings: [i32; 3],
@@ -454,7 +469,8 @@ fn detailed_parts(t: &Type) -> DetailedParts {
     let right_x = pad + (LEFT_COLUMNS + GUTTER_COLUMNS) as i32 * body.advance as i32;
     let heading_gap = t.heading.capitals() as i32 + t.px(9.0) as i32;
     let section_gap = t.px(14.0) as i32;
-    let first_heading = pad + t.heading.capitals() as i32;
+    let header = (body.line + t.px(10.0)) as i32;
+    let first_heading = header + pad + t.heading.capitals() as i32;
     let numbers = [first_heading + heading_gap + t.px(4.0) as i32, 0];
     let numbers = [numbers[0], numbers[0] + line];
     let graph_top = numbers[1] + below(body) as i32 + t.px(6.0) as i32;
@@ -467,6 +483,7 @@ fn detailed_parts(t: &Type) -> DetailedParts {
     DetailedParts {
         size: (width as u32, height as u32),
         pad,
+        header,
         right_x,
         headings: [first_heading, card_heading, memory_heading],
         numbers,
@@ -540,7 +557,14 @@ pub(crate) fn detailed(t: &Type, d: &Detailed, history: &History, now: f64) -> C
     let left = Rect::new(p.pad, 0, LEFT_COLUMNS as u32 * t.body.advance, p.size.1);
     let right = Rect::new(p.right_x, 0, RIGHT_COLUMNS as u32 * t.body.advance, p.size.1);
     let whole = Rect::new(p.pad, 0, p.size.0 - 2 * p.pad as u32, p.size.1);
-    heading(&mut canvas, t, p.pad, p.headings[0], "PERFORMANCE", whole);
+    // The header: this project's name, and what this is.
+    let one = t.px(1.0);
+    canvas.fill(Rect::new(one as i32, stripe(t) as i32, p.size.0 - 2 * one, p.header as u32 - stripe(t)), palette::RAISED);
+    let baseline = (p.header + stripe(t) as i32 + t.body.capitals() as i32) / 2;
+    canvas.text(&t.body_bold, p.pad, baseline, menu_look::NAME, palette::ACCENT, Some(whole));
+    let what = "detailed stats \u{b7} F3";
+    canvas.text(&t.small, whole.right() - t.small.width(what) as i32, baseline, what, palette::LABEL, Some(whole));
+    heading(&mut canvas, t, p.pad, p.headings[0], "Performance", whole);
     // The frame rate and the frame time, then the 1 % low and the longest frame.
     let fares = frame_rate_fares(d.fps);
     let fps = format!("{:.1}", d.fps.min(9999.9));
@@ -559,8 +583,8 @@ pub(crate) fn detailed(t: &Type, d: &Detailed, history: &History, now: f64) -> C
     pair(&mut canvas, t, p.right_x, p.numbers[1] + t.px(2.0) as i32, ("longest", &longest), RIGHT_COLUMNS, longest_colour, right);
     graph(&mut canvas, p.graph, history, now, history::SECONDS, Some(&t.small));
     let [card, picture, memory, build] = detailed_texts(d);
-    heading(&mut canvas, t, p.pad, p.headings[1], "THE CARD", left);
-    heading(&mut canvas, t, p.right_x, p.headings[1], "PICTURE", right);
+    heading(&mut canvas, t, p.pad, p.headings[1], "The card", left);
+    heading(&mut canvas, t, p.right_x, p.headings[1], "Picture", right);
     let line = t.body.line as i32;
     for (i, (label, value)) in card.iter().enumerate() {
         pair(&mut canvas, t, p.pad, p.card + i as i32 * line, (label, value), LEFT_COLUMNS, palette::TEXT, left);
@@ -571,8 +595,8 @@ pub(crate) fn detailed(t: &Type, d: &Detailed, history: &History, now: f64) -> C
         let x = p.right_x + RIGHT_LABELS as i32 * t.body.advance as i32;
         canvas.text(&t.body, x, p.card + i as i32 * line, &value, palette::TEXT, Some(right));
     }
-    heading(&mut canvas, t, p.pad, p.headings[2], "MEMORY", left);
-    heading(&mut canvas, t, p.right_x, p.headings[2], "BUILD", right);
+    heading(&mut canvas, t, p.pad, p.headings[2], "Memory", left);
+    heading(&mut canvas, t, p.right_x, p.headings[2], "Build", right);
     // Video memory: its numbers, then a bar of them.
     let vram = format!("{:.1} / {:.1} GB", d.vram, d.budget);
     let vram_fares = memory_fares(d.vram, d.budget);
@@ -629,8 +653,14 @@ fn pair(canvas: &mut Canvas, t: &Type, x: i32, baseline: i32, (label, value): (&
 /// How a line of the menu, the advisor or the notice is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tone {
+    /// The menu's first line: this project's name in violet on a band, the rest after it.
+    Header,
     /// The box's title, in bold on a band.
     Title,
+    /// A section's heading, in violet, with a hairline after it.
+    Section,
+    /// The author's line, small and faint.
+    Credit,
     /// Plain text.
     Plain,
     /// How to use the box, and what is there for reference: dimmer.
@@ -644,8 +674,9 @@ pub(crate) enum Tone {
 }
 
 /// A box of `columns` x `rows` lines of text, each drawn in its tone: the settings menu, the
-/// advisor and the start's notice in the new look. Words that lead a line (LIMIT:, ALSO:, NOTE:,
-/// TRY:) take the colour of what they say; a setting's "< value >" the accent colour.
+/// advisor and the start's notice in the new look. Words that lead a line (Limit:, Also:, Note:,
+/// Try:) take the colour of what they say; a setting's "‹ value ›" the accent colour, a change's
+/// mark (•) amber and "live" green.
 pub(crate) fn lines_box(t: &Type, lines: &[(String, Tone)], columns: u32, rows: u32) -> Canvas {
     let (width, height) = lines_box_size(t, columns, rows);
     let mut canvas = Canvas::new(width, height, palette::BOX);
@@ -658,15 +689,31 @@ pub(crate) fn lines_box(t: &Type, lines: &[(String, Tone)], columns: u32, rows: 
         let band = Rect::new(t.px(1.0) as i32, top - t.px(1.0) as i32, width - 2 * t.px(1.0), line);
         let baseline = top + (line as i32 + body.capitals() as i32) / 2;
         let text = fit(text, columns as usize);
+        // The first line's band reaches the box's top.
+        let top_band = if i == 0 { Rect::new(band.x, 0, band.width, band.bottom() as u32) } else { band };
         match tone {
+            Tone::Header => {
+                canvas.fill(top_band, palette::RAISED);
+                let name = text.strip_prefix(menu_look::NAME).map(|rest| (menu_look::NAME, rest));
+                let (name, rest) = name.unwrap_or(("", &text));
+                let end = canvas.text(&t.body_bold, pad, baseline, name, palette::ACCENT, Some(inner));
+                canvas.text(body, end, baseline, rest, palette::LABEL, Some(inner));
+            }
             Tone::Title => {
-                // The first line's band reaches the box's top.
-                let band = if i == 0 { Rect::new(band.x, 0, band.width, band.bottom() as u32) } else { band };
-                canvas.fill(band, palette::RAISED);
+                canvas.fill(top_band, palette::RAISED);
                 canvas.text(&t.body_bold, pad, baseline, &text, palette::TEXT, Some(inner));
             }
+            Tone::Section => {
+                let end = canvas.text(&t.body_bold, pad, baseline, &text, palette::ACCENT, Some(inner));
+                let y = baseline - body.capitals() as i32 / 2;
+                let gap = body.advance as i32;
+                canvas.fill(Rect::new(end + gap, y, (inner.right() - end - gap).max(0) as u32, t.px(1.0)), palette::EDGE);
+            }
+            Tone::Credit => {
+                canvas.text(&t.small, pad, baseline, &text, palette::FAINT, Some(inner));
+            }
             Tone::Picked => {
-                canvas.fill(band, palette::RAISED);
+                canvas.fill(band, palette::PICKED);
                 canvas.fill(Rect::new(band.x, band.y, t.px(3.0), band.height), palette::ACCENT);
                 setting(&mut canvas, t, pad, baseline, &text, palette::TEXT, inner);
             }
@@ -705,24 +752,6 @@ fn lines_line(t: &Type) -> u32 {
     (t.body.line as f32 * 0.92).round() as u32
 }
 
-/// The tones of the settings menu's lines (`menu.rs`, `ROWS` lines of settings): its title, how to
-/// use it, the settings (the one picked on its band), what the line picked does, the note (amber
-/// when it says what just happened, `news`) and the link.
-pub(crate) fn menu_tones(lines: &[String], rows: usize, news: bool) -> Vec<Tone> {
-    let n = lines.len();
-    let tone = |(i, line): (usize, &String)| match i {
-        0 => Tone::Title,
-        1 => Tone::Quiet,
-        i if (3..3 + rows).contains(&i) && line.starts_with('>') => Tone::Picked,
-        i if (3..3 + rows).contains(&i) => Tone::Plain,
-        i if i + 2 == n && news => Tone::Note,
-        i if i + 2 >= n => Tone::Quiet,
-        i if i + 5 >= n => Tone::About,
-        _ => Tone::Plain,
-    };
-    lines.iter().enumerate().map(tone).collect()
-}
-
 /// The tones of the advisor's lines (`panel.rs`, `advice`, `advice` lines of it and then the
 /// first start's two): the headline, the causes and what helps, and the first start's word.
 pub(crate) fn advisor_tones(lines: &[String], advice: usize) -> Vec<Tone> {
@@ -740,26 +769,28 @@ fn led(canvas: &mut Canvas, t: &Type, x: i32, baseline: i32, text: &str, clip: R
     let trimmed = text.trim_start();
     let indent = text.len() - trimmed.len();
     let leads = [("LIMIT:", palette::POOR, palette::TEXT), ("ALSO:", palette::FAIR, palette::TEXT), ("NOTE:", palette::ACCENT, palette::TEXT), ("TRY:", palette::GOOD, palette::LABEL)];
-    let Some((lead, colour, rest)) = leads.iter().find(|(lead, ..)| trimmed.starts_with(lead)) else { return false };
+    let Some((lead, colour, rest)) = leads.iter().find(|(lead, ..)| trimmed.get(..lead.len()).is_some_and(|l| l.eq_ignore_ascii_case(lead))) else { return false };
     let x = x + indent as i32 * t.body.advance as i32;
-    let end = canvas.text(&t.body_bold, x, baseline, lead, *colour, Some(clip));
+    let end = canvas.text(&t.body_bold, x, baseline, &trimmed[..lead.len()], *colour, Some(clip));
     canvas.text(&t.body, end, baseline, &trimmed[lead.len()..], *rest, Some(clip));
     true
 }
 
-/// A menu line: a setting's "< value >" (after its label, at the 30th column or later) in the
-/// accent colour, a change's mark after it (* and LIVE) in amber and green.
+/// A menu line: a change's mark (•) leading it in amber, a setting's "‹ value ›" in the accent
+/// colour, and after it "live" in green.
 fn setting(canvas: &mut Canvas, t: &Type, x: i32, baseline: i32, text: &str, colour: Colour, clip: Rect) {
-    let value = text.find(" < ").filter(|&at| at >= 2).and_then(|open| text.rfind(" >").filter(|&close| close > open).map(|close| (open + 1, close + 2)));
+    let (x, text) = match text.strip_prefix('\u{2022}') {
+        Some(rest) => (canvas.text(&t.body, x, baseline, "\u{2022}", palette::FAIR, Some(clip)), rest),
+        None => (x, text),
+    };
+    let value = text.find('\u{2039}').and_then(|open| text.rfind('\u{203a}').filter(|&close| close > open).map(|close| (open, close + '\u{203a}'.len_utf8())));
     let Some((open, close)) = value else {
         canvas.text(&t.body, x, baseline, text, colour, Some(clip));
         return;
     };
     let end = canvas.text(&t.body, x, baseline, &text[..open], colour, Some(clip));
     let end = canvas.text(&t.body, end, baseline, &text[open..close], palette::ACCENT, Some(clip));
-    let mark = &text[close..];
-    let mark_colour = if mark.contains('*') { palette::FAIR } else { palette::GOOD };
-    canvas.text(&t.body, end, baseline, mark, mark_colour, Some(clip));
+    canvas.text(&t.body, end, baseline, &text[close..], palette::GOOD, Some(clip));
 }
 
 #[cfg(test)]
@@ -838,7 +869,7 @@ mod tests {
     /// A painted box's pixels outside its text are the box's own colours (text drawn past its
     /// place would show as other colours there).
     fn ink_outside(canvas: &Canvas, inside: &[Rect]) -> Option<(i32, i32)> {
-        let allowed = [palette::BOX, palette::EDGE, palette::RAISED];
+        let allowed = [palette::BOX, palette::EDGE, palette::RAISED, palette::PICKED, palette::ACCENT];
         for y in 0..canvas.height as i32 {
             for x in 0..canvas.width as i32 {
                 if inside.iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom()) {
@@ -902,14 +933,15 @@ mod tests {
             let compact_box = compact_size(&t, false);
             let compact_fg = compact_size(&t, true);
             let detailed_box = detailed_size(&t);
-            let menu = lines_box_size(&t, 60, 29);
+            let menu = lines_box_size(&t, menu_look::COLUMNS, menu_look::LINES);
             let advisor = lines_box_size(&t, 68, 9);
             assert!(compact_fg.1 > compact_box.1);
             assert!(compact_fg.0 <= width / 4 && compact_fg.1 <= height / 10, "{height}: {compact_fg:?}");
             // (At 720 lines and under the letters stop shrinking, to stay readable: a larger share.)
             let share = if height < 1080 { 5 } else { 4 };
-            assert!(detailed_box.0 <= width * share / 12 && detailed_box.1 <= height * 9 / 20, "{height}: {detailed_box:?}");
-            assert!(menu.0 <= width / 2 && menu.1 <= height * 3 / 5, "{height}: {menu:?}");
+            let tall = if height < 1080 { 10 } else { 9 };
+            assert!(detailed_box.0 <= width * share / 12 && detailed_box.1 <= height * tall / 20, "{height}: {detailed_box:?}");
+            assert!(menu.0 <= width / 2 && menu.1 <= height * 13 / 20, "{height}: {menu:?}");
             assert!(advisor.0 <= width / 2 && advisor.1 <= height / 4, "{height}: {advisor:?}");
             sizes.push((height, compact_box, compact_fg, detailed_box, menu, advisor));
             for (fps, per) in [(65.3f64, 1), (24.2, 1), (27.4, 4), (999.0, 6), (0.4, 1), (12345.0, 6)] {
@@ -966,20 +998,22 @@ mod tests {
                 let bar = Rect::new(0, 0, t.px(3.0), c.height);
                 assert_eq!(ink_outside(&c, &[inside, bar]), None, "{height} {fps} {per}");
                 let d = detailed(&t, &sample(fps, per), &history, 10.0);
+                // (The header's text sits under the stripe, above the padding.)
                 let pad = t.px(12.0) as i32 - 1;
-                let inside = Rect::new(pad, pad - 2, d.width - 2 * pad as u32, d.height - 2 * pad as u32 + 4);
+                let top = stripe(&t) as i32;
+                let inside = Rect::new(pad, top, d.width - 2 * pad as u32, d.height - pad as u32 - top as u32 + 2);
                 assert_eq!(ink_outside(&d, &[inside]), None, "{height} {fps} {per}");
             }
             // The menu's longest lines, the advisor's.
             let long = "X".repeat(200);
-            let lines: Vec<(String, Tone)> = [Tone::Title, Tone::Plain, Tone::Quiet, Tone::Picked, Tone::About, Tone::Note]
+            let lines: Vec<(String, Tone)> = [Tone::Header, Tone::Title, Tone::Section, Tone::Credit, Tone::Plain, Tone::Quiet, Tone::Picked, Tone::About, Tone::Note]
                 .into_iter()
-                .map(|tone| (format!("> {long} < {long} > *LIVE"), tone))
+                .map(|tone| (format!("\u{2022} {long} \u{2039} {long} \u{203a} live"), tone))
                 .chain([("  TRY: ".to_owned() + &long, Tone::Plain), ("LIMIT: ".to_owned() + &long, Tone::Plain)])
                 .collect();
-            let b = lines_box(&t, &lines, 60, 29);
+            let b = lines_box(&t, &lines, menu_look::COLUMNS, menu_look::LINES);
             let pad = lines_pad(&t);
-            let inside = Rect::new(pad, 0, 60 * t.body.advance, b.height);
+            let inside = Rect::new(pad, 0, menu_look::COLUMNS * t.body.advance, b.height);
             let bars = Rect::new(0, 0, t.px(4.0), b.height);
             // Bands are the box's raised colour; text must end where the columns do.
             assert_eq!(ink_outside(&b, &[inside, bars]), None, "{height}");

@@ -41,9 +41,9 @@ in the tree beside it. It is not our work and the repository's licence does not 
 file says so in its header.
 
 * `crates/victory-gpu/src/host/overlay/outlines.rs`: the overlay's letters, the outlines of
-  printable ASCII and five marks in two weights of JetBrains Mono 2.304 (SIL Open Font License
+  printable ASCII and a dozen marks in two weights of JetBrains Mono 2.304 (SIL Open Font License
   1.1, `OFL.txt` beside it), written as Rust source by `scripts/typeface_outlines.py` from the
-  font files a Linux system packages (`fonts-jetbrains-mono`). About 52 KB of decimal numbers:
+  font files a Linux system packages (`fonts-jetbrains-mono`). About 54 KB of decimal numbers:
   no font file is stored.
 
 ## Where data lives

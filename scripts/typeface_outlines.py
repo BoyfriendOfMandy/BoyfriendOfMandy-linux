@@ -16,8 +16,9 @@ import struct
 import sys
 
 # Printable ASCII, then a few typographic marks the overlay writes: the middle dot, the times sign,
-# the micro sign, the em dash and the ellipsis.
-CHARACTERS = "".join(chr(c) for c in range(32, 127)) + "·×µ—…"
+# the micro sign, the em dash and the ellipsis; then the menu's: single angle quotes round a value,
+# the arrows of its keys and the bullet that marks a change.
+CHARACTERS = "".join(chr(c) for c in range(32, 127)) + "·×µ—…" + "‹›←→↑↓•"
 
 
 class Font:

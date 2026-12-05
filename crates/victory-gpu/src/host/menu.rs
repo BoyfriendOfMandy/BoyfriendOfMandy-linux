@@ -19,7 +19,10 @@
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is, in the overlay's look (`overlay`; white dots on a black box in the classic
-//! style), copied onto the swap chain's buffer, in the middle of the picture.
+//! style), copied onto the swap chain's buffer, in the middle of the picture. In the new look it
+//! carries this project's name and is laid out in sections in our own words
+//! (`overlay::menu_look`): the same settings, values and keys, stepped through in the order its
+//! sections show them; the classic style keeps the old words and order.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,8 +36,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
-use super::overlay::look::{self, Tone};
-use super::overlay;
+use super::overlay::menu_look::{self, Entry, View};
+use super::overlay::{self, Style};
 use super::panel::{LinesBox, Target};
 use super::{Host, HostList, transition};
 
@@ -89,6 +92,80 @@ fn shown_name(name: &str) -> String {
         .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
         .take(IMPORT_NAME)
         .collect()
+}
+
+/// A save's file name as the new look's letters can show it, its case kept.
+fn name_in_letters(name: &str) -> String {
+    name.chars().map(|c| if overlay::typeface::index(c).is_some() { c } else { '-' }).take(IMPORT_NAME).collect()
+}
+
+/// What is said of the line picked, in either look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum About {
+    Preload,
+    Export,
+    Import,
+    Mfg,
+    SeriesSPicture,
+    NoDlss,
+    FramegenRestart,
+    Nothing,
+}
+
+impl About {
+    /// The old look's words.
+    fn classic(self) -> [&'static str; 3] {
+        match self {
+            About::Preload => ABOUT_PRELOAD,
+            About::Export => ABOUT_EXPORT,
+            About::Import => ABOUT_IMPORT,
+            About::Mfg => ABOUT_MFG,
+            About::SeriesSPicture => ABOUT_S_RES,
+            About::NoDlss => ABOUT_NO_DLSS,
+            About::FramegenRestart => ABOUT_FRAMEGEN_RESTART,
+            About::Nothing => [""; 3],
+        }
+    }
+
+    /// The new look's.
+    fn new_look(self) -> [&'static str; 3] {
+        match self {
+            About::Preload => menu_look::ABOUT_PRELOAD,
+            About::Export => menu_look::ABOUT_EXPORT,
+            About::Import => menu_look::ABOUT_IMPORT,
+            About::Mfg => menu_look::ABOUT_MFG,
+            About::SeriesSPicture => menu_look::ABOUT_S_RES,
+            About::NoDlss => menu_look::ABOUT_NO_DLSS,
+            About::FramegenRestart => menu_look::ABOUT_FRAMEGEN_RESTART,
+            About::Nothing => [""; 3],
+        }
+    }
+}
+
+/// Where the setting of `var` is among [`ITEMS`].
+fn item_index(var: &str) -> Option<usize> {
+    ITEMS.iter().position(|i| i.var == var)
+}
+
+/// The new look's words for `item` (every item has them: a test checks).
+fn setting_words(item: &Item) -> Option<&'static menu_look::Setting> {
+    menu_look::SECTIONS.iter().flat_map(|s| s.settings).find(|w| w.var == item.var)
+}
+
+/// The rows in the new look's order: its sections' settings, then the actions.
+fn sections_order() -> impl Iterator<Item = usize> {
+    menu_look::SECTIONS.iter().flat_map(|s| s.settings).filter_map(|w| item_index(w.var)).chain(ITEMS.len()..ITEMS.len() + ACTIONS.len())
+}
+
+/// What the new look shows for `value` of `item` (as [`shown_value`] in the old one): its name,
+/// an unknown value as itself, and a value the launcher did not set as "Not set".
+fn new_value(item: &Item, value: &str) -> String {
+    let named = setting_words(item).and_then(|w| w.values.iter().find(|(v, _)| *v == value)).map(|(_, name)| (*name).to_owned());
+    match named {
+        Some(name) => name,
+        None if value.is_empty() => "Not set".to_owned(),
+        None => value.to_owned(),
+    }
 }
 
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
@@ -289,6 +366,18 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
         "LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)".to_owned(),
         "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:".to_owned(),
         "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS".to_owned(),
+        String::new(),
+    ]
+}
+
+/// [`warmup_notice`] in the new look: the same, in sentences.
+pub(crate) fn warmup_notice_in_sentences(seconds: u64) -> Vec<String> {
+    vec![
+        "First start of this version: a one-time warm-up".to_owned(),
+        format!("The game restarts by itself {seconds} seconds after it"),
+        "loads into the game (press A at the title screen).".to_owned(),
+        "It happens once per new version, and is needed:".to_owned(),
+        "without it the first run stays at about 14 fps.".to_owned(),
         String::new(),
     ]
 }
@@ -524,6 +613,8 @@ pub(super) struct Menu {
     binds: Option<binds::Binds>,
     /// The box in the new look.
     lines_box: LinesBox,
+    /// The look it is drawn in: the new one's order and words, or the old one's.
+    style: Style,
 }
 
 impl Menu {
@@ -535,7 +626,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: overlay::style() }
     }
 
     fn open() -> bool {
@@ -553,9 +644,12 @@ impl Menu {
         ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
     }
 
-    /// The rows shown, settings then actions.
+    /// The rows shown, settings then actions: in the new look in its sections' order.
     fn rows(&self) -> Vec<usize> {
-        (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+        match self.style {
+            Style::Classic => (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect(),
+            Style::New => sections_order().filter(|r| !self.hidden(*r)).collect(),
+        }
     }
 
     /// The row shown `step` (+1 / -1) from the one picked, round the ends.
@@ -600,32 +694,134 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD {
-            ABOUT_PRELOAD
-        } else if self.at == ITEMS.len() + EXPORT {
-            ABOUT_EXPORT
-        } else if self.at == ITEMS.len() + IMPORT {
-            ABOUT_IMPORT
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
-            ABOUT_MFG
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
-            ABOUT_S_RES
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
-            && !matches!(self.values[self.at].as_str(), "" | "off")
-            && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
-        {
-            ABOUT_NO_DLSS
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
-            && !matches!(self.values[self.at].as_str(), "" | "0")
-        {
-            ABOUT_FRAMEGEN_RESTART
-        } else {
-            [""; 3]
-        };
+        let about = self.about().classic();
         out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
+    }
+
+    /// What is said of the line picked.
+    fn about(&self) -> About {
+        if self.at == ITEMS.len() + PRELOAD {
+            About::Preload
+        } else if self.at == ITEMS.len() + EXPORT {
+            About::Export
+        } else if self.at == ITEMS.len() + IMPORT {
+            About::Import
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
+            About::Mfg
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
+            About::SeriesSPicture
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
+            && !matches!(self.values[self.at].as_str(), "" | "off")
+            && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
+        {
+            About::NoDlss
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
+            && !matches!(self.values[self.at].as_str(), "" | "0")
+        {
+            About::FramegenRestart
+        } else {
+            About::Nothing
+        }
+    }
+
+    /// The menu in the new look: our name, its sections, our name, build and author.
+    fn view(&self) -> View {
+        let build = env!("VICTORY_BUILD").to_owned();
+        if self.picking {
+            return self.pick_view(build);
+        }
+        if let Some(b) = &self.binds {
+            return self.bind_view(b, build);
+        }
+        let mut entries = Vec::new();
+        let row = |r: usize| -> Entry {
+            if let Some(item) = ITEMS.get(r) {
+                let value = &self.values[r];
+                Entry::Row {
+                    label: setting_words(item).map_or(item.label, |w| w.label).to_owned(),
+                    value: Some(new_value(item, value)),
+                    arrows: true,
+                    changed: *value != self.started[r],
+                    live: live(item),
+                    picked: r == self.at,
+                }
+            } else {
+                let label = menu_look::ACTIONS[r - ITEMS.len()].to_owned();
+                Entry::Row { label, value: None, arrows: false, changed: false, live: false, picked: r == self.at }
+            }
+        };
+        for section in menu_look::SECTIONS {
+            let rows: Vec<usize> = section.settings.iter().filter_map(|w| item_index(w.var)).filter(|r| !self.hidden(*r)).collect();
+            if !rows.is_empty() {
+                entries.push(Entry::Heading(section.heading));
+                entries.extend(rows.into_iter().map(row));
+            }
+        }
+        entries.push(Entry::Heading(menu_look::ACTIONS_HEADING));
+        entries.extend((ITEMS.len()..ITEMS.len() + ACTIONS.len()).map(row));
+        View {
+            title: menu_look::SETTINGS,
+            hint: menu_look::HINT,
+            entries,
+            about: self.about().new_look(),
+            note: (!self.note.is_empty()).then(|| self.note.clone()),
+            legend: menu_look::LEGEND.to_owned(),
+            build,
+        }
+    }
+
+    /// The list IMPORT SAVE opens, in the new look.
+    fn pick_view(&self, build: String) -> View {
+        let mut entries = Vec::new();
+        let plain = |label: String, picked: bool| Entry::Row { label, value: None, arrows: false, changed: false, live: false, picked };
+        if self.imports.is_empty() {
+            entries.push(plain(menu_look::PICK_NONE.to_owned(), false));
+        }
+        for (row, name) in self.imports.iter().enumerate() {
+            entries.push(plain(name_in_letters(name), row == self.import_at));
+        }
+        entries.push(plain(menu_look::BACK.to_owned(), self.import_at >= self.imports.len()));
+        let saves = match self.imports.len() {
+            1 => "1 save in Saves".to_owned(),
+            n => format!("{n} saves in Saves"),
+        };
+        View {
+            title: menu_look::PICK_TITLE,
+            hint: menu_look::PICK_HELP,
+            entries,
+            about: menu_look::ABOUT_PICK,
+            note: (!self.note.is_empty()).then(|| self.note.clone()),
+            legend: saves,
+            build,
+        }
+    }
+
+    /// The list KEY BINDINGS opens, in the new look.
+    fn bind_view(&self, b: &binds::Binds, build: String) -> View {
+        let mut entries: Vec<Entry> = binds::ROWS
+            .iter()
+            .zip(menu_look::BIND_LABELS)
+            .enumerate()
+            .map(|(row, ((name, _), label))| {
+                let value = b.value(name);
+                let value = if value.is_empty() { "None".to_owned() } else { value };
+                Entry::Row { label: label.to_owned(), value: Some(value), arrows: false, changed: false, live: false, picked: row == b.at }
+            })
+            .collect();
+        let back = b.at >= binds::ROWS.len();
+        entries.push(Entry::Row { label: menu_look::BACK.to_owned(), value: None, arrows: false, changed: false, live: false, picked: back });
+        View {
+            title: menu_look::BINDS_TITLE,
+            hint: menu_look::BINDS_HELP,
+            entries,
+            about: menu_look::ABOUT_BINDS,
+            note: (!self.note.is_empty()).then(|| self.note.clone()),
+            legend: String::new(),
+            build,
+        }
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
@@ -1105,13 +1301,10 @@ impl Menu {
         let _ours = crate::replay::record::unrecorded();
         let target = Target { host, list: &list.list, back, size: (width, height), format };
         let t = overlay::type_for(height);
-        let shape = (COLUMNS, LINES);
+        let shape = (menu_look::COLUMNS, menu_look::LINES);
         let Some(fresh) = self.lines_box.ready(&target, &t, shape) else { return };
         if std::mem::take(&mut self.changed) || fresh {
-            let lines = self.lines();
-            let tones = look::menu_tones(&lines, ROWS, !self.note.is_empty());
-            let lines: Vec<(String, Tone)> = lines.into_iter().zip(tones).collect();
-            self.lines_box.paint(&t, &lines, shape);
+            self.lines_box.paint(&t, &menu_look::lines(&self.view()), shape);
         }
         self.lines_box.copy(&target, |(w, h)| (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2));
     }
@@ -1410,7 +1603,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1427,7 +1620,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1442,7 +1635,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1514,7 +1707,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1565,7 +1758,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1622,7 +1815,7 @@ mod tests {
 
     #[test]
     fn the_classic_style_paints_the_menu_as_before() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 2, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 2, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         let fps_line = vec!["FPS: 65.3  FG: 261.2".to_owned()];
         for lines in [menu.lines(), fps_line] {
@@ -1636,29 +1829,133 @@ mod tests {
         }
     }
 
-    /// In the new look the menu's lines take their tones: the title, the line picked, what it
-    /// does, the note (amber only when it says what just happened) and the link.
-    #[test]
-    fn the_menu_lines_take_their_tones() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + PRELOAD, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+    /// A menu of empty values, as the tests have it, in `style`.
+    fn menu_in(style: Style) -> Menu {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style };
         menu.started = menu.values.clone();
-        let lines = menu.lines();
-        let tones = look::menu_tones(&lines, ROWS, false);
-        assert_eq!(tones.len(), LINES as usize);
-        assert_eq!((tones[0], tones[1]), (Tone::Title, Tone::Quiet));
-        let picked: Vec<usize> = (0..tones.len()).filter(|&i| tones[i] == Tone::Picked).collect();
-        assert_eq!(picked.len(), 1);
-        assert!(lines[picked[0]].starts_with("> PRELOAD"), "{lines:?}");
-        let n = lines.len();
-        assert_eq!(&tones[n - 5..], [Tone::About, Tone::About, Tone::About, Tone::Quiet, Tone::Quiet]);
-        assert_eq!(&lines[n - 5..n - 2], ABOUT_PRELOAD);
-        menu.note = "SAVED. ON NOW".to_owned();
-        assert_eq!(look::menu_tones(&menu.lines(), ROWS, true)[n - 2], Tone::Note);
+        menu
+    }
+
+    /// The new look names every setting once, with every value it has, in the same order, and
+    /// every action and key binding line; its sections hold nothing else.
+    #[test]
+    fn the_new_menu_has_every_setting_and_value() {
+        let words: Vec<&menu_look::Setting> = menu_look::SECTIONS.iter().flat_map(|s| s.settings).collect();
+        assert_eq!(words.len(), ITEMS.len());
+        for item in ITEMS {
+            let found: Vec<_> = words.iter().filter(|w| w.var == item.var).collect();
+            assert_eq!(found.len(), 1, "{}", item.var);
+            let ours: Vec<&str> = found[0].values.iter().map(|(v, _)| *v).collect();
+            let theirs: Vec<&str> = item.values.iter().map(|(v, _)| *v).collect();
+            assert_eq!(ours, theirs, "{}", item.var);
+            for (value, _) in item.values {
+                assert_ne!(new_value(item, value), "Not set", "{} {value}", item.var);
+            }
+        }
+        assert_eq!(menu_look::ACTIONS.len(), ACTIONS.len());
+        assert_eq!(menu_look::BIND_LABELS.len(), binds::ROWS.len());
+        // An unknown value shows as itself, an empty one the launcher did not set as not set.
+        let fps = &ITEMS[item_index("VICTORY_MENU_FPS").expect("in the menu")];
+        assert_eq!((new_value(fps, "144").as_str(), new_value(fps, "").as_str(), new_value(fps, "60").as_str()), ("144", "Not set", "60"));
+    }
+
+    /// Up and Down go through the same settings and actions in either look: the new one in its
+    /// sections' order, round the ends; the picture row of the console not picked is left out.
+    #[test]
+    fn the_new_menu_steps_through_its_sections() {
+        for series in ["series-x", "series-s"] {
+            let mut classic = menu_in(Style::Classic);
+            let mut new = menu_in(Style::New);
+            let console = item_index(CONSOLE).expect("in the menu");
+            series.clone_into(&mut classic.values[console]);
+            series.clone_into(&mut new.values[console]);
+            let mut a: Vec<usize> = classic.rows();
+            let mut b: Vec<usize> = new.rows();
+            assert_eq!(b[0], 0, "the advisor's line stays the first");
+            assert_eq!(b, sections_order().filter(|r| !new.hidden(*r)).collect::<Vec<_>>());
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "{series}");
+            let rows = new.rows();
+            new.at = rows[0];
+            for expected in rows.iter().skip(1).chain(Some(&rows[0])) {
+                new.at = new.step(1);
+                assert_eq!(new.at, *expected);
+            }
+            new.at = new.step(-1);
+            assert_eq!(new.at, *rows.last().expect("rows"));
+            // The console's own picture row follows it.
+            new.at = console;
+            let picture = if series == "series-s" { S_RES } else { X_RES };
+            assert_eq!(new.step(1), item_index(picture).expect("in the menu"));
+        }
+    }
+
+    /// The new look shows this project's name, build and author, and nothing of the repository
+    /// the old menu's footer named; the classic style keeps the old words, footer and all.
+    #[test]
+    fn the_new_menu_is_ours_and_the_classic_one_is_as_it_was() {
+        let mut menu = menu_in(Style::New);
+        let mut views = Vec::new();
+        // (Not the picture row of the console not picked: it is never shown, nor picked.)
+        for at in menu.rows() {
+            menu.at = at;
+            views.push(menu.view());
+        }
+        menu.picking = true;
+        menu.imports = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Saved \u{e9}vening.zip".to_owned()];
+        views.push(menu.view());
+        menu.picking = false;
+        menu.binds = Some(binds::Binds::of("RT = Mouse1\r\nSensitivity = 0.135\r\n"));
+        views.push(menu.view());
+        for view in &views {
+            let lines = menu_look::lines(view);
+            assert_eq!(lines.len(), menu_look::LINES as usize);
+            assert!(lines[0].0.starts_with(menu_look::NAME), "{:?}", lines[0]);
+            assert_eq!(lines.last().map(|l| l.0.as_str()), Some(menu_look::BY));
+            let footer = &lines[lines.len() - 2].0;
+            assert!(footer.starts_with(menu_look::NAME) && footer.contains(env!("VICTORY_BUILD")), "{footer}");
+            for (line, _) in &lines {
+                let small = line.to_ascii_lowercase();
+                assert!(!small.contains("trustno1") && !small.contains("github.com/"), "{line}");
+                assert!(line.chars().count() <= menu_look::COLUMNS as usize, "{line}");
+                assert!(line.chars().all(|c| overlay::typeface::index(c).is_some()), "{line}");
+            }
+            assert_eq!(lines.iter().filter(|l| l.1 == overlay::look::Tone::Picked).count(), 1, "{lines:?}");
+        }
+        // The save names keep their case; a letter the typeface lacks becomes a dash.
+        let pick = menu_look::lines(&views[views.len() - 2]);
+        assert!(pick.iter().any(|l| l.0.trim_end() == "  Saved -vening.zip"), "{pick:?}");
+        // The classic style: the old words, the old footer.
+        let mut classic = menu_in(Style::Classic);
+        classic.at = 1;
+        let lines = classic.lines();
+        assert_eq!(lines[0], "SETTINGS                       F1 OR ESC CLOSES");
+        assert_eq!(lines[lines.len() - 1], REPO);
+        assert!(lines.iter().any(|l| l.starts_with("> DLSS") && l.contains("< NOT SET >")), "{lines:?}");
+        for item in ITEMS {
+            assert!(item.label.chars().all(|c| !c.is_ascii_lowercase()), "{}", item.label);
+        }
+    }
+
+    /// A change is marked in the new look, and the settings that apply at once say so.
+    #[test]
+    fn the_new_menu_marks_changes_and_live_settings() {
+        let mut menu = menu_in(Style::New);
+        let dlss = item_index(DLSS).expect("in the menu");
+        menu.change(dlss, 1);
+        menu.at = dlss;
+        let lines = menu_look::lines(&menu.view());
+        let row = lines.iter().find(|l| l.0.contains("DLSS upscaling")).expect("shown");
+        assert!(row.0.starts_with('\u{2022}') && row.0.contains("\u{2039} Quality \u{203a}") && row.1 == overlay::look::Tone::Picked, "{row:?}");
+        let advice = lines.iter().find(|l| l.0.contains("Frame rate advice (F2)")).expect("shown");
+        assert!(advice.0.ends_with("live") && !advice.0.starts_with('\u{2022}'), "{advice:?}");
+        assert!(lines.iter().any(|l| l.0 == "Upscaling and frame generation" && l.1 == overlay::look::Tone::Section));
     }
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1672,7 +1969,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, lines_box: LinesBox::new() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, lines_box: LinesBox::new(), style: Style::Classic };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
