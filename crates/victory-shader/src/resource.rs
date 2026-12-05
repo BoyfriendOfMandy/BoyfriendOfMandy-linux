@@ -18,6 +18,12 @@ use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
 
+/// What a program stores through, by how the view it stores through is named: an offline
+/// census over the tracker ([`writes::writes`]).
+pub mod writes;
+#[cfg(test)]
+mod writes_tests;
+
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 

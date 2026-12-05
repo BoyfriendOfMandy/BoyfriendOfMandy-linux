@@ -748,6 +748,8 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    // (what it stores through: `st_*`)
+    line.push_str(&store_fields(native, p));
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
 }
@@ -1027,6 +1029,50 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
+/// The census's fields on what a program stores through (`resource::writes`; the independent
+/// audit of 2026-12-05, section 4.4, its design 3 stage 0), each `\tname=count`:
+/// - `st_fixed`, `st_root_indexed`, `st_picked`, `st_address`: its stores and atomics into
+///   buffers through a view the root signature fixes (a table's entry at an offset known at
+///   translation, or a root view), through a table's entry at an index a root constant gives,
+///   through a view picked at run time (anything else the tracker cannot reduce to one view), and
+///   by an address it holds or computes;
+/// - `st_image_fixed`, `st_image_root_indexed`, `st_image_picked`: the same into images;
+/// - `st_views_fixed`, `st_views_root_indexed`: the distinct views the buffer stores of those two
+///   kinds write through;
+/// - `uav_used`: the unordered-access ranges its root signature gives it.
+///
+/// The layer declares as written every unordered-access view of a program with any store
+/// (`victory-gpu`'s `pipeline.rs`, `stores`): a program with only fixed and root-indexed stores
+/// could declare those views alone.
+///
+/// The tracker runs again here, on the program and its structure as `translate_programs` made
+/// them (the same result: it is deterministic), so that `census_line` keeps its inputs: only when
+/// the census is asked for. Nothing where it does not trace (a translated program's does).
+fn store_fields(native: &NativeProgram, p: &ir::Program) -> String {
+    use resource::writes::{WriteCensus, writes};
+    let lanes = structure::structure(p).ok();
+    let traced = resource::track(p, &native.layout, native.stage, lanes.as_ref())
+        .and_then(|res| writes(p, &native.layout, native.stage, lanes.as_ref(), &res));
+    let Ok(all) = traced else {
+        return String::new();
+    };
+    let c = WriteCensus::of(&all);
+    let uavs = native.used.iter().filter(|u| u.kind == victory_shader::ResourceType::Uav).count() as u32;
+    let fields = [
+        ("st_fixed", c.buffer[0]),
+        ("st_root_indexed", c.buffer[1]),
+        ("st_picked", c.buffer[2]),
+        ("st_address", c.buffer[3]),
+        ("st_image_fixed", c.image[0]),
+        ("st_image_root_indexed", c.image[1]),
+        ("st_image_picked", c.image[2]),
+        ("st_views_fixed", c.buffer_views[0]),
+        ("st_views_root_indexed", c.buffer_views[1]),
+        ("uav_used", uavs),
+    ];
+    fields.iter().map(|(name, n)| format!("\t{name}={n}")).collect()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1048,6 +1094,54 @@ mod tests {
                 Some(victory_core::PolicyError::InsideRepo { .. })
             ),
             "{err}"
+        );
+    }
+
+    /// The census's store fields of a compute program with two buffer stores through one table
+    /// entry and one through another, bound one unordered-access range: three fixed stores
+    /// through two views.
+    #[test]
+    fn store_fields_count_a_programs_stores_by_kind() {
+        use victory_shader::native::{ComputeIo, StageIo};
+        use victory_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+        let mut words: Vec<u32> = vec![0xBE82_0300, 0xBE83_0380, 0x7E00_0280]; // s2 = s0, s3 = 0, v0 = 0
+        for offset in [0x20, 0x40, 0x20] {
+            // s_load_dwordx4 s[8:11], s[2:3], offset; buffer_store_dword v0, off, s[8:11], 0
+            words.extend([0xF408_0201, 0xFA00_0000 | offset, 0xE070_0000, 0x8002_0000]);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        };
+        let uav = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![table],
+            used: vec![uav],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1, threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = victory_shader::ir::build(&native.code, false, 16).unwrap();
+        assert_eq!(
+            super::store_fields(&native, &p),
+            "\tst_fixed=3\tst_root_indexed=0\tst_picked=0\tst_address=0\tst_image_fixed=0\
+             \tst_image_root_indexed=0\tst_image_picked=0\tst_views_fixed=2\tst_views_root_indexed=0\tuav_used=1"
         );
     }
 }
