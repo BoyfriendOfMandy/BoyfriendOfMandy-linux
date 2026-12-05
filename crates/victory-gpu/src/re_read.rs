@@ -699,7 +699,10 @@ fn fault(at: usize, code: usize, write: bool) -> bool {
     }
     drop(w);
     COUNTS[SEEN].fetch_add(1, Relaxed);
-    // (Frames of ours above the touch: this one and the handler's; the key keeps only the title's.)
+    // (Frames of ours above the touch: this one and the handler's; the key keeps only the title's. Unlike the
+    // allocation hooks (`victory_re::hook_key`), a fixed skip cannot swallow a title frame here: the system's
+    // exception dispatch lies between the handler and the title's faulting frame, so the two frames skipped are
+    // ours or the system's whatever is inlined, and they leave the capture room for the title's.)
     let (reader, ..) = victory_re::context_key(Entry::Reader, 2);
     emit(Record::ReadFault {
         chunk: ChunkId(id),

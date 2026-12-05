@@ -305,6 +305,32 @@ mod tests {
     const TITLE: (u64, u32) = (0x1_4000_0000, 0x100_0000);
     const OURS: (u64, u64) = (0x7FF6_0000_0000, 0x200_0000);
 
+    /// However many frames of ours and of the system lie above the title's call (they differ from hook to hook
+    /// with inlining), the chain and the key are the same: what [`crate::hook_key`] relies on to skip none. A
+    /// fixed skip does not have this: skipping two frames where only one of ours lies above the call loses the
+    /// title's innermost frame (#137).
+    #[test]
+    fn what_lies_above_the_titles_call_does_not_change_the_chain() {
+        let (t, o, sys) = (TITLE.0, OURS.0, 0x7FFF_0000_1000u64);
+        let title = [t + 0x40, t + 0x80, t + 0xC0, t + 0x100];
+        let above: [&[u64]; 6] = [&[], &[o + 1], &[o + 1, o + 2], &[o + 1, o + 2, o + 3, o + 4], &[sys], &[o + 1, sys, o + 2]];
+        let chains: Vec<_> = above
+            .iter()
+            .map(|ours| {
+                let frames: Vec<u64> = ours.iter().chain(&title).copied().collect();
+                let (chain, n) = chain_of(&frames, TITLE, OURS, 6);
+                (chain, n, key_of(Entry::VirtualAlloc, &chain[..usize::from(n)]))
+            })
+            .collect();
+        assert!(chains.iter().all(|c| *c == chains[0]), "{chains:?}");
+        assert_eq!(chains[0].1, 4);
+        // A fixed skip of two where one frame of ours lies above the call drops the innermost title frame.
+        let one_above = [o + 1, title[0], title[1], title[2], title[3]];
+        let (short, n) = chain_of(&one_above[2..], TITLE, OURS, 6);
+        assert_eq!(n, 3);
+        assert_ne!(key_of(Entry::VirtualAlloc, &short[..3]), chains[0].2);
+    }
+
     /// Which return addresses make the chain: title frames, innermost first, up to the depth; ours passed over;
     /// a system frame ends it once a title frame was kept, and is passed over before that.
     #[test]

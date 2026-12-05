@@ -577,6 +577,21 @@ pub fn context_key(entry: Entry, skip: u32) -> (ContextKey, [u32; 6], u8) {
     context::capture(entry, skip + 1)
 }
 
+/// The context key of the title's call that reached one of our hooks at `entry`: what every hook at an
+/// allocation entry point keys by, so that two hooks reached by the same call of the title give the same key (the
+/// recorder's, `re_mem`, and the placer's, `re_place`, in `victory-gpu`).
+///
+/// No fixed count of our own frames is skipped. How many of them lie above the title's call depends on how the
+/// layer is inlined, which differs from hook to hook and from build to build. A fixed 2 once swallowed the title's
+/// innermost frame in the recorder's hook and not in the placer's, so the placer's keys never met the table's
+/// (#137). The walk ([`context::chain_of`]) passes over every frame that is not the title's before the first title
+/// frame, so the key is the same whatever lies above the call.
+#[inline(never)]
+pub fn hook_key(entry: Entry) -> (ContextKey, [u32; 6], u8) {
+    // (Skips this function's own frame; `capture` skips its own.)
+    context::capture(entry, 1)
+}
+
 /// Hands `record` to every sink, then to the writer thread; never blocks (a full queue drops it and counts).
 pub fn put(record: &Record) {
     if SINK_COUNT.load(Relaxed) != 0 {
