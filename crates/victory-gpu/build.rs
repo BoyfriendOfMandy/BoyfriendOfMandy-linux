@@ -88,5 +88,9 @@ fn main() {
         }
     });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
+    // The commit itself, whatever the build's name: the launcher prints it so that a run's report can say
+    // whether the executable was built from the checkout whose launcher table set its switches.
+    let commit = git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=VICTORY_COMMIT={commit}");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 }

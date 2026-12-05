@@ -353,6 +353,8 @@ HEAP_LINE = "the process's allocator: "
 # victory.exe's line on the title's executable (apps/victory/src/run.rs): the label of
 # a known build (victory-game's KNOWN_BUILDS) or "unknown", and the BLAKE3 hash.
 TITLE_BUILD = re.compile(r"^build\s+(.+?) \(([0-9a-fA-F]{64})\)\s*$")
+# The layer's own build, as victory.exe prints it at start (apps/victory/src/run.rs).
+LAYER_BUILD = re.compile(r"^layer\s+(.+?) \(commit ([0-9a-f]+|unknown), (diagnostics|release) build\)\s*$")
 # A frame line's list of what the draws dropped without a host pipeline were aimed
 # at (host.rs; the diag build), the most per frame first.
 DROPPED_AT = re.compile(r"^dropped ([\d.]+)/frame without a host pipeline: (.+)$")
@@ -481,6 +483,23 @@ def report(path, defaults):
     # need not be what built them.
     exe = next((h for h in head if h.startswith("exe sha256 ")), None)
     out.append("exe: " + (scrub(exe[len("exe "):]) if exe else "not named (a play.sh from before it named the exe)"))
+    # The commit the layer was built from against the checkout's: play.sh reads the launcher's switch table from
+    # the checkout's source, so a different commit may have run with another commit's switches.
+    layer = next((m for m in map(LAYER_BUILD.match, lines) if m), None)
+    if layer is None:
+        out.append("layer: no layer line (an executable from before it printed one)")
+    else:
+        name, commit, kind = scrub(layer.group(1), 60), layer.group(2), layer.group(3)
+        checkout = built.split("victory-linux play.sh, ", 1)[1].split()[0] if built else ""
+        same = commit != "unknown" and checkout not in ("", "no") and (
+            commit.startswith(checkout) or checkout.startswith(commit))
+        line = f"layer: {name}, commit {commit}, the {kind} build"
+        if commit == "unknown" or checkout in ("", "no"):
+            line += "; whether the checkout's launcher table matches it is not known"
+        elif not same:
+            line += (f"; the checkout is at {scrub(checkout, 12)}: play.sh read its switch table from another commit "
+                     "than the executable's")
+        out.append(line)
     proton = next((h for h in head if h.startswith("proton ")), None)
     if proton:
         version = re.search(r"\(([^)]*)\)", proton)

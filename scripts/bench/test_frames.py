@@ -1705,6 +1705,18 @@ class ReportNames(unittest.TestCase):
         self.assertIn(f"exe: sha256 {digest} (18017280 bytes)\n", text)
         self.assertIn("exe: not named", self.run_report(["# proton /p/q (GE-Proton11-15), prefix /p/r, console x"]))
 
+    def test_the_layers_build_is_named_and_checked_against_the_checkout(self):
+        head = "# 2026-12-05T08:00:00+00:00 victory-linux play.sh, 307c3ac6 Merge pull request #103"
+        same = self.run_report([head, "layer          v2026.11.28.03-290 (commit 307c3ac6, diagnostics build)"])
+        self.assertIn("layer: v2026.11.28.03-290, commit 307c3ac6, the diagnostics build\n", same + "\n")
+        self.assertNotIn("another commit", same)
+        other = self.run_report([head, "layer          0a9b0371 (commit 0a9b0371, release build)"])
+        self.assertIn("layer: 0a9b0371, commit 0a9b0371, the release build; the checkout is at 307c3ac6: play.sh read "
+                      "its switch table from another commit than the executable's", other)
+        unknown = self.run_report([head, "layer          unknown (commit unknown, release build)"])
+        self.assertIn("whether the checkout's launcher table matches it is not known", unknown)
+        self.assertIn("layer: no layer line", self.run_report([head]))
+
     def test_the_titles_build_says_whether_its_patches_apply(self):
         known = frames.TITLE_BUILD.match("build          Xbox Series master (" + "b9" * 32 + ")")
         self.assertIsNotNone(known)
