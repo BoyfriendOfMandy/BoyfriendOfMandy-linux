@@ -62,6 +62,38 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU page protections in `XMemVirtualAlloc`'s protection
+/// (the GDK's `PAGE_GRAPHICS_*`): the GPU may read (`READONLY`, `EXECUTE`,
+/// `EXECUTE_READ`) or read and write (`READWRITE`, `EXECUTE_READWRITE`).
+/// 0x800, no access, is what an empty placeholder is reserved with.
+const PAGE_GRAPHICS_READ_ONLY: u32 = 0x1000 | 0x4000 | 0x8000;
+const PAGE_GRAPHICS_READ_WRITE: u32 = 0x2000 | 0x1_0000;
+
+/// Whether a protection the title asked for lets the GPU read the memory and
+/// not write it; `None`: it carries no GPU access bit.
+fn gpu_read_only(asked: u32) -> Option<bool> {
+    (asked & (PAGE_GRAPHICS_READ_ONLY | PAGE_GRAPHICS_READ_WRITE) != 0)
+        .then_some(asked & PAGE_GRAPHICS_READ_ONLY != 0 && asked & PAGE_GRAPHICS_READ_WRITE == 0)
+}
+
+/// The title asked for `[at, at + size)` with protection `asked`: told to the
+/// GPU side if that says what the GPU may do there
+/// (`victory_gpu::title_memory_gpu_readonly`, for `VICTORY_GPU_RO_SKIP`).
+/// `new`: the memory is newly the title's, so what an allocation before it
+/// left noted there is forgotten whatever the protection says. Upstream
+/// 62312dfd, which forgets on a fresh allocation only where the address was
+/// asked for under a bound.
+fn note_gpu_protection(at: usize, size: usize, asked: u32, new: bool) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    match gpu_read_only(asked) {
+        Some(true) => victory_gpu::title_memory_gpu_readonly(at, size),
+        Some(false) => victory_gpu::title_memory_gpu_writable(at, size),
+        None if new => victory_gpu::title_memory_gpu_writable(at, size),
+        None => {}
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -121,7 +153,10 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. What the
+            // GPU may do with that part is the title's word here (one part
+            // for constants the GPU reads, the next for what shaders write).
+            note_gpu_protection(base as usize, size, asked, true);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -159,6 +194,7 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         if kind & MEM_COMMIT == 0 {
             // A reservation in its place: the reservation is that already.
+            note_gpu_protection(base as usize, size, asked, true);
             return base;
         }
         kind &= !(MEM_REPLACE_PLACEHOLDER | MEM_RESERVE);
@@ -226,6 +262,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    note_gpu_protection(at as usize, size, asked, true);
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -3160,7 +3197,11 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualProtect(address, size, protect, old) }
+    let done = unsafe { VirtualProtect(address, size, protect, old) };
+    if done != 0 {
+        note_gpu_protection(address as usize, size, protect, false);
+    }
+    done
 }
 
 pub(crate) fn module() -> HleModule {
@@ -3197,6 +3238,23 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The console's GPU protections: read-only to the GPU only with a read
+    /// bit and no read-write one; a protection with neither says nothing.
+    #[test]
+    fn gpu_protections_say_what_the_gpu_may_do() {
+        // PAGE_READWRITE with each GPU protection of the GDK.
+        assert_eq!(gpu_read_only(0x04 | 0x1000), Some(true));
+        assert_eq!(gpu_read_only(0x04 | 0x4000), Some(true));
+        assert_eq!(gpu_read_only(0x04 | 0x8000), Some(true));
+        assert_eq!(gpu_read_only(0x04 | 0x2000), Some(false));
+        assert_eq!(gpu_read_only(0x04 | 0x1_0000), Some(false));
+        assert_eq!(gpu_read_only(0x04 | 0x8000 | 0x2000), Some(false));
+        // Write-combined, and what a placeholder is reserved with (no access).
+        assert_eq!(gpu_read_only(0x404 | 0x2000), Some(false));
+        assert_eq!(gpu_read_only(0x01 | 0x800), None);
+        assert_eq!(gpu_read_only(0x04), None);
+    }
 
     /// Tests that hand out or free physical pages share this; the one that
     /// reads a view while it is remapped takes it alone (a page handed out or

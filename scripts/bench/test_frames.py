@@ -937,6 +937,28 @@ class Playtest(unittest.TestCase):
             rows = {line.split("|", 1)[0]: line.rstrip("\n").split("|") for line in f if line.startswith("flush")}
         self.assertEqual(len(rows["flushhook"]), 4)
         self.assertEqual(rows["flushcheck"][4], "-")
+        # The memory-tracking switches (notes/TRACKING-COSTS.md): upstream 62312dfd and f7cc776d as Darner carries
+        # them, and the page writes told beside their guards. Off in the code, set by nothing in play.sh, each read
+        # by the code; the check is not timed, and runs before the switch it is for.
+        tracking = {"gpurocheck": ["VICTORY_GPU_RO_CHECK=1"], "gpuroskip": ["VICTORY_GPU_RO_SKIP=1"],
+                    "lazycompare": ["VICTORY_LAZY_COMPARE_MB=64"],
+                    "lazynarrow": ["VICTORY_LAZY_COMPARE_MB=64", "VICTORY_LAZY_NARROW=1"],
+                    "pagesbeside": ["VICTORY_PAGES_BESIDE=1"], "abbeside": ["VICTORY_AB=10,VICTORY_PAGES_BESIDE"]}
+        for name, switches in tracking.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        for key in ("VICTORY_GPU_RO_CHECK", "VICTORY_GPU_RO_SKIP", "VICTORY_LAZY_COMPARE_MB", "VICTORY_LAZY_NARROW",
+                    "VICTORY_PAGES_BESIDE"):
+            self.assertIn(f'"{key}"', sources, key)
+            self.assertNotIn(key, linux, "off unless a run asks for it")
+            self.assertNotIn(key, defaults, "not in the launcher's settings")
+        self.assertIn('asked_for!("VICTORY_PAGES_BESIDE")', sources)
+        with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
+            table = [line.rstrip("\n").split("|") for line in f]
+        order = [row[0] for row in table]
+        self.assertLess(order.index("gpurocheck"), order.index("gpuroskip"))
+        self.assertEqual([row[4] for row in table if row[0] == "gpurocheck"], ["-"])
         for name in ("hostfloat0", "floatshort", "shadowlit", "fenceglobal0", "twinbias0"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
