@@ -22,6 +22,10 @@ mod stripes;
 #[cfg(windows)]
 mod alias_rt;
 mod ambient;
+/// What each draw's binding repeats of the one before, and the host calls it makes, counted (diagnostics builds).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod bind_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
