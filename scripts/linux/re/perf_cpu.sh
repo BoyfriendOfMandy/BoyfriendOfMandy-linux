@@ -5,7 +5,7 @@
 # plain play run (FRAMES=1 for the frame count), not a session.sh recording, whose own watching would be profiled.
 #
 #   scripts/linux/re/perf_cpu.sh --dir DIR [--pid PID] [--seconds N] [--freq HZ] [--frametime CSV]
-#                                [--groups FILE] [--top N] [--busiest N] [--dry-run]
+#                                [--groups FILE] [--top N] [--busiest N] [--event EV] [--dry-run]
 #
 # DIR is where the files go; it may not be inside the checkout. The span is N seconds (default 60), sampled HZ
 # times a second (default 999, not 1000: off the timer tick). The process is the one whose command line holds
@@ -15,7 +15,10 @@
 # the end), else ms a second. Threads are grouped as threads.sh groups them: FILE's patterns first (default
 # $VL_RE/thread-groups.tsv), then the built-in ones. --top N: the title's functions in the offsets file (default
 # 40, at most 256). --busiest N: rows of the summary's busiest-threads table (default 10, at most 100; more shows
-# the title's other workers behind our own threads). --dry-run prints the commands and runs nothing. (VL_PROC, VL_PROC_END: where /proc is, for the
+# the title's other workers behind our own threads). --event: what perf samples, cycles (default) or task-clock.
+# cycles counts only while a core runs: a thread halted in mwaitx or hlt gives no sample, though /proc counts that
+# time as its own, so its split leans to what it does between waits. task-clock samples the thread's time on a
+# processor, halted or not, and puts a halted wait in the code that waits. --dry-run prints the commands and runs nothing. (VL_PROC, VL_PROC_END: where /proc is, for the
 # tests.)
 #
 # Out, in DIR, local only (the title's offsets; the maps hold paths): perf-cpu-<stamp>.data (perf's own),
@@ -39,6 +42,7 @@ FRAMETIME=""
 GROUPS_FILE=""
 TOP=40
 BUSIEST=""
+EVENT=cycles
 DRY=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,6 +55,7 @@ while [ $# -gt 0 ]; do
         --groups) need "$@"; GROUPS_FILE="$2"; shift ;;
         --top) need "$@"; TOP="$2"; shift ;;
         --busiest) need "$@"; BUSIEST="$2"; shift ;;
+        --event) need "$@"; EVENT="$2"; shift ;;
         --dry-run) DRY=1 ;;
         *) usage "unknown argument '$1'" ;;
     esac
@@ -63,6 +68,7 @@ if ! [[ "$TOP" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$TOP" -gt 256 ]; then usage "--top 
 if [ -n "$BUSIEST" ] && { ! [[ "$BUSIEST" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$BUSIEST" -gt 100 ]; }; then
     usage "--busiest takes 1 to 100"
 fi
+case "$EVENT" in cycles|task-clock) ;; *) usage "--event takes cycles or task-clock" ;; esac
 [ -z "$PID" ] || [[ "$PID" =~ ^[1-9][0-9]*$ ]] || usage "--pid takes a process id"
 re_outside_checkout "$DIR"
 if [ -z "$GROUPS_FILE" ] && [ -f "$VL_RE/thread-groups.tsv" ]; then GROUPS_FILE="$VL_RE/thread-groups.tsv"; fi
@@ -72,7 +78,7 @@ STAMP="${RE_STAMP:-$(date +%Y%m%d-%H%M%S)}"
 OUT_DIR="$(realpath -m -- "$DIR")"
 DATA="$OUT_DIR/perf-cpu-$STAMP.data"
 BASE="$OUT_DIR/cpu-$STAMP"
-RECORD=(perf record -e cycles -F "$HZ" -p "$PID" -o "$DATA" -- sleep "$SPAN")
+RECORD=(perf record -e "$EVENT" -F "$HZ" -p "$PID" -o "$DATA" -- sleep "$SPAN")
 # perf prints its fields in its own order (tid, period, event, ip), whatever the order asked; perf_cpu.py reads that.
 SCRIPT=(perf script -i "$DATA" -F "tid,period,event,ip")
 SNAPSHOT=(python3 -I "$SCRIPT_DIR/perf_cpu.py" snapshot --pid "$PID")
@@ -121,7 +127,7 @@ command -v perf >/dev/null 2>&1 \
 perf_allowed || exit 1
 mkdir -p "$OUT_DIR"
 "${SNAPSHOT[@]}" --out "$BASE.start.threads" --maps-out "$BASE.maps"
-echo "perf     cycles at $HZ Hz for $SPAN s on process $PID"
+echo "perf     $EVENT at $HZ Hz for $SPAN s on process $PID"
 "${RECORD[@]}"
 [ -s "$DATA" ] || re_fail "perf wrote no data"
 "${SNAPSHOT[@]}" --end --out "$BASE.end.threads" --maps-out "$BASE.end.maps"

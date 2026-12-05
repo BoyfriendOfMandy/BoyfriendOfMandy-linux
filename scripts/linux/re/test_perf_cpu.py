@@ -757,6 +757,17 @@ class Profile(unittest.TestCase):
         self.assertIn("perf sampled another event than cycles", text)
         self.assertIn("1 lines of perf's text were no sample", text)
 
+    def test_the_event_says_how_a_halted_wait_is_counted(self):
+        # cycles: a halted wait gives no sample, and the summary says so.
+        text, _ = self.analyse()
+        self.assertIn("cycles count only while a core runs", text)
+        self.assertNotIn("halted or not", text)
+        # task-clock (perf_cpu.sh --event task-clock): a thread's time on a processor, halted or not.
+        text, _ = self.analyse(perf_text().replace("cycles:", "task-clock:"))
+        self.assertIn("perf sampled task-clock: a thread's time on a processor, halted or not", text)
+        self.assertNotIn("another event than cycles", text)
+        self.assertNotIn("cycles count only", text)
+
     def test_no_title_sample_writes_no_offsets_file(self):
         self.analyse(perf_line(101, 10, LAYER_AT + 0x1004))
         self.assertFalse(os.path.exists(self.out + ".offsets.txt"))
@@ -958,9 +969,11 @@ class Script(unittest.TestCase):
         self.assertIn(" --top 8 --hz 499\n", done.stdout)
         done = run([BASH, PERF_CPU_SH, "--dir", out, "--dry-run", "--busiest", "20"], self.env(), 0)
         self.assertIn(" --top 40 --hz 999 --busiest 20\n", done.stdout)
+        done = run([BASH, PERF_CPU_SH, "--dir", out, "--dry-run", "--event", "task-clock"], self.env(), 0)
+        self.assertTrue(done.stdout.startswith("perf record -e task-clock -F 999 -p "), done.stdout)
         self.assertFalse(os.path.exists(out))
         for bad in (["--seconds", "0"], ["--freq", "x"], ["--top", "300"], ["--pid", "1x"], ["--bogus"], [],
-                    ["--busiest", "0"], ["--busiest", "101"], ["--busiest", "x"]):
+                    ["--busiest", "0"], ["--busiest", "101"], ["--busiest", "x"], ["--event", "instructions"]):
             args = [BASH, PERF_CPU_SH] + (["--dir", out] if bad else []) + bad + ["--dry-run"]
             self.assertEqual(run(args, self.env()).returncode, 2, bad)
         help_text = run([BASH, PERF_CPU_SH, "--help"], self.env(), 0).stdout
