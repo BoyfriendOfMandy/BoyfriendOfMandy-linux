@@ -5,7 +5,7 @@
 # plain play run (FRAMES=1 for the frame count), not a session.sh recording, whose own watching would be profiled.
 #
 #   scripts/linux/re/perf_cpu.sh --dir DIR [--pid PID] [--seconds N] [--freq HZ] [--frametime CSV]
-#                                [--groups FILE] [--top N] [--dry-run]
+#                                [--groups FILE] [--top N] [--busiest N] [--dry-run]
 #
 # DIR is where the files go; it may not be inside the checkout. The span is N seconds (default 60), sampled HZ
 # times a second (default 999, not 1000: off the timer tick). The process is the one whose command line holds
@@ -14,7 +14,8 @@
 # are ms a frame with --frametime (play.sh's frame-time file of a FRAMES=1 run: its last frame at the start and at
 # the end), else ms a second. Threads are grouped as threads.sh groups them: FILE's patterns first (default
 # $VL_RE/thread-groups.tsv), then the built-in ones. --top N: the title's functions in the offsets file (default
-# 40, at most 256). --dry-run prints the commands and runs nothing. (VL_PROC, VL_PROC_END: where /proc is, for the
+# 40, at most 256). --busiest N: rows of the summary's busiest-threads table (default 10, at most 100; more shows
+# the title's other workers behind our own threads). --dry-run prints the commands and runs nothing. (VL_PROC, VL_PROC_END: where /proc is, for the
 # tests.)
 #
 # Out, in DIR, local only (the title's offsets; the maps hold paths): perf-cpu-<stamp>.data (perf's own),
@@ -37,6 +38,7 @@ HZ=999
 FRAMETIME=""
 GROUPS_FILE=""
 TOP=40
+BUSIEST=""
 DRY=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -48,6 +50,7 @@ while [ $# -gt 0 ]; do
         --frametime) need "$@"; FRAMETIME="$2"; shift ;;
         --groups) need "$@"; GROUPS_FILE="$2"; shift ;;
         --top) need "$@"; TOP="$2"; shift ;;
+        --busiest) need "$@"; BUSIEST="$2"; shift ;;
         --dry-run) DRY=1 ;;
         *) usage "unknown argument '$1'" ;;
     esac
@@ -57,6 +60,9 @@ done
 [[ "$SPAN" =~ ^[1-9][0-9]{0,5}$ ]] || usage "--seconds takes a whole number of seconds"
 [[ "$HZ" =~ ^[1-9][0-9]{0,5}$ ]] || usage "--freq takes a whole number of samples a second"
 if ! [[ "$TOP" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$TOP" -gt 256 ]; then usage "--top takes 1 to 256"; fi
+if [ -n "$BUSIEST" ] && { ! [[ "$BUSIEST" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$BUSIEST" -gt 100 ]; }; then
+    usage "--busiest takes 1 to 100"
+fi
 [ -z "$PID" ] || [[ "$PID" =~ ^[1-9][0-9]*$ ]] || usage "--pid takes a process id"
 re_outside_checkout "$DIR"
 if [ -z "$GROUPS_FILE" ] && [ -f "$VL_RE/thread-groups.tsv" ]; then GROUPS_FILE="$VL_RE/thread-groups.tsv"; fi
@@ -74,6 +80,7 @@ SNAPSHOT=(python3 -I "$SCRIPT_DIR/perf_cpu.py" snapshot --pid "$PID")
 [ -z "$GROUPS_FILE" ] || SNAPSHOT+=(--groups "$GROUPS_FILE")
 ANALYSE=(python3 -I "$SCRIPT_DIR/perf_cpu.py" analyse --start "$BASE.start.threads" --end "$BASE.end.threads"
          --maps "$BASE.maps" --maps "$BASE.end.maps" --out-prefix "$BASE" --top "$TOP" --hz "$HZ")
+[ -z "$BUSIEST" ] || ANALYSE+=(--busiest "$BUSIEST")
 if [ "$DRY" = 1 ]; then
     echo "${RECORD[*]}"
     echo "${SCRIPT[*]} | ${ANALYSE[*]}"
