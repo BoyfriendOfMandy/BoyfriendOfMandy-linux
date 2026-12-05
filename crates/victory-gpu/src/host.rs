@@ -5014,6 +5014,53 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// [`landable`] of the line's things themselves, `fence` giving each one's
+/// as [`landable`] takes it ([`late_fence`]): walked from the front, and only
+/// as far as the first flight the card has not run ([`relay_walk`]).
+fn landable_by<T>(line: &[T], completed: u64, fence: impl Fn(&T) -> Option<u64>) -> usize {
+    line.iter().position(|t| fence(t).is_some_and(|f| f > completed)).unwrap_or(line.len())
+}
+
+/// What [`landable`] takes of a thing of the line: a flight's fence value,
+/// `None` for a write or a signal behind a flight.
+fn late_fence(late: &Late) -> Option<u64> {
+    match late {
+        Late::Run(flight) => Some(flight.fence),
+        _ => None,
+    }
+}
+
+/// Whether the thread that lands flights ([`relay_worker`]) finds what it can
+/// land by walking the line from the front to the first flight the card has
+/// not run ([`landable_by`]), and not by first making a vector of the fence of
+/// every thing in the line, at each turn, under the line's lock
+/// (`VICTORY_RELAY_WALK=1`; off by default; `VICTORY_AB` can name it).
+///
+/// The audit's section 5 item 12 (`g/host.rs:6413-6420`): "the relay
+/// rebuilds a vector of fences from the whole line each turn, under the
+/// line's lock"; its remedy, "keep it incrementally". Only the first flight
+/// not run is wanted, so the walk keeps nothing: it is as long as what lands
+/// this turn, plus one, where the vector was as long as the line. A vector
+/// kept beside the line would cost a push for each thing sent and a drain
+/// for each landing, under the same lock, and could fall out of step with
+/// it. The count and the flight waited for are the same (tested against the
+/// vector).
+///
+/// Size: D, small. A turn for each send and each wait for the card (about 28
+/// submissions a frame at the boat, 80 in a captured street frame: M), each
+/// over everything in the air (up to `VICTORY_LATE_WAIT_LISTS`, 256 lists,
+/// in flights with their writes and signals): some thousands of copies and
+/// tens of allocations a frame under the lock the submitting thread takes to
+/// send, tens of microseconds.
+fn relay_walk() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RELAY_WALK") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RELAY_WALK"))
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// gives, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -5034,7 +5081,9 @@ fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(u
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, join_joined, join_ranges, joined, landable, landing_take, touches};
+    use super::{
+        Flight, Late, flagged_pieces, join_joined, join_ranges, joined, landable, landable_by, landing_take, late_fence, touches,
+    };
 
     /// A seeded xorshift.
     struct Rng(u64);
@@ -5182,6 +5231,61 @@ mod relay_tests {
         // After the first three landed, the rest when its turn comes.
         assert_eq!(landable(&line[3..], 5), 0);
         assert_eq!(landable(&line[3..], 6), 2);
+    }
+
+    /// `VICTORY_RELAY_WALK`: over seeded lines of flights (fences mostly in
+    /// the order sent, now and then not), their writes and signals, walking
+    /// the line to the first flight not run lands as many things as the
+    /// vector of every thing's fence made as before, and waits for the same
+    /// flight when nothing lands, whatever the card has reached.
+    #[test]
+    fn a_walk_lands_what_the_vector_of_fences_lands() {
+        let flight = |fence| {
+            Late::Run(Flight {
+                number: fence,
+                fence,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                own: None,
+                written: Vec::new(),
+                textures: Vec::new(),
+            })
+        };
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut waited = 0;
+        for _ in 0..5000 {
+            let mut last = 0u64;
+            let line: Vec<Late> = (0..rng.below(40))
+                .map(|_| match rng.below(4) {
+                    0 => Late::Write(0x1000, crate::queue::Written::Value(7), 8),
+                    1 => Late::Signal(0x2000, rng.below(9)),
+                    _ => {
+                        last = if rng.below(20) == 0 { last.saturating_sub(rng.below(3)) } else { last + 1 + rng.below(3) };
+                        flight(last)
+                    }
+                })
+                .collect();
+            // The vector, as the thread that lands flights made it before.
+            let fences: Vec<Option<u64>> = line
+                .iter()
+                .map(|l| match l {
+                    Late::Run(flight) => Some(flight.fence),
+                    _ => None,
+                })
+                .collect();
+            for completed in [0, rng.below(last + 2), last.saturating_sub(1), last, u64::MAX] {
+                let n = landable_by(&line, completed, late_fence);
+                assert_eq!(n, landable(&fences, completed), "the count, at {completed}");
+                if n == 0 && !line.is_empty() {
+                    waited += 1;
+                    assert_eq!(line.first().and_then(late_fence), fences[0], "the flight waited for");
+                    assert!(fences[0].is_some_and(|f| f > completed));
+                }
+            }
+        }
+        assert!(waited > 1000, "{waited} turns with nothing to land");
     }
 
     /// With `VICTORY_RELAY_EACH` a landing stops at the first thing that
@@ -6476,20 +6580,19 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                let mut n = landable(&fences, completed);
+                let (mut n, first) = if relay_walk() {
+                    // SAFETY: a plain query.
+                    let completed = unsafe { host.fence.GetCompletedValue() };
+                    (landable_by(&line.line, completed, late_fence), line.line.first().and_then(late_fence))
+                } else {
+                    let fences: Vec<Option<u64>> = line.line.iter().map(late_fence).collect();
+                    // SAFETY: a plain query.
+                    let completed = unsafe { host.fence.GetCompletedValue() };
+                    (landable(&fences, completed), fences[0])
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(first.unwrap_or(0));
                 }
                 if relay_each() {
                     n = landing_take(&line.line, n, |l| match l {
