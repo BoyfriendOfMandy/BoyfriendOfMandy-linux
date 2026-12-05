@@ -668,6 +668,7 @@ fn translate_programs(
                         match emit::emit(container, &p, &program, &s, &i, &r) {
                             // (killed lanes leaving at the kill, as `emit::translate` tries next)
                             Err(ShaderError::Unsupported { what: "a constant lane mask", .. }) => {
+                                let _form = emit::census::form("kills leave");
                                 structure::without_live_quads(|| structure::structure(&program))
                                     .and_then(|s| emit::emit(container, &p, &program, &s, &i, &r))
                             }
@@ -711,6 +712,16 @@ fn translate_programs(
 /// its label, the console program's instructions by encoding class (a
 /// static count of the whole program, not of one thread's path), and the
 /// host module's instructions by kind (`emit::census::KINDS`).
+///
+/// With them, what `scripts/bench/census_join.py` sets against the card time
+/// of each program in a run (`VICTORY_GPU_TIMING`): `form=`, the form the
+/// translator gave the program (`emit::census::Census::form`: `plain`, or
+/// the tries a console wave64 program on a 32-lane host went through),
+/// `wave=`, the host wave size it asks for (0: none), and `x_*`, the console
+/// instructions that the translation writes out in a form of its own for
+/// exactness ([`EXACT_SITES`]). Which of those forms is on is the run's
+/// switches (`VICTORY_NAN_EXACT`, `VICTORY_HOST_FLOAT`, `VICTORY_NAN_SCRUB`),
+/// the same for every program: take the census with the run's environment.
 fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
     use std::io::Write;
     use victory_shader::gfx10::Fields;
@@ -727,7 +738,11 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     };
     // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
     let mut console = [0u32; 9];
+    let mut exact = [0u32; EXACT_SITES.len()];
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(k) = exact_site(inst.name(), native.stage) {
+            exact[k] += 1;
+        }
         console[0] += 1;
         let k = match &inst.fields {
             Fields::Valu(_) => 1,
@@ -741,8 +756,16 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
         };
         console[k] += 1;
     }
-    let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
+    let mut line = format!(
+        "{label}\twave64={}\tform={}\twave={}",
+        u8::from(native.wave64),
+        census.form,
+        census.wave
+    );
     for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
+        line.push_str(&format!("\t{name}={n}"));
+    }
+    for (name, n) in EXACT_SITES.iter().zip(exact) {
         line.push_str(&format!("\t{name}={n}"));
     }
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
@@ -750,6 +773,41 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     }
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
+}
+
+/// The census's counts of console instructions the translation writes out in a
+/// form of its own for exactness (the audit of 2026-12-05, section 4.3). Whether
+/// a form is on is a switch of the run.
+/// - `x_fcmp`: float compares, a NaN told by its bits (about 10 operations;
+///   `VICTORY_NAN_EXACT`, on);
+/// - `x_div`: exact divides, one a `v_div_fixup` (about 100 operations);
+/// - `x_minmax`: float maximums, minimums, medians and the legacy multiplies
+///   (-0 ordered below +0, 0 times anything 0; `VICTORY_HOST_FLOAT` writes
+///   them as the host's own);
+/// - `x_typed_load`: typed buffer loads (a normalised channel is an exact
+///   quotient, 20 to 45 operations);
+/// - `x_color`: a pixel program's exports (each colour scrubbed of NaN and
+///   clamped; `VICTORY_NAN_SCRUB`).
+const EXACT_SITES: [&str; 5] = ["x_fcmp", "x_div", "x_minmax", "x_typed_load", "x_color"];
+
+/// Which of [`EXACT_SITES`] the console instruction `name` of a `stage` program is.
+fn exact_site(name: &str, stage: HwStage) -> Option<usize> {
+    let float = name.ends_with("_f32") || name.ends_with("_f16") || name.ends_with("_f64");
+    if (name.starts_with("v_cmp_") || name.starts_with("v_cmpx_")) && float && !name.contains("_class_") {
+        Some(0)
+    } else if name.starts_with("v_div_fixup_") {
+        Some(1)
+    } else if ((name.starts_with("v_max") || name.starts_with("v_min") || name.starts_with("v_med3")) && float)
+        || name.contains("_legacy_f32")
+    {
+        Some(2)
+    } else if name.starts_with("buffer_load_format_") || name.starts_with("tbuffer_load_format_") {
+        Some(3)
+    } else if name == "exp" && stage == HwStage::Ps {
+        Some(4)
+    } else {
+        None
+    }
 }
 
 /// Validates an emitted shader if asked to.
@@ -1033,6 +1091,37 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// The census's exactness sites (`x_*`) by console instruction: float compares but not
+    /// class tests or integer compares, one divide per `v_div_fixup`, float maximums, minimums
+    /// and medians and the legacy multiplies, typed buffer loads, and a pixel program's exports.
+    #[test]
+    fn exactness_sites_by_instruction() {
+        use victory_shader::HwStage::{Cs, Ps, Vs};
+        for (name, stage, site) in [
+            ("v_cmp_lt_f32", Cs, Some(0)),
+            ("v_cmpx_neq_f16", Ps, Some(0)),
+            ("v_cmp_u_f64", Cs, Some(0)),
+            ("v_cmp_class_f32", Cs, None),
+            ("v_cmp_lt_u32", Cs, None),
+            ("v_div_fixup_f32", Cs, Some(1)),
+            ("v_div_scale_f32", Cs, None),
+            ("v_div_fmas_f32", Cs, None),
+            ("v_max_f32", Cs, Some(2)),
+            ("v_min3_f32", Ps, Some(2)),
+            ("v_med3_f16", Cs, Some(2)),
+            ("v_mul_legacy_f32", Vs, Some(2)),
+            ("v_max_u32", Cs, None),
+            ("tbuffer_load_format_xyzw", Vs, Some(3)),
+            ("buffer_load_format_x", Cs, Some(3)),
+            ("buffer_load_dword", Cs, None),
+            ("exp", Ps, Some(4)),
+            ("exp", Vs, None),
+        ] {
+            assert_eq!(super::exact_site(name, stage), site, "{name} {stage:?}");
+        }
+        assert_eq!(super::EXACT_SITES.len(), 5);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

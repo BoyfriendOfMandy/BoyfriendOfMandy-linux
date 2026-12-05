@@ -1,0 +1,3 @@
+/data/shaders.pack@0x1000 CS_Blur_Horizontal #1111111111111111 ~aaaa1111 Cs  emitted 0123456789abcdef
+/data/shaders.pack@0x8000 CS_Blur_Horizontal #eeeeeeeeeeeeeeee ~aaaa1111  duplicate
+/data/shaders.pack@0x2000 CS_Light_Tiles #2222222222222222 ~bbbb2222 Cs  emitted fedcba9876543210

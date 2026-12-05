@@ -1,0 +1,21 @@
+# victory-linux play.sh, a synthetic log of a VICTORY_GPU_TIMING=1 run (scripts/bench/test_census_join.py)
+2026-12-01T10:00:00.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 9.00 ms a frame in 1.0 commands a frame, the longest 9.00 ms: dispatch [compute 1111111111111111]
+2026-12-01T10:00:01.000000Z  INFO victory_gpu::copystat: 30.1 fps, 33.2 ms/frame
+2026-12-01T10:00:01.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run), all 100 kinds together: 28.0 ms a frame; by first word: dispatch 10.0 ms in 200, draw 15.0 ms in 900, copy 3.0 ms in 20
+2026-12-01T10:00:01.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 4.00 ms a frame in 2.0 commands a frame, the longest 2.20 ms: dispatch [compute 1111111111111111]
+2026-12-01T10:00:01.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 3.00 ms a frame in 10.0 commands a frame, the longest 0.50 ms: dispatch [compute 2222222222222222]
+2026-12-01T10:00:01.000000Z  INFO victory_gpu::copystat:   waits for every earlier shader write, per frame: 1 for the title's barrier groups
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat: 29.8 fps, 33.6 ms/frame
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run), all 120 kinds together: 30.0 ms a frame; by first word: dispatch 12.0 ms in 300, draw 15.0 ms in 900, copy 3.0 ms in 20
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 4.00 ms a frame in 10.0 commands a frame, the longest 0.60 ms: dispatch [compute 2222222222222222]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 3.00 ms a frame in 400.0 commands a frame, the longest 0.05 ms: draw [vertex 5555555555555555, pixel 6666666666666666]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 2.00 ms a frame in 20.0 commands a frame, the longest 0.40 ms: copy resource
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 2.00 ms a frame in 2.0 commands a frame, the longest 1.10 ms: dispatch [compute 1111111111111111]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::host: another thread's line between them
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 1.50 ms a frame in 3.0 commands a frame, the longest 0.70 ms: dispatch [compute eeeeeeeeeeeeeeee]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 1.20 ms a frame in 6.0 commands a frame, the longest 0.25 ms: dispatch [compute 3333333333333333]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 1.00 ms a frame in 5.0 commands a frame, the longest 0.30 ms: indirect [compute 2222222222222222]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 0.80 ms a frame in 4.0 commands a frame, the longest 0.20 ms: dispatch [compute 9999999999999999]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 0.50 ms a frame in 50.0 commands a frame, the longest 0.02 ms: dispatch [compute 4444444444444444]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   the card's time by command (timing run): 0.30 ms a frame in 1.0 commands a frame, the longest 0.30 ms: dispatch [compute 7777777777777777]
+2026-12-01T10:00:06.000000Z  INFO victory_gpu::copystat:   waits for every earlier shader write, per frame: 1 for the title's barrier groups
