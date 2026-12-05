@@ -18,8 +18,8 @@
 //! turns into the layer's switches; the others are the switches themselves.
 //!
 //! In every build, as the stats panel is. Drawn as
-//! that panel is: white text on a black box, copied onto the swap chain's
-//! buffer, in the middle of the picture.
+//! that panel is, in the overlay's look (`overlay`; white dots on a black box in the classic
+//! style), copied onto the swap chain's buffer, in the middle of the picture.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +33,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use super::overlay::look::{self, Tone};
+use super::overlay;
+use super::panel::{LinesBox, Target};
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
@@ -336,8 +339,9 @@ fn live(item: &Item) -> bool {
 }
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
-/// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
-fn fps_line_on() -> &'static AtomicBool {
+/// (`VICTORY_FPS_LINE=0`: not; the menu changes it). In the new look, the compact box in its
+/// place (`panel.rs`; F3 changes it too).
+pub(super) fn fps_line_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
 }
@@ -518,6 +522,8 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    /// The box in the new look.
+    lines_box: LinesBox,
 }
 
 impl Menu {
@@ -529,7 +535,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() }
     }
 
     fn open() -> bool {
@@ -1087,6 +1093,31 @@ impl Menu {
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        if overlay::classic() {
+            self.draw_classic(host, list, back, (width, height), format);
+            return;
+        }
+        // Closed: nothing; the frame-rate line's place is the compact box's (`panel.rs`).
+        if !Self::open() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let target = Target { host, list: &list.list, back, size: (width, height), format };
+        let t = overlay::type_for(height);
+        let shape = (COLUMNS, LINES);
+        let Some(fresh) = self.lines_box.ready(&target, &t, shape) else { return };
+        if std::mem::take(&mut self.changed) || fresh {
+            let lines = self.lines();
+            let tones = look::menu_tones(&lines, ROWS, !self.note.is_empty());
+            let lines: Vec<(String, Tone)> = lines.into_iter().zip(tones).collect();
+            self.lines_box.paint(&t, &lines, shape);
+        }
+        self.lines_box.copy(&target, |(w, h)| (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2));
+    }
+
+    /// [`Menu::draw`] in the old look: the menu, or while it is closed the frame-rate line.
+    fn draw_classic(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         if self.failed {
             return;
         }
@@ -1379,7 +1410,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1396,7 +1427,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1411,7 +1442,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1483,7 +1514,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1534,7 +1565,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1554,9 +1585,80 @@ mod tests {
         }
     }
 
+    /// The menu's box as it was painted before the new look (`painted` and `lit` at that commit,
+    /// word for word): the classic style must give these bytes, for the menu and for the
+    /// frame-rate line painted in its buffer.
+    fn painted_before(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+        fn lit(lines: &[String], x: u32, y: u32) -> bool {
+            let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
+                return false;
+            };
+            if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
+                return false;
+            }
+            let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+                return false;
+            };
+            (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+        }
+        let (width, height) = size(scale);
+        let bytes = colours[0].len();
+        let mut out = vec![0; pitch * height as usize];
+        for y in 0..height / scale {
+            let top = pitch * (y * scale) as usize;
+            for x in 0..width / scale {
+                let colour = colours[usize::from(lit(lines, x, y))];
+                for i in 0..scale {
+                    let at = top + (x * scale + i) as usize * bytes;
+                    out[at..at + bytes].copy_from_slice(colour);
+                }
+            }
+            for i in 1..scale as usize {
+                out.copy_within(top..top + pitch, top + i * pitch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_classic_style_paints_the_menu_as_before() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 2, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        menu.started = menu.values.clone();
+        let fps_line = vec!["FPS: 65.3  FG: 261.2".to_owned()];
+        for lines in [menu.lines(), fps_line] {
+            for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+                let colours = colours(format).unwrap();
+                for scale in [1, 2, 4] {
+                    let pitch = (size(scale).0 * colours[0].len() as u32).next_multiple_of(256) as usize;
+                    assert!(painted(&lines, scale, colours, pitch) == painted_before(&lines, scale, colours, pitch), "{format:?} {scale}");
+                }
+            }
+        }
+    }
+
+    /// In the new look the menu's lines take their tones: the title, the line picked, what it
+    /// does, the note (amber only when it says what just happened) and the link.
+    #[test]
+    fn the_menu_lines_take_their_tones() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + PRELOAD, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
+        menu.started = menu.values.clone();
+        let lines = menu.lines();
+        let tones = look::menu_tones(&lines, ROWS, false);
+        assert_eq!(tones.len(), LINES as usize);
+        assert_eq!((tones[0], tones[1]), (Tone::Title, Tone::Quiet));
+        let picked: Vec<usize> = (0..tones.len()).filter(|&i| tones[i] == Tone::Picked).collect();
+        assert_eq!(picked.len(), 1);
+        assert!(lines[picked[0]].starts_with("> PRELOAD"), "{lines:?}");
+        let n = lines.len();
+        assert_eq!(&tones[n - 5..], [Tone::About, Tone::About, Tone::About, Tone::Quiet, Tone::Quiet]);
+        assert_eq!(&lines[n - 5..n - 2], ABOUT_PRELOAD);
+        menu.note = "SAVED. ON NOW".to_owned();
+        assert_eq!(look::menu_tones(&menu.lines(), ROWS, true)[n - 2], Tone::Note);
+    }
+
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1570,7 +1672,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, lines_box: LinesBox::new() };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
