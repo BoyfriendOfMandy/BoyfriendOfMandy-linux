@@ -83,6 +83,17 @@ enum Command {
     },
     /// The keys whose class or access differs between two sessions.
     Diff { a: PathBuf, b: PathBuf },
+    /// The summary of a sampling profile (a `VICTORY_PROFILE` run's file): the busiest threads by group, the
+    /// share of their samples running in the title's code, in ours and waiting in a system call, and the sites
+    /// they wait and run at, as module+offset. No thread's name and no path is printed.
+    Profile {
+        /// The profile (the file `VICTORY_PROFILE` names).
+        file: PathBuf,
+        /// A thread-groups file (a glob, a tab, a group a line), as `threads.sh` reads
+        /// `$VL_RE/thread-groups.tsv`: its patterns first, then the built-in ones.
+        #[arg(long)]
+        groups: Option<PathBuf>,
+    },
     /// Write a record file again with every chunk's key as the reports read it (the key of what a chunk is,
     /// where its chain of title offsets cannot tell uses apart), for tools that read record files themselves:
     /// the `perf mem` join.
@@ -174,6 +185,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
         }
         Command::Hazards { file, frame } => said(commands::hazards(&file, frame)),
         Command::Diff { a, b } => said(commands::diff(&a, &b)),
+        Command::Profile { file, groups } => said(commands::profile(&file, groups.as_deref())),
         Command::Attribute { file, output } => said(commands::attribute_to(&file, &output)),
         Command::Sites {
             files,
@@ -305,6 +317,23 @@ mod tests {
             parse(&["diff", "a.vre", "b.vre"]),
             Ok(Command::Diff { .. })
         ));
+        let Ok(Command::Profile { file, groups }) =
+            parse(&["profile", "profile.txt", "--groups", "thread-groups.tsv"])
+        else {
+            panic!("profile")
+        };
+        assert_eq!(
+            (file, groups),
+            (
+                PathBuf::from("profile.txt"),
+                Some(PathBuf::from("thread-groups.tsv"))
+            )
+        );
+        assert!(matches!(
+            parse(&["profile", "profile.txt"]),
+            Ok(Command::Profile { groups: None, .. })
+        ));
+        assert!(parse(&["profile"]).is_err());
         assert!(matches!(
             parse(&["fingerprint", "title.bin", "-o", "functions.tsv"]),
             Ok(Command::Fingerprint { .. })
@@ -383,6 +412,29 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(said.contains("no Command record of frame 3"), "{said}");
+        // A profile file: summarised; a file that is none: refused.
+        let profile = tmp.path().join("profile.txt");
+        std::fs::write(
+            &profile,
+            "thread 5 0x1 600 100 main\nstack 5 0 60 victory.exe+0x10;\n",
+        )
+        .unwrap();
+        run(Options {
+            command: Command::Profile {
+                file: profile,
+                groups: None,
+            },
+        })
+        .unwrap();
+        assert!(
+            run(Options {
+                command: Command::Profile {
+                    file: file.clone(),
+                    groups: None,
+                },
+            })
+            .is_err()
+        );
         let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("functions.tsv");
         let refused = run(Options {
             command: Command::Fingerprint {

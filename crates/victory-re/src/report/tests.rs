@@ -668,10 +668,12 @@ fn full_inputs() -> Inputs {
             "at_s,frames,draws,ask_ms,refresh_ms,texture_ms,vram_used_mb,vram_budget_mb\n\
              1,400,12,0.5,0.5,1,20992,30720\n2,60,2400,2.5,1.5,4,20992,30720\n3,60,2600,3.5,2.5,6,20992,30720\n",
         )),
+        // The title's frames are in its prepared copy, `victory-image-<hash>.dll`, as the loader names it.
         profile: Some(Profile::parse(
-            "thread 7 0x1 900 1000 frame\nthread 8 0x2 100 200 ours\n\
-             stack 7 1 600 app.exe+0x1234;app.exe+0x99;\nstack 7 1 300 ntdll+0x50;victory+0x2000;app.exe+0x1300;\n\
-             stack 7 1 100 victory+0x3000;app.exe+0x1300;\nstack 8 1 200 victory+0x4000;\n",
+            &"thread 7 0x1 900 1000 frame\nthread 8 0x2 100 200 ours\n\
+             stack 7 1 600 T+0x1234;T+0x99;\nstack 7 1 300 ntdll+0x50;victory+0x2000;T+0x1300;\n\
+             stack 7 1 100 victory+0x3000;T+0x1300;\nstack 8 1 200 victory+0x4000;\n"
+                .replace("T+", "victory-image-0123456789abcdef.dll+"),
         )),
         roles: [(0x11, "streamed textures".to_owned())].into(),
         hazards: Some(Hazards {
@@ -1022,6 +1024,45 @@ fn the_framelogs_budget_is_the_nearer_cards() {
     assert!(views[1].fits_target());
     inputs.console = Some(crate::format::PROFILE_SERIES_S);
     assert_eq!(ledger::console_budget(&Data::new(&inputs)).1, 8 * GIB);
+}
+
+/// The title's frames are in its prepared copy (`victory-image-<hash>.dll`): they are the title's, not ours,
+/// though the name starts with `victory`; a module that is neither the title's nor ours nor the system's is not
+/// called the title in the frame thread's top frames.
+#[test]
+fn the_frame_thread_is_found_in_the_titles_prepared_image() {
+    let t = "victory-image-0123456789abcdef-p01234567.dll";
+    let inputs = Inputs {
+        sessions: vec![session("re-frames.vre", frame_records())],
+        profile: Some(Profile::parse(&format!(
+            "thread 3 0x1 50 100 ours\nthread 4 0x1 400 500 frame\n\
+             stack 3 1 100 thing.dll+0x10;victory.exe+0x20;\n\
+             stack 4 1 300 {t}+0x1234;\nstack 4 1 150 victory.exe+0x40;{t}+0x99;\n\
+             stack 4 1 50 thing.dll+0x30;{t}+0x99;\n"
+        ))),
+        ..Inputs::default()
+    };
+    let doc = super::build(&inputs);
+    // The processor ledger: the title's code (with modules that are no one's) 450, ours 150.
+    let shares = cells_of(&doc, "The processor ledger", 1);
+    assert_eq!(
+        shares.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(),
+        ["450", "150", "0"]
+    );
+    let section = doc.section("6. The title's own frame thread").unwrap();
+    let Some(Block::Text(text)) = section.blocks.first() else {
+        panic!("no text")
+    };
+    assert!(text.starts_with("Thread 4: "), "{text}");
+    assert_eq!(
+        cells_of(&doc, "6. The title's own frame thread", 0),
+        [
+            ["title+0x1234", "300", "0.60"],
+            ["victory.exe+0x40", "150", "0.30"],
+            ["pe-other+0x30", "50", "0.10"]
+        ]
+    );
+    assert!(!doc.markdown().contains("victory-image") && !doc.markdown().contains("thing.dll"));
 }
 
 /// The golden Markdown of the full synthetic set. To write it anew after a deliberate change:

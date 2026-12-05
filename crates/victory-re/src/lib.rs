@@ -25,6 +25,7 @@ pub mod flush;
 pub mod format;
 pub mod hazard;
 pub mod place;
+pub mod profile;
 pub mod report;
 pub mod table;
 pub mod writer;

@@ -571,6 +571,41 @@ class Threads(unittest.TestCase):
         self.assertEqual(os.listdir(checkout), [".victory-root"])
 
 
+def fixture_sections(name):
+    """The sections of a shared fixture (fixtures/<name>): {section: [lines]}, # comments left out."""
+    sections, at = {}, None
+    with open(os.path.join(HERE, "fixtures", name), encoding="utf-8") as f:
+        for line in f.read().split("\n"):
+            if line.startswith("#") or not line.strip():
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                at = sections.setdefault(line[1:-1], [])
+            else:
+                at.append(line)
+    return sections
+
+
+class SharedGroups(unittest.TestCase):
+    """fixtures/thread_groups.txt: the groups threads.py gives its names; victory-re's profile.rs is tested
+    against the same file."""
+
+    def test_the_shared_fixture(self):
+        sections = fixture_sections("thread_groups.txt")
+        d = tmpdir(self)
+        rules = threads.read_rules(write(d, "groups.tsv", "\n".join(sections["rules"]) + "\n"))
+        self.assertEqual(len(rules), len(sections["rules"]))
+        cases = [line.split("\t") for line in sections["cases"]]
+        self.assertGreater(len(cases), 40)
+        for name, word in cases:
+            self.assertLessEqual(len(name.encode()), 15, name)  # as the kernel keeps it
+            self.assertEqual(threads.GROUPS[threads.group_of(name, rules)], word, name)
+        # Every built-in rule decides a case's group (without the local rules), so a rule added on one side only
+        # shows.
+        for pattern, group in threads.RULES:
+            self.assertTrue(any(threads.fnmatch.fnmatchcase(name, pattern) and threads.group_of(name) == group
+                                for name, _ in cases), pattern)
+
+
 # -- perf_mem.sh ---------------------------------------------------------------------------------------------------
 
 class PerfMem(unittest.TestCase):

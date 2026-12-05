@@ -1,0 +1,75 @@
+# Thread groups by name, proven on both sides with one fixture: threads.py (threads.sh, perf_cpu.sh) and
+# crates/victory-re/src/profile.rs (`victory re profile`) must give every name below the same group. Synthetic.
+#
+# [rules]  a local thread-groups file, as $VL_RE/thread-groups.tsv holds one: a glob, a tab, a group.
+# [cases]  a name as the kernel keeps it (15 bytes at most), a tab, the group it is in with those rules first.
+#
+# The tests: scripts/linux/re/test_re.py (SharedGroups) and crates/victory-re/src/profile.rs
+# (the_shared_fixture_groups_alike).
+
+[rules]
+Worker ([xy]) *	title-main-workers
+Pool?	storage
+Job[!0-4]	wide
+Odd[]x]	pipelines
+Dash[-z]	submit
+Open[x	relay-land
+title-main	title-other
+Range[a-c][0-9]	7
+
+[cases]
+title-main	title-other
+Worker (x) 1	title-main-workers
+Worker (y) 22	title-main-workers
+Worker (z) 3	title-other
+Pool7	storage
+Pool77	title-other
+Pool	title-other
+Job5	wide
+Job3	title-other
+Odd]	pipelines
+Oddx	pipelines
+Oddy	title-other
+Dash-	submit
+Dashz	submit
+Dasha	title-other
+Open[x	relay-land
+Openx	title-other
+Rangeb5	storage
+Ranged5	title-other
+victory-list-0	list
+victory-list-11	list
+victory-submit	submit
+victory-submit2	other-ours
+victory-wide-3	wide
+victory-relay	relay-land
+victory-land-1	relay-land
+victory-under-2	relay-land
+victory-late-wa	relay-land
+victory-heap-sy	heap-sync-records
+victory-records	heap-sync-records
+victory-views-0	heap-sync-records
+dstorage 3	storage
+dstorage	title-other
+victory-pipelin	pipelines
+victory-pieces	pipelines
+victory-program	pipelines
+victory-known	pipelines
+victory-re	other-ours
+victory	other-ours
+main	other-ours
+mainly	title-other
+wine_sechost_se	other-ours
+vkd3d_queue	other-ours
+dxvk-submit	other-ours
+uploads ahead 1	other-ours
+mapping 2	other-ours
+slot check	other-ours
+settings menu	other-ours
+probe-worker	other-ours
+pop watch	other-ours
+card accounting	other-ours
+PlayStation pad	other-ours
+Victory	title-other
+	title-other
+something else	title-other
