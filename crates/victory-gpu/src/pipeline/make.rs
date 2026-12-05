@@ -88,8 +88,15 @@ enum DeadRtKind {
     PrimaryGatherCopy,
 }
 
+/// The kind of ray-tracing pass `container` holds by its names.
+#[cfg(test)]
 fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
-    let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
+    dead_rt_kind_by(|needle| container.windows(needle.len()).any(|w| w == needle))
+}
+
+/// [`dead_rt_kind`] by `has`, whether the container holds a name (one of
+/// `super::SEARCHED`, which a container let go still answers).
+fn dead_rt_kind_by(has: impl Fn(&[u8]) -> bool) -> Option<DeadRtKind> {
     if has(b"CSComputeSkinning") {
         Some(DeadRtKind::Skin)
     } else if has(b"CSGenerateHairVB") {
@@ -162,7 +169,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
         if shader.stage != "compute" {
             continue;
         }
-        match dead_rt_kind(&shader.container) {
+        match dead_rt_kind_by(|needle| shader.container.contains(needle)) {
             Some(DeadRtKind::Skin) if policy.skip_dead => {
                 return Some("ray-tracing skinning pass without BVH, left out");
             }
@@ -366,9 +373,14 @@ impl Pending {
                 }
             }
         });
-        let (lock, done) = &self.completion;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        {
+            let (lock, done) = &self.completion;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        if matches!(self.made.get(), Some(Some(_))) {
+            super::made_of(&self.shaders);
+        }
     }
 }
 
@@ -1151,6 +1163,7 @@ pub(crate) fn on_wine() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ContainerBytes;
     use super::*;
 
     #[test]
@@ -1310,7 +1323,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: hash.to_owned(),
-                container: Vec::new(),
+                container: ContainerBytes::new(Vec::new()),
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
@@ -1625,7 +1638,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: "aaaaaaaaaaaaaaaa".to_owned(),
-                container: Vec::new(),
+                container: ContainerBytes::new(Vec::new()),
                 ambient: None,
                 program: Some([7; 16]),
                 stock: OnceLock::from(stands_for.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>()),
@@ -1649,7 +1662,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "1122334455667788".to_owned(),
-                container: name.to_vec(),
+                container: ContainerBytes::new(name.to_vec()),
                 ambient: None,
                 program: None,
                 stock: OnceLock::new(),
@@ -1719,5 +1732,67 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    /// `VICTORY_FREE_CONTAINERS`: a compute container let go once its first
+    /// pipeline is made gives the next pipeline of it the answers its bytes
+    /// gave: the same kind of ray-tracing pass for every set of the names
+    /// searched for (and every name searched for is one a container let go
+    /// keeps: `contains` asserts it), and the same pipelines left out under
+    /// every policy.
+    #[test]
+    fn a_compute_container_let_go_is_left_out_as_before() {
+        let searched = super::super::SEARCHED;
+        for mask in 0..1u32 << searched.len() {
+            let mut bytes = Vec::new();
+            for (at, name) in searched.iter().enumerate() {
+                if mask >> at & 1 != 0 {
+                    bytes.extend(*name);
+                    bytes.push(b' ');
+                }
+            }
+            let gone = ContainerBytes::new(bytes.clone());
+            gone.let_go(|_| false);
+            assert_eq!(
+                dead_rt_kind_by(|needle| gone.contains(needle)),
+                dead_rt_kind(&bytes),
+                "{mask:#x}"
+            );
+        }
+        let shader = |name: &[u8], let_go: bool| {
+            let container = ContainerBytes::new(name.to_vec());
+            if let_go {
+                container.let_go(|_| false);
+            }
+            Arc::new(Shader {
+                stage: "compute",
+                hash: "1122334455667788".to_owned(),
+                container,
+                ambient: None,
+                program: None,
+                stock: OnceLock::new(),
+                translated: OnceLock::new(),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        let names: [&[u8]; 8] = [
+            b"CSComputeSkinningRigidVelocity_1",
+            b"CSGenerateHairVB_2",
+            b"CS_ScreenProbes_TraceRays_BVH_1",
+            b"CS_ScreenProbes_TraceRays_BVH_Voxels_1",
+            b"CS_RaytraceVBuffer_3",
+            b"CS_Primary_GatherCopy_1",
+            b"CS_RaytracingResolve_7",
+            b"CS_PedStandardSkinning_3",
+        ];
+        for name in names {
+            for (skip_dead, skip_gather_copy) in [(false, false), (true, false), (false, true), (true, true)] {
+                let policy = DeadRtPolicy { skip_dead, skip_gather_copy };
+                let kept = Pending::new_with(vec![shader(name, false)], None, policy);
+                let gone = Pending::new_with(vec![shader(name, true)], None, policy);
+                assert_eq!(gone.left_out, kept.left_out, "{} {policy:?}", String::from_utf8_lossy(name));
+            }
+        }
     }
 }
