@@ -370,8 +370,11 @@ class Report(unittest.TestCase):
             standin = f.read()
         names = re.search(r"pub\(crate\) const NAMES: \[&str; 7\] = \[(.*?)\];", standin, re.S).group(1)
         self.assertEqual(tuple(re.findall(r'"([a-z]+)"', names)), frames.STANDIN_REASONS)
-        # And by cause, the last columns (standin.rs CAUSE_NAMES; the harness's names are the same).
-        self.assertEqual(columns[108:], list(frames.STANDIN_CAUSE_COLUMNS))
+        # And by cause (standin.rs CAUSE_NAMES; the harness's names are the same).
+        self.assertEqual(columns[108:136], list(frames.STANDIN_CAUSE_COLUMNS))
+        # Then what the layer holds of the card's memory, the last columns.
+        self.assertEqual(columns[136:], ["vram_targets_held_mb", "vram_card_copies_held_mb", "card_copies_n",
+                                         "vram_bar_windows_mb", "vram_blocks_total_mb"])
         names = re.search(r"pub\(crate\) const CAUSE_NAMES: \[&str; 14\] = \[(.*?)\];", standin, re.S).group(1)
         self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', names)), frames.STANDIN_CAUSES)
         with open(os.path.join(here, "..", "..", "crates", "victory-re", "src", "lib.rs")) as f:

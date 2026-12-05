@@ -28,6 +28,10 @@ unsafe impl Send for Marks {}
 unsafe impl Sync for Marks {}
 
 static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
+/// The marks' bytes if they lie in card memory the CPU maps, else 0: for
+/// the frame log (`crate::host::mapped_card_bytes`). They are kept for the
+/// run.
+static IN_CARD: AtomicU64 = AtomicU64::new(0);
 /// The frame whose marks were last taken.
 static TAKEN: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -39,6 +43,11 @@ static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// shaders pick by index shows them, of them those no shader marked within
 /// the idle time, and their bytes.
 pub(crate) static COLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`IN_CARD`].
+pub(crate) fn mapped_bytes() -> u64 {
+    IN_CARD.load(Relaxed)
+}
 
 fn marks() -> Option<&'static Marks> {
     MARKS
@@ -57,6 +66,9 @@ fn marks() -> Option<&'static Marks> {
                 Some(made) => made,
                 None => host.shared_buffer(bytes)?,
             };
+            if in_card {
+                IN_CARD.store(bytes, Relaxed);
+            }
             crate::host::name(&buffer, || "texture slots shaders sampled".into());
             // SAFETY: a fresh mapping of at least that many bytes; a live buffer.
             let gpu = unsafe {

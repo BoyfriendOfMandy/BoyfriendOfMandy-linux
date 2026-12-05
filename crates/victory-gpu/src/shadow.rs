@@ -276,6 +276,11 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+    /// Whether the card side (the buffer shaders see) lies in the card's own
+    /// memory, and is counted in [`IN_CARD`]: not when [`card_all`] or
+    /// [`windows_own`] put it in the PC's memory for want of room, nor an
+    /// arena's spilled one.
+    in_card: bool,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -415,7 +420,35 @@ fn card_limits() -> (u64, u64) {
 }
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
+///
+/// The first counts the title buffers' card sides against [`card_limits`]:
+/// those in the card's own memory ([`card_room_for`]), those [`card_all`]
+/// put in the PC's memory for want of room, and the one buffer of a
+/// write-combined title buffer in card memory the CPU maps ([`wc_bar`],
+/// also in [`WC_MAPPED_BYTES`]). Not the windows' or arenas' card sides.
+/// The second counts the hashes of the pieces of every copy with a card
+/// side whose shader writes were declared (`Card::before`), in the card's
+/// own memory: 16 bytes for each 64 KiB ([`card_hash_bytes`]).
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copies of title memory whose card side lies in the card's own memory,
+/// and the bytes of those card sides: title buffers' ([`card_room_for`]),
+/// windows' ([`window_room_for`]) and arenas' ([`by_address`]). Unlike
+/// [`CARD_BYTES`], [`WINDOW_CARD_BYTES`] and [`ARENA_CARD_BYTES`], one
+/// counter for all three, and without the card sides [`card_all`] and
+/// [`windows_own`] put in the PC's memory: the frame log's `card_copies_n`
+/// and (with the hashes) `vram_card_copies_held_mb` ([`card_copies`]).
+static IN_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// How many copies of title memory have their card side in the card's own
+/// memory ([`IN_CARD`]), and the bytes of the card's own memory such copies
+/// hold: those card sides, and the hashes kept there for the pieces of the
+/// copies whose shader writes were declared ([`CARD_BYTES`]' second). Three
+/// loads: for the frame log, once a window.
+pub(crate) fn card_copies() -> (u64, u64) {
+    let [n, bytes] = [0, 1].map(|i| IN_CARD[i].load(Ordering::Relaxed));
+    (n, bytes + CARD_BYTES[1].load(Ordering::Relaxed))
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -485,13 +518,18 @@ static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(
 static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
 /// `shadow`, just made with a card side, is noted among the copies in the
-/// card's memory; the copies let go are dropped from the list once it has
-/// doubled since that was last done.
+/// card's memory (and counted in [`IN_CARD`] if its card side lies there);
+/// the copies let go are dropped from the list once it has doubled since
+/// that was last done.
 fn carded(shadow: &Arc<Shadow>) {
     static KEPT: AtomicUsize = AtomicUsize::new(0);
     let Some(card) = &shadow.card else {
         return;
     };
+    if card.in_card {
+        IN_CARD[0].fetch_add(1, Ordering::Relaxed);
+        IN_CARD[1].fetch_add(card.size, Ordering::Relaxed);
+    }
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
@@ -540,11 +578,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+/// host has what it takes (`Host::card_ready`). With it, whether it lies in
+/// the card's own memory (not when it is the fallback of [`card_all`]).
+fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+        return there.map(|buffer| (buffer, true));
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -553,7 +592,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, false))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -709,11 +748,12 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
 }
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+/// be there ([`window_card_most`]), and whether it lies in the card's own
+/// memory (not when it is the fallback of [`windows_own`]).
+fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let there = window_room_for(size);
     if there.is_some() || !windows_own() || !cards() {
-        return there;
+        return there.map(|buffer| (buffer, true));
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -722,7 +762,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, false))
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -745,6 +785,19 @@ fn window_mapped_most() -> u64 {
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes alive of write-combined title buffers' copies in card memory the
+/// CPU maps ([`wc_bar`]): counted in [`CARD_BYTES`] too, against
+/// [`card_limits`], and here for what lies in that kind of memory.
+static WC_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes alive of copies of title memory in card memory the CPU maps (a
+/// resizable BAR): windows ([`window_mapped_for`]) and write-combined title
+/// buffers ([`wc_mapped_for`]). For the frame log
+/// (`crate::host::mapped_card_bytes`).
+pub(crate) fn mapped_bytes() -> u64 {
+    WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + WC_MAPPED_BYTES.load(Ordering::Relaxed)
+}
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
@@ -3217,6 +3270,8 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        WC_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed);
     }
     made
 }
@@ -3701,8 +3756,13 @@ impl Drop for Shadow {
         } else if self.mapped {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
+            WC_MAPPED_BYTES.fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            if card.in_card {
+                IN_CARD[0].fetch_sub(1, Ordering::Relaxed);
+                IN_CARD[1].fetch_sub(card.size, Ordering::Relaxed);
+            }
             if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
@@ -6172,6 +6232,7 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
+                in_card: false,
             });
         }
         let shadow = Arc::new(shadow);
@@ -6350,6 +6411,7 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             arena: super::Arena::No,
+            in_card: false,
         });
         Some(shadow)
     }
@@ -6928,7 +6990,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
         let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+            Some((on_card, in_card)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -6945,6 +7007,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 me: std::sync::OnceLock::new(),
                     size,
                     arena: Arena::No,
+                    in_card,
                 };
                 (on_card, Some(card))
             }
@@ -7229,6 +7292,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
         arena,
+        in_card: arena == Arena::OnCard,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -7309,7 +7373,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
     let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
+        Some((on_card, in_card)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 staging: buffer,
@@ -7321,6 +7385,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 me: std::sync::OnceLock::new(),
                 size: len,
                 arena: Arena::No,
+                in_card,
             };
             (on_card, Some(card))
         }

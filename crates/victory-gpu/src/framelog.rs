@@ -10,11 +10,14 @@
 //!   measured per frame over the window (the submitting thread's split, the
 //!   card's clock, copies, draws), the process's memory and the card's,
 //!   the kernel calls on memory (`crate::wincount`,
-//!   `VICTORY_WINE_COUNT=1`; zeros without it), the card's memory by
-//!   what the texture queue weighs (texture blocks, card copies, targets,
-//!   texture copies), and what `VICTORY_WINE_COUNT=1` counts beside the
-//!   calls on memory ([`Counted`]: kernel objects, the allocator's calls,
-//!   waits for the write trackers' locks, refreshes asked for). The log's
+//!   `VICTORY_WINE_COUNT=1`; zeros without it), what the texture queue
+//!   weighs of the card's memory (the texture blocks' free part, the room
+//!   still kept for card copies and for targets, the texture copies'
+//!   bytes), what `VICTORY_WINE_COUNT=1` counts beside the calls on memory
+//!   ([`Counted`]: kernel objects, the allocator's calls, waits for the
+//!   write trackers' locks, refreshes asked for), and what our layer holds
+//!   of the card's memory (targets, card copies, BAR buffers, the texture
+//!   blocks' total). The log's
 //!   lines give these numbers once every five seconds and
 //!   only in words; this has every window, in columns ([`COLUMNS`]). A new
 //!   column goes at the end, so a reader of an older file's columns reads a
@@ -276,10 +279,18 @@ pub(crate) struct Window {
     /// `VICTORY_WINE_COUNT=1`; zeros without it): calls and milliseconds.
     pub(crate) wine: [(u64, f64); 6],
     /// What the texture queue's room weighs (`resource::room_terms`), MB: free
-    /// in the texture blocks, kept for card copies of title buffers, kept for
-    /// render targets, and the texture copies' own bytes (zeros without the
-    /// system's numbers).
+    /// in the texture blocks, the room still kept free for card copies of
+    /// title buffers and for render targets not made yet (reserves, not what
+    /// those hold: `vram_held`), and the texture copies' own bytes (zeros
+    /// without the system's numbers).
     pub(crate) vram_terms: [u64; 4],
+    /// What our layer holds of the card's memory beside the textures
+    /// (`resource::framelog_vram_held`), MB but for the count: the render
+    /// targets, the card sides of copies of title memory in the card's own
+    /// memory and how many such copies there are, the buffers in card memory
+    /// the CPU maps (BAR), and the texture blocks' total (zeros as
+    /// `vram_terms`).
+    pub(crate) vram_held: [u64; 5],
     /// Counted beside the kernel calls on memory, over the window.
     pub(crate) counted: Counted,
     /// The line of submissions and its thread.
@@ -304,7 +315,7 @@ pub(crate) struct Window {
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began. New ones are
 /// added at the end only ([`RELEASED`] in the tests).
-pub(crate) const COLUMNS: [&str; 136] = [
+pub(crate) const COLUMNS: [&str; 141] = [
     "at_s",
     "frames",
     "fps",
@@ -456,6 +467,20 @@ pub(crate) const COLUMNS: [&str; 136] = [
     "standin_cause_lists_ms",
     "standin_cause_refused_ms",
     "standin_cause_stale_ms",
+    // What our layer holds of the card's memory (`Window::vram_held`): sizes,
+    // unlike `vram_card_copies_mb` and `vram_targets_mb` (room kept free for
+    // what is not made yet). The render targets' bytes; the card sides of
+    // copies of title memory in the card's own memory (title buffers',
+    // windows', arenas') with their pieces' hashes, and how many such copies
+    // there are; the buffers in card memory the CPU maps (BAR: windows of
+    // title memory and the like); and the texture blocks' total, of which
+    // `vram_blocks_free_mb` is the free part (the textures of
+    // `vram_textures_mb` lie in them, but for the biggest).
+    "vram_targets_held_mb",
+    "vram_card_copies_held_mb",
+    "card_copies_n",
+    "vram_bar_windows_mb",
+    "vram_blocks_total_mb",
 ];
 
 impl Window {
@@ -615,6 +640,11 @@ impl Window {
             k.oldest_ms[11] as f64,
             k.oldest_ms[12] as f64,
             k.oldest_ms[13] as f64,
+            self.vram_held[0] as f64,
+            self.vram_held[1] as f64,
+            self.vram_held[2] as f64,
+            self.vram_held[3] as f64,
+            self.vram_held[4] as f64,
         ]
     }
 
@@ -785,6 +815,7 @@ mod tests {
             pipelines_making: 4,
             wine: [(5000, 25.0), (100, 1.0), (50, 5.0), (10, 0.5), (0, 0.0), (250, 2.5)],
             vram_terms: [700, 1200, 2048, 6000],
+            vram_held: [3100, 950, 97, 6144, 4096],
             counted: Counted {
                 wake: (21_000, 105.0),
                 reset: (150, 0.5),
@@ -818,6 +849,15 @@ mod tests {
             (get("vram_blocks_free_mb"), get("vram_card_copies_mb"), get("vram_targets_mb"), get("vram_textures_mb")),
             ("700", "1200", "2048", "6000")
         );
+        // What the layer holds, beside the rooms kept above: sizes in MB, and a count of copies (not per frame).
+        assert_eq!(
+            (get("vram_targets_held_mb"), get("vram_card_copies_held_mb"), get("card_copies_n")),
+            ("3100", "950", "97")
+        );
+        assert_eq!((get("vram_bar_windows_mb"), get("vram_blocks_total_mb")), ("6144", "4096"));
+        // They are the last five columns, after the stand-in's.
+        assert_eq!(&line.split(',').collect::<Vec<_>>()[COLUMNS.len() - 5..], ["3100", "950", "97", "6144", "4096"]);
+        assert_eq!(COLUMNS[COLUMNS.len() - 6], "standin_cause_stale_ms");
         // Counted beside the calls on memory: per frame too.
         assert_eq!((get("sync_wake_n"), get("sync_wake_ms"), get("sync_reset_n"), get("sync_reset_ms")), ("420", "2.100", "3", "0.010"));
         assert_eq!((get("sync_wait_n"), get("heap_alloc_n"), get("heap_free_n")), ("800", "52000", "51900"));
@@ -900,9 +940,10 @@ mod tests {
         let slots: Vec<&str> =
             crate::standin::NAMES.iter().map(|n| get(&format!("standin_slots_{n}"))).collect();
         assert_eq!(slots, ["1", "2", "3", "4", "5", "6", "7"]);
-        // The last columns, and nothing of them in a column before them.
+        // Their columns, then the causes' and the five of what the layer
+        // holds; nothing of them in a column before them.
         let n = COLUMNS.iter().position(|c| *c == "standin_read_n").unwrap();
-        assert_eq!(n + 17 + 28, COLUMNS.len());
+        assert_eq!(n + 17 + 28 + 5, COLUMNS.len());
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
         before.line(3.0, &mut plain);
@@ -913,8 +954,9 @@ mod tests {
 
     /// The stand-in's columns by cause (`crate::standin::Causes`): the slots
     /// of each cause and then the oldest of each, in the order of
-    /// `crate::standin::CAUSE_NAMES`, the last columns; every column before
-    /// them as a window without them writes it, and zeros in theirs.
+    /// `crate::standin::CAUSE_NAMES`, before the five of what the layer holds
+    /// of the card's memory; every column before them as a window without
+    /// them writes it, and zeros in theirs.
     #[test]
     fn the_standin_cause_columns_are_written_in_their_place() {
         let mut causes = crate::standin::Causes::default();
@@ -933,7 +975,7 @@ mod tests {
             assert_eq!(by_name[format!("standin_cause_{name}_ms").as_str()], (1_000 * (i + 1) + 7).to_string());
         }
         let n = COLUMNS.iter().position(|c| *c == "standin_cause_queued").unwrap();
-        assert_eq!(n + 28, COLUMNS.len());
+        assert_eq!(n + 28 + 5, COLUMNS.len());
         assert_eq!(COLUMNS[n + 14], "standin_cause_queued_ms");
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
@@ -975,7 +1017,8 @@ mod tests {
              standin_cause_pass_time_ms,standin_cause_pass_bytes_ms,standin_cause_pass_room_ms,\
              standin_cause_pass_memory_ms,standin_cause_unmapped_ms,standin_cause_gone_ms,\
              standin_cause_card_full_ms,standin_cause_evicted_ms,standin_cause_upload_ms,standin_cause_lists_ms,\
-             standin_cause_refused_ms,standin_cause_stale_ms"
+             standin_cause_refused_ms,standin_cause_stale_ms,\
+             vram_targets_held_mb,vram_card_copies_held_mb,card_copies_n,vram_bar_windows_mb,vram_blocks_total_mb"
         );
         // The values of a window keep their places too: a window with only the old numbers set.
         let w = Window { frames: 10, secs: 1.0, vram_terms: [1, 2, 3, 4], ..Window::default() };

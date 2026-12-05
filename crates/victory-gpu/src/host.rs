@@ -1076,6 +1076,19 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
 /// For the memory line: against what is alive, they show what was let go.
 pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Bytes alive of the buffers our layer holds in card memory the CPU maps
+/// through a resizable BAR ([`Host::mapped_card_buffer`]), all kinds summed:
+/// windows of title memory (`VICTORY_WINDOWS_BAR_MB`, which `play.sh` sets)
+/// and write-combined title buffers' copies (`VICTORY_WC_BAR=1`), both
+/// `crate::shadow::mapped_bytes`; the memory submissions send from
+/// (`VICTORY_SEND_BAR=1`); and the marks of sampled texture slots
+/// (`VICTORY_SAMPLED_MARKS=1`, 512 KiB). The frame log's
+/// `vram_bar_windows_mb`. (The placement check's buffer there, in a
+/// diagnostics build, is let go at once.)
+pub(crate) fn mapped_card_bytes() -> u64 {
+    crate::shadow::mapped_bytes() + send::mapped_bytes() + crate::sampled::mapped_bytes()
+}
+
 /// What of that is alive now, for the memory line (`MADE` counts what was
 /// ever made: 42,607 upload buffers, 77.9 GB, in five minutes of run 60,
 /// and nothing said how many were alive): host lists; the lists' scratch
@@ -12973,6 +12986,7 @@ impl Meter {
         crate::watch::gpu_only_check_line();
         if crate::framelog::windows_on() {
             let vram = host().and_then(|h| h.video_memory());
+            let terms = crate::resource::room_terms(vram);
             crate::framelog::window(
                 now,
                 &crate::framelog::Window {
@@ -12999,7 +13013,8 @@ impl Meter {
                     vram: vram.unwrap_or_default(),
                     wine,
                     counted,
-                    vram_terms: crate::resource::framelog_vram_terms(crate::resource::room_terms(vram)),
+                    vram_terms: crate::resource::framelog_vram_terms(terms),
+                    vram_held: crate::resource::framelog_vram_held(terms, crate::resource::vram_held),
                     line,
                     prelude_ms,
                     walks_ms,
