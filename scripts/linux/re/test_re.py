@@ -995,6 +995,13 @@ class Passes(unittest.TestCase):
         self.assertEqual(flags, (True, False, True, False, 1))
         self.assertEqual(fpcore.wait_flags([("CALL", ["SwitchToThread"]), ("CALL", ["WaitForSingleObject"])]),
                          (False, True, False, True, 0))
+        # A loop that waits in the processor (monitorx then mwaitx) waits though it calls no waiting function; the
+        # arming instruction alone does not.
+        self.assertEqual(fpcore.wait_flags([("MONITORX", []), ("CMP", []), ("mwaitx", []), ("CALL", ["f"])]),
+                         (False, False, False, True, 1))
+        self.assertEqual(fpcore.wait_flags([("MONITORX", []), ("UMONITOR", [])]), (False, False, False, False, 0))
+        for mnemonic in ("MWAIT", "UMWAIT", "TPAUSE"):
+            self.assertTrue(fpcore.wait_flags([(mnemonic, [])])[3], mnemonic)
         loop, written = fpcore.wait_rows(0x1018, (0x1000, 0x1040), (0x1010, 0x1032), flags, False,
                                          {0x5000: [0x1090, 0x1090, 0x2000]}, ENTRIES)
         self.assertEqual(loop, [(0x1018, 0x1000, 0x1010, 0x1032, 0x5000, False, True, False, True, False, 1, 2)])

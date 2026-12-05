@@ -391,6 +391,10 @@ WAITS = frozenset(["WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMulti
                    "WaitForMultipleObjectsEx", "NtWaitForSingleObject", "NtWaitForMultipleObjects",
                    "WaitOnAddress", "RtlWaitOnAddress", "SleepConditionVariableSRW", "SleepConditionVariableCS",
                    "SignalObjectAndWait"])
+# Instructions that wait in the processor itself until a watched line is written or a time passes: AMD's
+# monitorx/mwaitx (the console's processor has them, and the title's hottest wait loop uses them), Intel's
+# umonitor/umwait and tpause, and the privileged monitor/mwait. A loop with one waits, though it calls nothing.
+WAIT_INSTRUCTIONS = frozenset(["MWAITX", "MWAIT", "UMWAIT", "TPAUSE"])
 
 
 def loop_bounds(jumps, at):
@@ -407,12 +411,15 @@ def loop_bounds(jumps, at):
 
 def wait_flags(instructions):
     """From a loop's instructions as (mnemonic, [called names]): (pauses, yields, sleeps, waits, other calls).
-    Sleep counts as sleeping whatever its argument: Sleep(0) gives up the processor without waiting."""
+    Sleep counts as sleeping whatever its argument: Sleep(0) gives up the processor without waiting. A wait is a
+    call to a waiting function or a waiting instruction (WAIT_INSTRUCTIONS)."""
     pauses = yields = sleeps = waits = False
     others = 0
     for mnemonic, names in instructions:
         if mnemonic.upper() == "PAUSE":
             pauses = True
+        elif mnemonic.upper() in WAIT_INSTRUCTIONS:
+            waits = True
         for name in names:
             if name in YIELDS:
                 yields = True
