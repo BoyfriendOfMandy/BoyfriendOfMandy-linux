@@ -1414,6 +1414,9 @@ struct Hosted {
     /// [`texture_layout`] of its description, worked out at the first
     /// question ([`Resource::layout`]).
     layout: std::sync::OnceLock<Option<texture::Texture>>,
+    /// Its staging state, with `VICTORY_STAGING_IN_RECORD=1`
+    /// (`crate::texture`'s `in_record`; without it, in that module's map).
+    staging: crate::texture::StagingSlot,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -4083,6 +4086,14 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// Where the record of title resource `this` keeps its staging state
+/// (`crate::texture`'s `in_record`); none for null. The resource must be
+/// alive while it is used.
+#[cfg(windows)]
+pub(crate) fn staging_slot<'a>(this: This) -> Option<&'a crate::texture::StagingSlot> {
+    (!this.is_null()).then(|| &resource(this).host.staging)
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -4534,6 +4545,7 @@ fn hand_out_resource(
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             layout: std::sync::OnceLock::new(),
+            staging: std::sync::Mutex::new(None),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
