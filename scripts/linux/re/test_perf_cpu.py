@@ -666,6 +666,12 @@ class Profile(unittest.TestCase):
         # Without the span's wall time, busy is not known.
         text, _ = perf_cpu.analyse(io.StringIO(perf_text()), start, (start[0],) + end[1:], self.maps, self.out)
         self.assertEqual(tokens(text, "101")[:3], ["list", "8.00", "?"])
+        # Fewer rows when asked: the busiest first, the others left out.
+        text, _ = perf_cpu.analyse(io.StringIO(perf_text()), start, end, self.maps, self.out, 40, "999", busiest=2)
+        lines = text.split("\n")
+        at = lines.index(next(line for line in lines if line.startswith("busiest threads, top 2")))
+        self.assertEqual([line.split()[0] for line in lines[at + 2:at + 4]], ["101", "100"])
+        self.assertTrue(lines[at + 4].startswith("  (wine: "), lines[at + 4])
 
     def test_the_busiest_are_ten_by_time_then_id(self):
         p = perf_cpu.Profile()
@@ -673,6 +679,8 @@ class Profile(unittest.TestCase):
             p.threads[tid] = perf_cpu.Thread("list")
             p.threads[tid].ns = float(tid if tid != 14 else 13)
         self.assertEqual([tid for tid, _ in perf_cpu.busiest_threads(p)], [20, 19, 18, 17, 16, 15, 13, 14, 12, 11])
+        # More when asked: the title's other workers come after our own threads.
+        self.assertEqual([tid for tid, _ in perf_cpu.busiest_threads(p, 12)][10:], [10, 9])
         self.assertEqual(perf_cpu.column_of("wine-unix"), "wine")
         for role in perf_cpu.OTHER_ROLES:
             self.assertEqual(perf_cpu.column_of(role), "other")
@@ -770,6 +778,13 @@ class Profile(unittest.TestCase):
             self.assertEqual(perf_cpu.main(argv + ["--out-prefix", os.path.join(checkout, "cpu-t")]), 1)
             self.assertEqual(perf_cpu.main(["snapshot", "--pid", str(PID), "--out", os.path.join(checkout, "s")]), 1)
             self.assertEqual(perf_cpu.main(argv + ["--out-prefix", self.out, "--top", "257"]), 2)
+            self.assertEqual(perf_cpu.main(argv + ["--out-prefix", self.out, "--busiest", "0"]), 2)
+            self.assertEqual(perf_cpu.main(argv + ["--out-prefix", self.out, "--busiest", "101"]), 2)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(perf_cpu.main(argv + ["--out-prefix", self.out, "--busiest", "3"]), 0)
+        self.assertIn("busiest threads, top 3:", said.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(perf_cpu.main(argv + ["--out-prefix", os.path.join(checkout, "cpu-t")]), 1)
         self.assertIn("inside the checkout", said.getvalue())
         self.assertEqual(os.listdir(checkout), [".victory-root"])
 
@@ -940,9 +955,12 @@ class Script(unittest.TestCase):
                     "--top", "8"], self.env(), 0)
         self.assertTrue(done.stdout.startswith("perf record -e cycles -F 499 -p 77 -o "), done.stdout)
         self.assertIn(" -- sleep 5\n", done.stdout)
-        self.assertIn(" --top 8 --hz 499", done.stdout)
+        self.assertIn(" --top 8 --hz 499\n", done.stdout)
+        done = run([BASH, PERF_CPU_SH, "--dir", out, "--dry-run", "--busiest", "20"], self.env(), 0)
+        self.assertIn(" --top 40 --hz 999 --busiest 20\n", done.stdout)
         self.assertFalse(os.path.exists(out))
-        for bad in (["--seconds", "0"], ["--freq", "x"], ["--top", "300"], ["--pid", "1x"], ["--bogus"], []):
+        for bad in (["--seconds", "0"], ["--freq", "x"], ["--top", "300"], ["--pid", "1x"], ["--bogus"], [],
+                    ["--busiest", "0"], ["--busiest", "101"], ["--busiest", "x"]):
             args = [BASH, PERF_CPU_SH] + (["--dir", out] if bad else []) + bad + ["--dry-run"]
             self.assertEqual(run(args, self.env()).returncode, 2, bad)
         help_text = run([BASH, PERF_CPU_SH, "--help"], self.env(), 0).stdout

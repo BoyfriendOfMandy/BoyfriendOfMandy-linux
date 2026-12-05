@@ -100,6 +100,9 @@
 #             build, not timed: per area, the bytes the write tracking found
 #             changed that no flush covered (the report's last window; the log has
 #             every window)
+#   relayeach, abrelayeach: the title told of its frame as soon as the flights
+#             ahead of its signal have landed (row 17 of the tracker), as a run of
+#             its own and as an in-run A/B
 #   gpurocheck, gpuroskip, lazycompare, lazynarrow, pagesbeside, abbeside: the
 #             memory-tracking switches of notes/TRACKING-COSTS.md, all off unless
 #             asked for. gpurocheck first: gpuroskip is only safe where it finds
@@ -233,6 +236,8 @@ gpuroskip|VICTORY_GPU_RO_SKIP=1|no|memory the title asked for as read-only to th
 lazycompare|VICTORY_LAZY_COMPARE_MB=64|no|of a card copy of 64 MiB and up (the constants heap) a submission compares only the pieces written lately, those about to be sent up and a sweep of 128 more (upstream f7cc776d, Darner LAZY_COMPARE_MB: about 2.2 GB of card reads a frame there): the card time and the compare passes line of the report; what shaders write there for the first time reaches title memory up to a sweep late
 lazynarrow|VICTORY_LAZY_COMPARE_MB=64 VICTORY_LAZY_NARROW=1|no|with lazycompare, steps wait for flights only where such a copy was written lately (upstream f7cc776d and e3985af9, Darner LAZY_NARROW: planning of steps on the card 7.4 to 1.7 ms there): flights_wait and preparing in the report, against lazycompare and base; constants that look a frame old|lazycompare
 pagesbeside|VICTORY_PAGES_BESIDE=1|no|a DirectStorage write into physical pages leaves the guards of the blocks under it and tells them as written by a bit (watch.rs pages_beside; not from another tree): protect, faults and the guards lock wait in the report, the frame line writes behind the guards (blocks told with their guards left); textures or models that stay stale after streaming in would be its fault
+relayeach|VICTORY_RELAY_EACH=1|no|the relay lands only up to and with the first signal or fence write that tells the title, so the title learns its frame is done before the flights behind it land (ImTaneax bd79bb1 via mandy; the busiest title thread waits for such a fence most of each frame): fps and frame times against base, and the report relay line (flights a landing); nothing to win where the card is the wall
+abrelayeach|VICTORY_AB=10,VICTORY_RELAY_EACH|no|inside one run, relayeach on and off every 10 s: stay 5 minutes in the world, at the boat or the street; the A/B turns lines of the report (the adoption test for a small effect)
 abbeside|VICTORY_AB=10,VICTORY_PAGES_BESIDE|no|inside one run, pagesbeside on and off every 10 s: stay 5 minutes in the world, streaming (drive or fly); the A/B turns lines of the report
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
