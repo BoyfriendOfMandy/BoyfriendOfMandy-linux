@@ -724,6 +724,7 @@ const SHORT: usize = 64;
 static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
 
 fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
+    victory_gpu::view_census::locked(victory_gpu::view_census::Lock::Shown);
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -795,6 +796,7 @@ pub(crate) fn stream_notice() -> bool {
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
 fn physical() -> Held {
+    victory_gpu::view_census::locked(victory_gpu::view_census::Lock::Physical);
     let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     HOLDING.set(true);
     Held(guard)
@@ -842,6 +844,7 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
 });
 
 fn page_table() -> RwLockReadGuard<'static, Pages> {
+    victory_gpu::view_census::locked(victory_gpu::view_census::Lock::PageTable);
     PAGES.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2126,6 +2129,8 @@ mod pool {
     impl Batch {
         /// Does ops until none is left to begin.
         fn work(&self) {
+            // (Its locks and calls count with the change's: `victory_gpu::view_census`.)
+            let _helping = victory_gpu::view_census::helping();
             loop {
                 let i = self.next.fetch_add(1, Ordering::Relaxed);
                 let Some((op, done)) = self.ops.get(i) else {
@@ -2258,12 +2263,10 @@ fn split(base: usize, len: usize) {
         return; // no placeholder there, and nothing to cut
     }
     // SAFETY: acts only on a placeholder.
-    counted(Call::Split, || unsafe {
-        VirtualFree(
-            base as *mut c_void,
-            len,
-            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        )
+    counted(Call::Split, || {
+        victory_gpu::view_census::timed(victory_gpu::view_census::Call::Split, || unsafe {
+            VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+        })
     });
 }
 
@@ -2300,18 +2303,20 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
     }
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
-        counted(Call::Map, || unsafe {
-            MapViewOfFile3(
-                slice.section.handle,
-                GetCurrentProcess(),
-                base as *const c_void,
-                (slice.index * PAGE) as u64,
-                len,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
-            )
+        counted(Call::Map, || {
+            victory_gpu::view_census::timed(victory_gpu::view_census::Call::Map, || unsafe {
+                MapViewOfFile3(
+                    slice.section.handle,
+                    GetCurrentProcess(),
+                    base as *const c_void,
+                    (slice.index * PAGE) as u64,
+                    len,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            })
         })
     };
     let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
@@ -2333,7 +2338,9 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
     }
     if !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
-        unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
+        victory_gpu::view_census::timed(victory_gpu::view_census::Call::Hide, || unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER)
+        });
         return false;
     }
     true
@@ -2347,9 +2354,9 @@ fn hide(base: usize, len: usize) -> bool {
         return wine_map::hide(base, len);
     }
     // SAFETY: a view we mapped; it becomes a placeholder again.
-    unsafe {
+    victory_gpu::view_census::timed(victory_gpu::view_census::Call::Hide, || unsafe {
         UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, MEM_PRESERVE_PLACEHOLDER) != 0
-    }
+    })
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -2358,7 +2365,10 @@ fn commit(base: usize, len: usize) -> bool {
         return true; // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let committed = victory_gpu::view_census::timed(victory_gpu::view_census::Call::Commit, || unsafe {
+        VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE)
+    });
+    if !committed.is_null() {
         return true;
     }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
@@ -2752,6 +2762,7 @@ fn unlazy(at: usize) -> bool {
     if LAZY_N.load(Ordering::Acquire) == 0 {
         return false;
     }
+    victory_gpu::view_census::locked(victory_gpu::view_census::Lock::Lazy);
     let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
     if let Some((size, _)) = &gone {
         lazy_at(at, *size, false);
@@ -2788,6 +2799,7 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // host's, take the block for not there, and leave it out of its copies
     // until the next mapping there.
     lazy_at(base, len, true);
+    victory_gpu::view_census::locked(victory_gpu::view_census::Lock::Lazy);
     match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
         // (None was there: `unmap` took it out. Counted right all the same.)
         Some((before, _)) => lazy_at(base, before, false),

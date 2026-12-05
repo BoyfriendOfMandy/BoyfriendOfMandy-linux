@@ -176,6 +176,10 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+/// What a change of the title's views costs: host calls, locks, pages shown again, waits for the guards'
+/// lock by holder and waiter (diagnostics builds count; design 4, stage 0).
+#[cfg(windows)]
+pub mod view_census;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

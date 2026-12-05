@@ -471,6 +471,7 @@ impl Direct {
     }
 
     fn show(&self, base: usize, len: usize, fd: i32, offset: u64) -> bool {
+        use victory_gpu::view_census::{Call, Lock, locked, timed};
         // SAFETY: over a range of a reservation of the title's that shows nothing (the caller
         // unmapped it): the file's pages first, then the host's books; nothing but the address
         // the title asked for is touched.
@@ -479,14 +480,19 @@ impl Direct {
             // (Counted with the views it stands for: `VICTORY_WINE_COUNT=1`'s map group. So are
             // the two calls that have the kernel note its writes. The descriptor stands for the
             // file: a section has one, [`fd_of`].)
+            // (By kind for `victory_gpu::view_census`: the map, and the tracker's own part apart.)
+            let map = || timed(Call::Map, map);
             let mapped = victory_gpu::wincount::host_map(|| match &self.track {
-                Some(tracker) => tracker.show(base, len, fd as u64, offset, map),
+                Some(tracker) => {
+                    locked(Lock::Tracker);
+                    timed(Call::Track, || tracker.show(base, len, fd as u64, offset, map))
+                }
                 None => map(),
             });
             if !mapped {
                 return false;
             }
-            if VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            if timed(Call::Commit, || VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE)).is_null() {
                 self.hide(base, len);
                 return false;
             }
@@ -495,11 +501,15 @@ impl Direct {
     }
 
     fn hide(&self, base: usize, len: usize) -> bool {
+        use victory_gpu::view_census::{Call, Lock, locked, timed};
         // SAFETY: a range of a reservation of the title's; under Wine a decommit maps fresh
         // inaccessible memory over it, whatever was there.
-        let unmap = || unsafe { VirtualFree(base as *mut c_void, len, MEM_DECOMMIT) != 0 };
+        let unmap = || timed(Call::Hide, || unsafe { VirtualFree(base as *mut c_void, len, MEM_DECOMMIT) != 0 });
         match &self.track {
-            Some(tracker) => tracker.hide(base, len, unmap),
+            Some(tracker) => {
+                locked(Lock::Tracker);
+                timed(Call::Track, || tracker.hide(base, len, unmap))
+            }
             None => unmap(),
         }
     }
@@ -547,6 +557,7 @@ static SPACES: LazyLock<Mutex<Spaces>> = LazyLock::new(Default::default);
 static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn spaces() -> std::sync::MutexGuard<'static, Spaces> {
+    victory_gpu::view_census::locked(victory_gpu::view_census::Lock::Spaces);
     SPACES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
