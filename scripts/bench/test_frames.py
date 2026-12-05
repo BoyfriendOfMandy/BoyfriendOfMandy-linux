@@ -1011,6 +1011,10 @@ class Playtest(unittest.TestCase):
             "fencewaiters": ["VICTORY_FENCE_WAITERS=1"], "abfencewaiters": ["VICTORY_AB=10,VICTORY_FENCE_WAITERS"],
             "relaywalk": ["VICTORY_RELAY_WALK=1"], "abrelaywalk": ["VICTORY_AB=10,VICTORY_RELAY_WALK"],
             "askgroupcheck": ["VICTORY_ASK_GROUP=check"],
+            "smallbatch": ["VICTORY_HOST_QUERIES_KEPT=1", "VICTORY_TARGET_VIEWS_KEPT=1", "VICTORY_STAGING_IN_RECORD=1",
+                           "VICTORY_ASK_INDEX=1", "VICTORY_SCAN_BUFFER=1", "VICTORY_RELAY_WALK=1",
+                           "VICTORY_FENCE_WAITERS=1"],
+            "auditcounts": ["VICTORY_EVENT_CHECK=1", "VICTORY_ASK_GROUP=check"],
         }
         for name, switches in fixes.items():
             self.assertEqual(runs[name], switches, name)
@@ -1175,7 +1179,7 @@ exit "${EXIT:-0}"
 
 
 class PlaySh(unittest.TestCase):
-    def run_play(self, d, expect=0, system32=(), **extra):
+    def run_play(self, d, expect=0, system32=(), exe_holds="", **extra):
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
         proton = os.path.join(d, "proton")
@@ -1183,7 +1187,7 @@ class PlaySh(unittest.TestCase):
         for tool in ("wine", "wineserver"):
             os.chmod(write(os.path.join(proton, "files", "bin"), tool, FAKE_TOOL), 0o755)
         write(proton, "version", "1 GE-Proton-test\n")
-        exe = write(d, "victory.exe", "")
+        exe = write(d, "victory.exe", exe_holds)
         game = write(d, "game.exe", "")
         prefix = os.path.join(d, "prefix")
         os.makedirs(os.path.join(prefix, "pfx"))  # made already: no Proton launcher run
@@ -1200,6 +1204,29 @@ class PlaySh(unittest.TestCase):
         self.assertEqual(done.returncode, expect, done.stderr)
         with open(calls) as f:
             return f.read().splitlines(), os.path.join(d, "vl", "logs")
+
+    def test_a_switch_the_build_does_not_know_is_warned_of(self):
+        # A switch the run turns on that the executable does not hold (a run ahead of the pull request that adds
+        # it, a diagnostics switch on a release build, an old build) did nothing: the log notes it and the report
+        # warns of it. A switch turned off and one the build holds are not named; the names VICTORY_AB turns count.
+        def head_and_report(d, **extra):
+            limit = write(d, "max_map_count", "1048576\n")
+            _, logs = self.run_play(d, exe_holds="..VICTORY_KNOWN..VICTORY_AB..", MAX_MAP_COUNT_FILE=limit, **extra)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                return head, f.read()
+
+        said = "switches this build of victory.exe does not know, so they do nothing in this run: VICTORY_ABNEW VICTORY_NEWER"
+        with tempfile.TemporaryDirectory() as d:
+            head, report = head_and_report(d, VICTORY_KNOWN="1", VICTORY_NEWER="1", VICTORY_OFF="0",
+                                           VICTORY_AB="10,VICTORY_KNOWN,VICTORY_ABNEW")
+        self.assertIn(f"# note: {said}\n", head)
+        self.assertIn(f"WARNING: {said}\n", report)
+        with tempfile.TemporaryDirectory() as d:
+            head, report = head_and_report(d, VICTORY_KNOWN="1", VICTORY_OFF="off")
+        self.assertNotIn("does not know", head)
+        self.assertNotIn("WARNING", report)
 
     def test_each_run_starts_its_own_wineserver_before_wine(self):
         # A server up from a run with other wait settings would end the title (Wine: "Server is running
