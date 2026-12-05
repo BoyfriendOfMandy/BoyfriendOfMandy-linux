@@ -463,6 +463,10 @@ struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
+        if ask_index() {
+            HELD.hold(&[(first, last)]);
+            return Asking(first, last);
+        }
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
             held = waited(0, || {
@@ -485,6 +489,10 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
+        if ask_index() {
+            HELD.let_go(&[(self.0, self.1)]);
+            return;
+        }
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
             held.swap_remove(i);
@@ -518,6 +526,10 @@ struct Askings(Vec<(usize, usize)>);
 impl Askings {
     /// `ranges`: page ranges in order, none touching another ([`merged`]).
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
+        if ask_index() {
+            HELD.hold(&ranges);
+            return Askings(ranges);
+        }
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
             held = waited(0, || {
@@ -541,6 +553,10 @@ impl Askings {
 
 impl Drop for Askings {
     fn drop(&mut self) {
+        if ask_index() {
+            HELD.let_go(&self.0);
+            return;
+        }
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         for range in &self.0 {
             if let Some(i) = held.iter().position(|r| r == range) {
@@ -573,6 +589,179 @@ fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Whether the page ranges held ([`Asking`], [`Askings`]) are kept in order
+/// ([`Held`]), and a thread that waits for some is woken only when a range
+/// that overlaps one of its own is let go (`VICTORY_ASK_INDEX=1`; off by
+/// default: [`ASKING`]'s list, looked through whole at every hold and every
+/// letting go, and every waiting thread woken at every letting go, as
+/// before). Which holds wait for which is the same either way: two that
+/// overlap go one after the other, two that do not go at once (`ask_holds`'
+/// tests).
+///
+/// Read once, never changed by `VICTORY_AB`: a hold taken one way must be
+/// let go the same way.
+///
+/// Why: the audit of 2026-12-05 (`audit-report-final.md` section 5 item 14,
+/// `watch.rs:459-495`) found the ranges held in a list searched from end to
+/// end under one mutex, and every letting go waking every waiting thread to
+/// look again. Size: waits for the ranges held were 41 to 78 a frame and
+/// 1.47 to 2.25 ms a frame of all threads (M, session J's "lock waits per
+/// frame"). Part of that is the rule itself, a thread waiting for one that
+/// asks about the same pages, which stays. How much is the search and the
+/// threads woken for nothing is not measured (A); the same column with the
+/// switch on and off says.
+fn ask_index() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_INDEX").is_some_and(|v| v == "1"))
+}
+
+/// The page ranges held with [`ask_index`], in [`ASKING`]'s stead.
+static HELD: Held = Held::new();
+
+/// Page ranges `(first, last)` held by the threads asking about them, as
+/// [`ASKING`] holds them, and the threads waiting for some: a hold waits
+/// while any of its ranges overlaps one held (`a < last && first < b`, as
+/// [`ASKING`]'s list is looked through), then takes all of its ranges at
+/// once.
+struct Held(Mutex<HeldBooks>);
+
+struct HeldBooks {
+    /// The ranges held that begin at or before they end and overlap no
+    /// other here, by (first, last), and how many times each is held. In
+    /// that order their ends never go down (two such ranges that do not
+    /// overlap: the one that begins first ends first, or at the same page;
+    /// one that begins and ends at a page goes before one that begins
+    /// there), so the last of those that begin before a page ends latest of
+    /// them ([`HeldBooks::overlaps`]).
+    ordered: BTreeMap<(usize, usize), usize>,
+    /// Any others held (a range that ends before it begins, or one that
+    /// overlaps another of the same hold), looked through whole as
+    /// [`ASKING`]'s list is. None in practice: the callers' ranges are
+    /// [`merged`], or one.
+    odd: Vec<(usize, usize)>,
+    /// The threads waiting.
+    waiting: Vec<Waiting>,
+    /// The number of the next thread to wait.
+    next: u64,
+    /// The waiting threads woken, for the tests.
+    #[cfg(test)]
+    woken: std::sync::atomic::AtomicUsize,
+}
+
+/// A thread waiting for page ranges ([`Held::hold`]).
+struct Waiting {
+    number: u64,
+    ranges: Vec<(usize, usize)>,
+    /// Whether `ranges` are in order, each beginning at or before it ends
+    /// and at or after the one before ends, so that [`overlaps`] can search
+    /// them. If not, every letting go wakes the thread.
+    in_order: bool,
+    /// Its own: a letting go wakes only the threads it may let go ahead.
+    wake: std::sync::Arc<Condvar>,
+}
+
+impl Held {
+    const fn new() -> Held {
+        Held(Mutex::new(HeldBooks {
+            ordered: BTreeMap::new(),
+            odd: Vec::new(),
+            waiting: Vec::new(),
+            next: 0,
+            #[cfg(test)]
+            woken: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+
+    fn books(&self) -> std::sync::MutexGuard<'_, HeldBooks> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds `ranges`, all of them together, once none overlaps a range
+    /// held: until then the thread waits, and is woken only by the letting
+    /// go of a range that overlaps one of `ranges`.
+    fn hold(&self, ranges: &[(usize, usize)]) {
+        let mut books = self.books();
+        if books.blocks(ranges) {
+            books = waited(0, || {
+                let mut books = books;
+                let wake = std::sync::Arc::new(Condvar::new());
+                let number = books.next;
+                books.next += 1;
+                let in_order = ranges.iter().all(|r| r.0 <= r.1) && ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+                books.waiting.push(Waiting { number, ranges: ranges.to_vec(), in_order, wake: wake.clone() });
+                while books.blocks(ranges) {
+                    books = wake.wait(books).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(i) = books.waiting.iter().position(|w| w.number == number) {
+                    books.waiting.swap_remove(i);
+                }
+                books
+            });
+        }
+        for &(first, last) in ranges {
+            books.insert(first, last);
+        }
+    }
+
+    /// Lets go of `ranges`, which a [`Held::hold`] took, and wakes the
+    /// threads waiting for a range that overlaps one of them.
+    fn let_go(&self, ranges: &[(usize, usize)]) {
+        let mut books = self.books();
+        for &(first, last) in ranges {
+            books.remove(first, last);
+        }
+        for waiting in &books.waiting {
+            if !waiting.in_order || ranges.iter().any(|&(a, b)| overlaps(&waiting.ranges, a, b)) {
+                waiting.wake.notify_one();
+                #[cfg(test)]
+                books.woken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl HeldBooks {
+    /// Whether `[first, last)` overlaps a range held: one `(a, b)` with
+    /// `a < last && first < b`.
+    fn overlaps(&self, first: usize, last: usize) -> bool {
+        self.overlaps_ordered(first, last) || self.odd.iter().any(|&(a, b)| a < last && first < b)
+    }
+
+    /// [`HeldBooks::overlaps`] of the ranges in order alone: of those that
+    /// begin before `last`, the last ends latest; it overlaps if it ends
+    /// after `first`.
+    fn overlaps_ordered(&self, first: usize, last: usize) -> bool {
+        self.ordered.range(..(last, 0)).next_back().is_some_and(|(&(_, end), _)| first < end)
+    }
+
+    /// Whether any of `ranges` overlaps a range held.
+    fn blocks(&self, ranges: &[(usize, usize)]) -> bool {
+        ranges.iter().any(|&(first, last)| self.overlaps(first, last))
+    }
+
+    /// `[first, last)` is held once more.
+    fn insert(&mut self, first: usize, last: usize) {
+        if first <= last && !self.overlaps_ordered(first, last) {
+            *self.ordered.entry((first, last)).or_default() += 1;
+        } else {
+            self.odd.push((first, last));
+        }
+    }
+
+    /// `[first, last)` is held once less, if it is held.
+    fn remove(&mut self, first: usize, last: usize) {
+        if let Some(i) = self.odd.iter().position(|&r| r == (first, last)) {
+            self.odd.swap_remove(i);
+        } else if let std::collections::btree_map::Entry::Occupied(mut held) = self.ordered.entry((first, last)) {
+            if *held.get() > 1 {
+                *held.get_mut() -= 1;
+            } else {
+                held.remove();
+            }
+        }
+    }
 }
 
 /// The host kernel's own tracking of writes to the title's views, in the
@@ -9190,7 +9379,7 @@ mod many_askers_tests {
 
 #[cfg(test)]
 mod ask_holds {
-    use super::{Askings, merged, overlaps};
+    use super::{Askings, Held, merged, overlaps};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Duration;
 
@@ -9234,6 +9423,291 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    /// Whether `ranges` wait, by [`super::ASKING`]'s list `held` as
+    /// `Asking::hold` (`one`) and `Askings::hold` look through it.
+    fn list_blocks(held: &[(usize, usize)], ranges: &[(usize, usize)], one: bool) -> bool {
+        if one {
+            let (first, last) = ranges[0];
+            held.iter().any(|&(a, b)| a < last && first < b)
+        } else {
+            held.iter().any(|&(a, b)| overlaps(ranges, a, b))
+        }
+    }
+
+    /// Random holds of one range (empty ones, ones that end before they
+    /// begin, and all memory among them) and of several ([`merged`], as the
+    /// callers make them), and random lettings go: whether a hold waits is
+    /// what [`super::ASKING`]'s list says, every time, and so is every
+    /// range asked about between them.
+    #[test]
+    fn held_ranges_answer_as_the_list_did() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rng = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut waits, mut goes, mut odd) = (0, 0, 0);
+        for _ in 0..200 {
+            let held = Held::new();
+            let mut books = held.books();
+            let mut list: Vec<(usize, usize)> = Vec::new();
+            let mut holds: Vec<Vec<(usize, usize)>> = Vec::new();
+            for step in 0..300 {
+                match rng(10) {
+                    0..=4 => {
+                        let one = rng(2) == 0;
+                        let ranges = if one {
+                            match rng(20) {
+                                0 => vec![(0, usize::MAX)],
+                                1 => vec![(rng(40), rng(40))],
+                                2 => {
+                                    let at = rng(40);
+                                    vec![(at, at)]
+                                }
+                                _ => {
+                                    let first = rng(40);
+                                    vec![(first, first + 1 + rng(6))]
+                                }
+                            }
+                        } else {
+                            let n = 1 + rng(5);
+                            merged((0..n).map(|_| (rng(40), rng(40) + rng(8))).collect())
+                        };
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        let blocked = list_blocks(&list, &ranges, one);
+                        assert_eq!(books.blocks(&ranges), blocked, "step {step}: {ranges:?} against {list:?}");
+                        if blocked {
+                            waits += 1;
+                        } else {
+                            goes += 1;
+                            list.extend_from_slice(&ranges);
+                            for &(first, last) in &ranges {
+                                books.insert(first, last);
+                            }
+                            holds.push(ranges);
+                        }
+                    }
+                    5..=7 if !holds.is_empty() => {
+                        let ranges = holds.swap_remove(rng(holds.len()));
+                        for range in &ranges {
+                            if let Some(i) = list.iter().position(|r| r == range) {
+                                list.swap_remove(i);
+                            }
+                            books.remove(range.0, range.1);
+                        }
+                    }
+                    _ => {
+                        for _ in 0..20 {
+                            let (first, last) = (rng(50), rng(50));
+                            assert_eq!(books.overlaps(first, last), list_blocks(&list, &[(first, last)], true), "{first} {last} against {list:?}");
+                        }
+                    }
+                }
+                odd += books.odd.len();
+                let mut kept: Vec<(usize, usize)> = books.odd.clone();
+                kept.extend(books.ordered.iter().flat_map(|(&range, &n)| std::iter::repeat_n(range, n)));
+                kept.sort_unstable();
+                let mut was = list.clone();
+                was.sort_unstable();
+                assert_eq!(kept, was, "step {step}: the same ranges held");
+            }
+        }
+        assert!(waits > 1000 && goes > 1000 && odd > 100, "{waits} waited, {goes} went, {odd} odd");
+    }
+
+    /// Waits until `done`, five seconds at most.
+    fn until(done: impl Fn() -> bool) {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(5), "waited five seconds");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// As `an_asking_waits_only_for_the_pages_it_asks_about`, with the
+    /// ranges kept in order (`VICTORY_ASK_INDEX=1`): two holds that overlap
+    /// go one after the other, two that do not go at once.
+    #[test]
+    fn held_ranges_wait_only_for_the_pages_they_ask_about() {
+        let held = Held::new();
+        held.hold(&[(0, 4), (10, 12)]);
+        // Other pages: at once.
+        held.hold(&[(4, 10), (12, 20)]);
+        held.let_go(&[(4, 10), (12, 20)]);
+        held.hold(&[(5, 6)]);
+        held.let_go(&[(5, 6)]);
+        // One page in common: not before the first lets go.
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                held.hold(&[(6, 8), (11, 13)]);
+                done.store(true, SeqCst);
+                held.let_go(&[(6, 8), (11, 13)]);
+            });
+            until(|| held.books().waiting.len() == 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!done.load(SeqCst), "a hold of a held page went ahead");
+            held.let_go(&[(0, 4), (10, 12)]);
+        });
+        assert!(done.load(SeqCst));
+        // And all of them are let go.
+        let books = held.books();
+        assert!(books.ordered.is_empty() && books.odd.is_empty() && books.waiting.is_empty());
+    }
+
+    /// A letting go wakes the threads waiting for a range that overlaps
+    /// one it lets go, and no other; a thread that overlaps two holds goes
+    /// when both are let go.
+    #[test]
+    fn a_letting_go_wakes_only_the_threads_it_may_let_go_ahead() {
+        let held = Held::new();
+        let woken = || held.books().woken.load(SeqCst);
+        held.hold(&[(0, 10)]);
+        held.hold(&[(20, 30)]);
+        let (first, second, both) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                held.hold(&[(5, 6)]);
+                first.store(true, SeqCst);
+            });
+            s.spawn(|| {
+                held.hold(&[(25, 26)]);
+                second.store(true, SeqCst);
+                held.let_go(&[(25, 26)]);
+            });
+            until(|| held.books().waiting.len() == 2);
+            // Pages no one waits for: no one woken.
+            held.hold(&[(40, 50)]);
+            held.let_go(&[(40, 50)]);
+            assert_eq!(woken(), 0);
+            // The second thread's: it alone.
+            held.let_go(&[(20, 30)]);
+            until(|| second.load(SeqCst));
+            until(|| held.books().ordered.keys().all(|&range| range != (25, 26)));
+            assert_eq!(woken(), 1, "the first thread was not woken");
+            assert!(!first.load(SeqCst));
+            // Waiting for two holds: on at the second letting go only.
+            s.spawn(|| {
+                held.hold(&[(8, 22)]);
+                both.store(true, SeqCst);
+                held.let_go(&[(8, 22)]);
+            });
+            held.hold(&[(20, 30)]);
+            until(|| held.books().waiting.len() == 2);
+            held.let_go(&[(0, 10)]);
+            until(|| first.load(SeqCst));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!both.load(SeqCst), "went while one of its pages was held");
+            held.let_go(&[(5, 6)]);
+            held.let_go(&[(20, 30)]);
+        });
+        assert!(both.load(SeqCst));
+        let books = held.books();
+        assert!(books.ordered.is_empty() && books.odd.is_empty() && books.waiting.is_empty());
+    }
+
+    /// Every way a range let go can overlap one a thread waits for wakes
+    /// that thread: inside it, over its start, over its end, around it, one
+    /// of several on either side, all memory, a range that begins and ends
+    /// at one page inside it, and ranges out of order (woken by any letting
+    /// go).
+    #[test]
+    fn every_overlap_wakes_the_waiting_thread() {
+        let shapes: [(&[(usize, usize)], &[(usize, usize)]); 10] = [
+            (&[(3, 7)], &[(5, 6)]),
+            (&[(3, 7)], &[(1, 4)]),
+            (&[(3, 7)], &[(6, 9)]),
+            (&[(3, 7)], &[(0, 10)]),
+            (&[(1, 2), (5, 9)], &[(7, 8)]),
+            (&[(5, 9)], &[(0, 1), (4, 6), (12, 13)]),
+            (&[(1, 2), (5, 9), (20, 21)], &[(0, 1), (8, 12), (30, 31)]),
+            (&[(0, usize::MAX)], &[(9, 11)]),
+            (&[(4, 4)], &[(3, 5)]),
+            (&[(1, 2)], &[(5, 6), (1, 3)]),
+        ];
+        for (k, (holding, waiting)) in shapes.into_iter().enumerate() {
+            let held = Held::new();
+            held.hold(holding);
+            let done = AtomicBool::new(false);
+            let woken = std::thread::scope(|s| {
+                s.spawn(|| {
+                    held.hold(waiting);
+                    done.store(true, SeqCst);
+                    held.let_go(waiting);
+                });
+                until(|| held.books().waiting.len() == 1);
+                held.let_go(holding);
+                let began = std::time::Instant::now();
+                while !done.load(SeqCst) && began.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let woken = done.load(SeqCst);
+                // (Not woken: woken here, so that the test ends and says so.)
+                for thread in &held.books().waiting {
+                    thread.wake.notify_one();
+                }
+                woken
+            });
+            assert!(woken, "shape {k}: holding {holding:?}, waiting for {waiting:?}");
+        }
+    }
+
+    /// Eight threads hold random ranges of 64 pages, one or several at a
+    /// time, thousands of times: no page is ever held by two at once, and
+    /// every thread that waits is woken in the end (a thread left asleep
+    /// would hold up the test for good).
+    #[test]
+    fn held_ranges_never_overlap_and_no_waiting_thread_is_forgotten() {
+        use std::sync::atomic::AtomicUsize;
+        const PAGES: usize = 64;
+        let held = Held::new();
+        let pages: [AtomicUsize; PAGES] = std::array::from_fn(|_| AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for t in 0..8_u64 {
+                let (held, pages) = (&held, &pages);
+                s.spawn(move || {
+                    let mut seed = t * 7919 + 1;
+                    let mut next = |n: usize| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) as usize % n
+                    };
+                    for _ in 0..3000 {
+                        let ranges = if next(2) == 0 {
+                            let first = next(PAGES);
+                            vec![(first, (first + 1 + next(8)).min(PAGES))]
+                        } else {
+                            merged((0..1 + next(3)).map(|_| {
+                                let first = next(PAGES);
+                                (first, (first + 1 + next(6)).min(PAGES))
+                            }).collect())
+                        };
+                        held.hold(&ranges);
+                        for &(first, last) in &ranges {
+                            for page in &pages[first..last] {
+                                assert_eq!(page.fetch_add(1, SeqCst), 0, "a page held twice: {ranges:?}");
+                            }
+                        }
+                        // (Held a while, so that the others meet it.)
+                        std::thread::yield_now();
+                        for &(first, last) in &ranges {
+                            for page in &pages[first..last] {
+                                page.fetch_sub(1, SeqCst);
+                            }
+                        }
+                        held.let_go(&ranges);
+                    }
+                });
+            }
+        });
+        let books = held.books();
+        assert!(books.ordered.is_empty() && books.odd.is_empty() && books.waiting.is_empty());
+        assert!(books.woken.load(SeqCst) > 0, "no thread waited");
     }
 
     /// A wait for one of these locks goes into the frame log's counts with
