@@ -711,14 +711,15 @@ pub(crate) static CAST_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// is said once, with what the host allows of format casts.
 /// shortcut: instrumentation for the posterised colours on NVIDIA
 /// (2026-11-26); typeless host textures and the same format pass silently.
+/// Whether it was counted in [`CAST_VIEWS`].
 #[cfg(windows)]
-pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) {
+pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) -> bool {
     if view == 0 || view == own || target_format(view) == own {
-        return;
+        return false;
     }
     let typeless = family(own) == own && family(own + 1) == own;
     if typeless {
-        return;
+        return false;
     }
     CAST_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<std::collections::BTreeSet<(&'static str, u32, u32)>> =
@@ -737,6 +738,7 @@ pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) {
             "a view in another format than its typed host texture"
         );
     }
+    true
 }
 
 /// Whether the host may view a typed texture in another format of its
@@ -1351,6 +1353,11 @@ pub(crate) struct HostTexture {
     /// (`crate::texture::alias_cast`): R9G9B9E5 views placed in the title
     /// texture's memory read it in place ([`cast_alias_of`]).
     pub(crate) castable_r9g9b9e5: bool,
+    /// With `VICTORY_TARGET_VIEWS_KEPT=1`, the render target and depth
+    /// views made of it, kept for later commands
+    /// (`crate::host::target_views_kept`); their slots go back when it
+    /// goes.
+    pub(crate) target_views: crate::host::KeptViews,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -3934,7 +3941,14 @@ impl HostTexture {
             flags,
             aliased_rt: false,
             castable_r9g9b9e5: false,
+            target_views: Default::default(),
         }
+    }
+
+    /// A host copy of `texture` in `state`, as one made for a title texture.
+    #[cfg(test)]
+    pub(crate) fn of_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        HostTexture::new(texture, state)
     }
 
     /// A physical-page aliased transient render target/depth/UAV texture
@@ -3961,6 +3975,7 @@ impl HostTexture {
             flags,
             aliased_rt: true,
             castable_r9g9b9e5: false,
+            target_views: Default::default(),
         }
     }
 
@@ -3988,6 +4003,7 @@ impl HostTexture {
             flags,
             aliased_rt: false,
             castable_r9g9b9e5: false,
+            target_views: Default::default(),
         }
     }
 }
@@ -4031,6 +4047,13 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_copy_borrowed(this).map(|host| &host.texture)
+}
+
+/// The host copy [`host_resource`] is the texture of, borrowed as long as
+/// that is (made here if need be).
+#[cfg(windows)]
+pub(crate) fn host_copy_borrowed<'a>(this: This) -> Option<&'a HostTexture> {
     if this.is_null() {
         return None;
     }
@@ -4040,7 +4063,7 @@ pub(crate) fn host_resource<'a>(
     // `let_go_idle` takes it: only from a texture the title fills, that no
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(unsafe { &*std::sync::Arc::as_ptr(&host) })
 }
 
 /// Whether `this` is a valid title resource created by this runtime.

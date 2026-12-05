@@ -1536,12 +1536,13 @@ extern "system" fn clear_rtv(
         };
         #[cfg(feature = "diagnostics")]
         crate::re_frame::command(list, victory_re::CommandKind::Clear);
-        let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+        let (Some(hosted), Some(host)) = (
+            crate::resource::host_copy_borrowed(record.resource),
             crate::host::host(),
         ) else {
             return;
         };
+        let texture = &hosted.texture;
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
@@ -1551,8 +1552,9 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
+        let rtv = host.target_rtv(Some(hosted), record.desc().as_ref());
+        // SAFETY: an open list, a view of a live texture (made now, or kept
+        // beside it).
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
@@ -1589,8 +1591,8 @@ extern "system" fn clear_dsv(
         };
         #[cfg(feature = "diagnostics")]
         crate::re_frame::command(list, victory_re::CommandKind::Clear);
-        let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+        let (Some(hosted), Some(host)) = (
+            crate::resource::host_copy_borrowed(record.resource),
             crate::host::host(),
         ) else {
             return;
@@ -1607,8 +1609,9 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
+        let dsv = host.target_dsv(hosted, record.depth_desc().as_ref());
+        // SAFETY: an open list, a view of a live texture (made now, or kept
+        // beside it).
         unsafe {
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)

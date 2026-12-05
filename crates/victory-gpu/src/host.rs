@@ -67,6 +67,104 @@ pub(crate) fn host_queries_kept() -> bool {
     crate::asked_for!("VICTORY_HOST_QUERIES_KEPT")
 }
 
+/// Whether render target and depth views are kept beside their host
+/// textures, by kind and description, and used again
+/// (`VICTORY_TARGET_VIEWS_KEPT=1`; off by default; `VICTORY_AB` can name
+/// it): [`Host::target_rtv`], [`Host::target_dsv`].
+///
+/// Without it every target change and every clear makes its views afresh
+/// in the ring ([`Host::rtv`], [`Host::dsv`]): for each, a shared counter
+/// all list threads write, `GetDesc` of the texture, the heap's first
+/// handle asked, and `CreateRenderTargetView` or `CreateDepthStencilView`
+/// (`host.rs:9323-9360`, from `draw.rs` `set_targets` and `list.rs`
+/// `clear_rtv`, `clear_dsv`: `list.rs:1515-1561`). The audit's final
+/// report, section 5 item 3, part of section 4.6: the `list` threads spend
+/// 172.7 / 289.8 ms a frame (M). Setting the same targets again is already
+/// skipped (`VICTORY_BIND_CACHE`), so what is left is a change of targets
+/// and a clear, some hundreds to a few thousand a frame (A), each a few
+/// hundred nanoseconds of calls (A): under a millisecond of the list
+/// threads' time in all (D from those).
+///
+/// With it the first view of a texture with a description is made in a
+/// slot of ours ([`KEPT_BLOCK`] made at a time, up to [`KEPT_BLOCKS`]
+/// blocks of each kind) and kept in the texture's host copy
+/// ([`KeptViews`]); a later one is that slot, under the copy's own lock.
+/// A view is the same for the same texture and description, and a target
+/// or depth view is read when a command is recorded, so a slot serves
+/// every list. When the host copy goes (the title released it, or it was
+/// let go), its slots go back with it: a texture made later in the same
+/// place has a host copy of its own and makes its own views. A typed null
+/// view, a texture with [`KEPT_PER_TEXTURE`] views already, and any view
+/// once no slot is left are made in the ring as before.
+pub(crate) fn target_views_kept() -> bool {
+    crate::asked_for!("VICTORY_TARGET_VIEWS_KEPT")
+}
+
+/// Slots of a heap of ours for kept target or depth views
+/// ([`target_views_kept`]) made at a time.
+const KEPT_BLOCK: u32 = 4096;
+
+/// The most blocks of [`KEPT_BLOCK`] slots of each kind: 65,536 views,
+/// about 5 MB of the driver's descriptors.
+const KEPT_BLOCKS: usize = 16;
+
+/// The most views kept of one texture: its levels, slices and formats
+/// together (a texture with more makes the rest in the ring).
+const KEPT_PER_TEXTURE: usize = 64;
+
+/// The heaps of ours for kept views of one kind ([`target_views_kept`]),
+/// and the slots in them no texture holds.
+#[derive(Default)]
+struct KeptSlots {
+    heaps: Vec<ID3D12DescriptorHeap>,
+    free: Vec<usize>,
+}
+
+/// The render target and depth views kept of a host texture
+/// ([`target_views_kept`]), each in a slot of ours it holds until it goes.
+#[derive(Default)]
+pub(crate) struct KeptViews(Mutex<Vec<KeptView>>);
+
+/// A view kept of a host texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptView {
+    /// A depth view; else a render target view.
+    depth: bool,
+    /// The words of its description (none: of the texture's own format and
+    /// shape).
+    desc: Option<[u32; 6]>,
+    /// The slot it is in.
+    at: usize,
+    /// Whether making it counted a view in another format than the
+    /// texture's (`crate::resource::note_cast`): each use counts it again,
+    /// as each view made in the ring does.
+    cast: bool,
+}
+
+impl Drop for KeptViews {
+    fn drop(&mut self) {
+        let views = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        if views.is_empty() {
+            return;
+        }
+        if let Some(host) = host() {
+            for depth in [false, true] {
+                let mut kept = host.kept[usize::from(depth)].lock().unwrap_or_else(|e| e.into_inner());
+                kept.free.extend(views.iter().filter(|v| v.depth == depth).map(|v| v.at));
+            }
+        }
+    }
+}
+
+/// The words of a host target or depth view description (24 bytes either):
+/// what a kept view is found by.
+fn view_words<T>(desc: Option<&T>) -> Option<[u32; 6]> {
+    const { assert!(size_of::<T>() == size_of::<[u32; 6]>()) };
+    // SAFETY: a description of 24 bytes, all of them written (the records'
+    // descriptions are made from six words, `RtvRecord::host_desc`).
+    desc.map(|d| unsafe { std::ptr::from_ref(d).cast::<[u32; 6]>().read_unaligned() })
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -92,6 +190,9 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Slots for render target and depth views kept beside their textures
+    /// ([`target_views_kept`]).
+    kept: [Mutex<KeptSlots>; 2],
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1433,6 +1534,7 @@ fn create() -> anyhow::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            kept: Default::default(),
         })
     }
 }
@@ -1501,6 +1603,195 @@ mod tests {
         // Kept: borrowed from the list, not asked again.
         assert!(matches!(list.list1_as(true), Some(std::borrow::Cow::Borrowed(_)) | None));
         assert!(matches!(list.list6_as(true), Some(std::borrow::Cow::Borrowed(_)) | None));
+    }
+
+    /// A 4x4 texture of `format` with `slices` slices, made a render target
+    /// (or a depth texture: `depth`) in that state, as a host copy.
+    fn target(host: &Host, format: i32, slices: u16, depth: bool) -> crate::resource::HostTexture {
+        let (flags, state) = if depth {
+            (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+        } else {
+            (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: slices,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+        crate::resource::HostTexture::of_test(made.unwrap(), state.0 as u32)
+    }
+
+    /// Taken by the tests of kept target views: the free slots are the
+    /// process's, and these tests count them.
+    static KEPT_VIEWS_TESTS: Mutex<()> = Mutex::new(());
+
+    /// A render target view description from its six words.
+    fn rtv_desc(words: [u32; 6]) -> D3D12_RENDER_TARGET_VIEW_DESC {
+        // SAFETY: the description is these 24 bytes.
+        unsafe { std::mem::transmute(words) }
+    }
+
+    /// `VICTORY_TARGET_VIEWS_KEPT` (`super::target_views_kept`): one view
+    /// kept per texture, kind and description, used again; a typed null
+    /// view, a view past the most of one texture, and views not kept are
+    /// fresh each time; a texture's slots go back when it goes, and a
+    /// texture made later has its own views in them.
+    #[test]
+    fn kept_target_views_are_one_per_texture_and_description_and_go_back_with_it() {
+        let Some(host) = super::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        let _one = KEPT_VIEWS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const UNORM: i32 = 28;
+        let (a, b) = (target(host, UNORM, 1, false), target(host, UNORM, 1, false));
+        let depth = target(host, 40, 1, true);
+        let typed = rtv_desc([UNORM as u32, 4, 0, 0, 0, 0]);
+        let rtv = |t: Option<&crate::resource::HostTexture>, d: Option<&D3D12_RENDER_TARGET_VIEW_DESC>, kept| {
+            host.target_rtv_as(t, d, kept).ptr
+        };
+        let a_own = rtv(Some(&a), None, true);
+        let a_typed = rtv(Some(&a), Some(&typed), true);
+        let b_own = rtv(Some(&b), None, true);
+        let depth_own = host.target_dsv_as(&depth, None, true).ptr;
+        assert_eq!(rtv(Some(&a), None, true), a_own, "the same view again");
+        assert_eq!(rtv(Some(&a), Some(&typed), true), a_typed);
+        assert_eq!(rtv(Some(&b), None, true), b_own);
+        assert_eq!(host.target_dsv_as(&depth, None, true).ptr, depth_own);
+        let mut all = vec![a_own, a_typed, b_own];
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 3, "one slot per texture and description");
+        // Not kept: fresh in the ring each time.
+        assert_ne!(rtv(Some(&a), None, false), rtv(Some(&a), None, false));
+        assert_ne!(rtv(None, Some(&typed), true), rtv(None, Some(&typed), true), "a typed null view is not kept");
+        // The most of one texture: past them, fresh each time.
+        let slices = target(host, UNORM, KEPT_PER_TEXTURE as u16 + 1, false);
+        let slice = |i: u32| rtv_desc([UNORM as u32, 5, 0, i, 1, 0]);
+        let kept: Vec<usize> = (0..KEPT_PER_TEXTURE as u32).map(|i| rtv(Some(&slices), Some(&slice(i)), true)).collect();
+        for (i, &at) in kept.iter().enumerate() {
+            assert_eq!(rtv(Some(&slices), Some(&slice(i as u32)), true), at);
+        }
+        let past = slice(KEPT_PER_TEXTURE as u32);
+        assert_ne!(rtv(Some(&slices), Some(&past), true), rtv(Some(&slices), Some(&past), true));
+        // A texture that goes gives its slots back; the next one made takes
+        // them and has its own views there.
+        let (_, free) = host.kept_slots(false);
+        drop(a);
+        let (_, free_after) = host.kept_slots(false);
+        assert_eq!(free_after, free + 2, "both of its views' slots");
+        let c = target(host, UNORM, 1, false);
+        let c_own = rtv(Some(&c), None, true);
+        assert!([a_own, a_typed].contains(&c_own), "a slot the gone texture had");
+        assert_eq!(rtv(Some(&c), None, true), c_own);
+        assert_eq!(rtv(Some(&b), None, true), b_own, "the other texture's view is as it was");
+        let (_, free_depth) = host.kept_slots(true);
+        drop(depth);
+        assert_eq!(host.kept_slots(true).1, free_depth + 1);
+    }
+
+    /// Clears through kept views write what clears through fresh views
+    /// write, of the textures named, also in a slot a texture that went had
+    /// (the bytes read back, texture by texture).
+    #[test]
+    fn kept_target_views_clear_what_fresh_ones_clear() {
+        let Some(host) = super::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        let _one = KEPT_VIEWS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const UNORM: i32 = 28;
+        let typed = rtv_desc([UNORM as u32, 4, 0, 0, 0, 0]);
+        // Each texture cleared to its colour, through a kept view or a
+        // fresh one, then read back: its 4 rows of 16 bytes.
+        let cleared = |textures: &[(&crate::resource::HostTexture, [f32; 4], bool)]| -> Vec<Vec<u8>> {
+            let readback = host.read_back_buffer(1024 * textures.len() as u64).unwrap();
+            let list = host.new_list().unwrap();
+            for (i, &(texture, colour, kept)) in textures.iter().enumerate() {
+                let desc = if i % 2 == 0 { None } else { Some(&typed) };
+                let at = host.target_rtv_as(Some(texture), desc, kept);
+                let rows = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(&readback) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 1024 * i as u64,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(UNORM),
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let whole = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(&texture.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                // SAFETY: an open list, live textures and views.
+                unsafe {
+                    list.list.ClearRenderTargetView(at, &colour, None);
+                    list.list.ResourceBarrier(&[transition(
+                        &texture.texture,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.list.CopyTextureRegion(&rows, 0, 0, 0, &whole, None);
+                    list.list.ResourceBarrier(&[transition(
+                        &texture.texture,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                }
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the list has run (execute waits); the buffer holds a
+            // kilobyte per texture.
+            let read = unsafe {
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                std::slice::from_raw_parts(mapped.cast::<u8>(), 1024 * textures.len()).to_vec()
+            };
+            // SAFETY: the CPU has finished reading.
+            unsafe { readback.Unmap(0, Some(&D3D12_RANGE::default())) };
+            (0..textures.len())
+                .map(|i| (0..4).flat_map(|row| read[1024 * i + 256 * row..][..16].to_vec()).collect())
+                .collect()
+        };
+        let (red, green, blue) = ([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        let textures: Vec<_> = (0..4).map(|_| target(host, UNORM, 1, false)).collect();
+        let kept = cleared(&[(&textures[0], red, true), (&textures[1], green, true)]);
+        let fresh = cleared(&[(&textures[2], red, false), (&textures[3], green, false)]);
+        assert_eq!(kept, fresh);
+        assert_eq!(kept[0][..4], [255, 0, 0, 255]);
+        assert_ne!(kept[0], kept[1]);
+        // The first texture goes; one made after it takes its slot, and a
+        // clear through it reaches the new texture, not the other.
+        let mut textures = textures.into_iter();
+        let (gone, other) = (textures.next().unwrap(), textures.next().unwrap());
+        drop(gone);
+        let new = target(host, UNORM, 1, false);
+        let reference = target(host, UNORM, 1, false);
+        let after = cleared(&[(&new, blue, true), (&other, green, true)]);
+        let fresh = cleared(&[(&reference, blue, false), (&other, green, false)]);
+        assert_eq!(after, fresh);
+        assert_eq!(after[0][..4], [0, 0, 255, 255]);
     }
 
     /// A failed call waits a second; a success clears the wait.
@@ -9408,6 +9699,150 @@ impl Host {
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+
+    /// A render target view of host copy `texture` (none: a typed null
+    /// view) as `desc` says, for a command recorded now: with
+    /// [`target_views_kept`] the one kept beside the texture, made and kept
+    /// the first time; else, or where none is kept, a fresh one in the ring
+    /// ([`Host::rtv`]).
+    pub(crate) fn target_rtv(
+        &self,
+        texture: Option<&crate::resource::HostTexture>,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.target_rtv_as(texture, desc, target_views_kept())
+    }
+
+    /// [`Host::target_rtv`], kept (`kept`) or not.
+    fn target_rtv_as(
+        &self,
+        texture: Option<&crate::resource::HostTexture>,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+        kept: bool,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if let Some(t) = texture
+            && kept
+            && let Some(at) = self.kept_view(t, false, view_words(desc), |at| {
+                let cast = desc.is_some_and(|d| {
+                    // SAFETY: a live resource.
+                    let own = unsafe { t.texture.GetDesc() }.Format.0 as u32;
+                    crate::resource::note_cast("render target", own, d.Format.0 as u32)
+                });
+                // SAFETY: a slot of our heap and a live resource.
+                unsafe { self.device.CreateRenderTargetView(&t.texture, desc.map(|d| d as *const _), at) };
+                cast
+            })
+        {
+            return at;
+        }
+        self.rtv(texture.map(|t| &t.texture), desc)
+    }
+
+    /// A depth view of host copy `texture` as `desc` says, for a command
+    /// recorded now: kept as [`Host::target_rtv`]'s, else fresh in the ring
+    /// ([`Host::dsv`]).
+    pub(crate) fn target_dsv(
+        &self,
+        texture: &crate::resource::HostTexture,
+        desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.target_dsv_as(texture, desc, target_views_kept())
+    }
+
+    /// [`Host::target_dsv`], kept (`kept`) or not.
+    fn target_dsv_as(
+        &self,
+        texture: &crate::resource::HostTexture,
+        desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        kept: bool,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if kept
+            && let Some(at) = self.kept_view(texture, true, view_words(desc), |at| {
+                // SAFETY: a slot of our heap and a live resource.
+                unsafe { self.device.CreateDepthStencilView(&texture.texture, desc.map(|d| d as *const _), at) };
+                false
+            })
+        {
+            return at;
+        }
+        self.dsv(&texture.texture, desc)
+    }
+
+    /// The view of `texture` kept as a depth view (`depth`) or not with the
+    /// description words `desc`; one made in a free slot of ours (`make`
+    /// writes it there and says whether it counted a cast view) if none is
+    /// kept yet. `None`: the texture has [`KEPT_PER_TEXTURE`] views kept,
+    /// or no slot is left.
+    fn kept_view(
+        &self,
+        texture: &crate::resource::HostTexture,
+        depth: bool,
+        desc: Option<[u32; 6]>,
+        make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let mut views = texture.target_views.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(view) = views.iter().find(|v| v.depth == depth && v.desc == desc) {
+            if view.cast {
+                crate::resource::CAST_VIEWS.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.at });
+        }
+        if views.len() >= KEPT_PER_TEXTURE {
+            return None;
+        }
+        let at = self.kept_slot(depth)?;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at };
+        // (Made before it is kept, under the texture's lock: no other
+        // thread finds the slot before the view is in it.)
+        let cast = make(handle);
+        views.push(KeptView { depth, desc, at, cast });
+        Some(handle)
+    }
+
+    /// A slot of ours no texture holds, for a kept depth view (`depth`) or
+    /// render target view: a block of [`KEPT_BLOCK`] made when none is
+    /// free, up to [`KEPT_BLOCKS`].
+    fn kept_slot(&self, depth: bool) -> Option<usize> {
+        let mut kept = self.kept[usize::from(depth)].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = kept.free.pop() {
+            return Some(at);
+        }
+        if kept.heaps.len() >= KEPT_BLOCKS {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(depth, "no slot left for kept target views: the rest are made each time"));
+            return None;
+        }
+        let (kind, size) = if depth {
+            (D3D12_DESCRIPTOR_HEAP_TYPE_DSV, self.dsv_size)
+        } else {
+            (D3D12_DESCRIPTOR_HEAP_TYPE_RTV, self.rtv_size)
+        };
+        // SAFETY: plain heap creation and a query of it.
+        let (heap, start) = unsafe {
+            let heap: ID3D12DescriptorHeap = self
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: KEPT_BLOCK,
+                    ..Default::default()
+                })
+                .ok()?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            (heap, start)
+        };
+        // (Handed out from the block's start.)
+        kept.free.extend((0..KEPT_BLOCK as usize).rev().map(|i| start + i * size as usize));
+        kept.heaps.push(heap);
+        kept.free.pop()
+    }
+
+    /// The slots of ours for kept views of the kind `depth` says: made, and
+    /// free.
+    #[cfg(test)]
+    fn kept_slots(&self, depth: bool) -> (usize, usize) {
+        let kept = self.kept[usize::from(depth)].lock().unwrap_or_else(|e| e.into_inner());
+        (kept.heaps.len() * KEPT_BLOCK as usize, kept.free.len())
     }
 
     /// A host depth view of `resource`, valid until it is recorded.
