@@ -118,10 +118,12 @@ pub(crate) mod stat {
     pub(crate) const COUNT: usize = 26;
 }
 
-static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
+/// Added by every landing thread for each piece (about nine adds a piece):
+/// striped by thread (`crate::stripes`).
+static STATS: crate::stripes::Striped<{ stat::COUNT }> = crate::stripes::Striped::new();
 
 pub(crate) fn count(which: usize, n: u64) {
-    STATS[which].fetch_add(n, Ordering::Relaxed);
+    STATS.add(which, n);
 }
 
 /// Adds the microseconds since `from` to `which`; now.
@@ -143,7 +145,7 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
-    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s: Vec<f64> = STATS.take().iter().map(|&s| s as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
     }

@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+/// Counters many threads add to, a cache line apart by thread.
+mod stripes;
 #[cfg(windows)]
 mod alias_rt;
 mod ambient;
