@@ -836,6 +836,23 @@ pub fn title_hash(exe: &Path, offset: u32, length: u32) -> Result<String, Error>
     Ok(format!("{}\n", hash.to_hex()))
 }
 
+/// `victory re profile`: the summary of a sampling profile (a `VICTORY_PROFILE` run's file,
+/// [`crate::profile::summary`]): the busiest threads by group, the share of their samples running in the title's
+/// code, in ours and waiting in a system call, and the sites they wait and run at. `groups`: a thread-groups file
+/// whose patterns come before `threads.sh`'s. Prints no thread's name and no path.
+pub fn profile(path: &Path, groups: Option<&Path>) -> Result<String, Error> {
+    let text = with_path(std::fs::read_to_string(path), path)?;
+    let rules = match groups {
+        Some(file) => with_path(crate::profile::read_rules(&with_path(std::fs::read_to_string(file), file)?), file)?,
+        None => Vec::new(),
+    };
+    let profile = Profile::parse(&text);
+    if profile.threads.is_empty() && profile.stacks.is_empty() {
+        return Err(format!("{}: no thread and no stack line: not a VICTORY_PROFILE file", path.display()).into());
+    }
+    Ok(crate::profile::summary(&profile, &rules))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,6 +1529,53 @@ mod tests {
     /// `title-hash` gives the hash of the file's bytes at an image offset and nothing else: one line of 64 hex
     /// characters. It refuses an executable inside the source tree (unread: one that is no image is refused
     /// for where it lies), a range the file does not hold, and a file that is no image.
+    /// `victory re profile` on files: the summary, a thread-groups file's patterns first, and what it refuses.
+    #[test]
+    fn profile_summarises_a_profile_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("profile.txt");
+        std::fs::write(
+            &file,
+            "rounds 100\nwindow 1000.0 10.000\nthread 5 0x1 600 100 Render Thread\n\
+             thread 6 0x1 300 100 victory-list-0\n\
+             stack 5 0 60 victory-image-0123456789abcdef.dll+0x10;\n\
+             stack 5 0 40 ntdll.dll+0x5;victory.exe+0x77;victory-image-0123456789abcdef.dll+0x20;\n\
+             stack 6 0 100 victory.exe+0x99;\n",
+        )
+        .unwrap();
+        let said = profile(&file, None).unwrap();
+        let row = |tid: &str| row_of(&said, tid);
+        assert_eq!(
+            row("5"),
+            ["1", "5", "title-other", "600", "60.0%", "100", "60.0%", "0.0%", "0.0%", "40.0%", "frame", "thread"]
+        );
+        assert_eq!(row("6"), ["2", "6", "list", "300", "30.0%", "100", "0.0%", "100.0%", "0.0%", "0.0%"]);
+        assert!(said.contains("victory.exe+0x77"));
+        for local in ["Render", "victory-image", tmp.path().to_str().unwrap()] {
+            assert!(!said.contains(local), "{local}");
+        }
+        let groups = tmp.path().join("thread-groups.tsv");
+        std::fs::write(&groups, "# the title's own names\nRender Th*\ttitle-main-workers\n").unwrap();
+        assert_eq!(row_of(&profile(&file, Some(&groups)).unwrap(), "5")[2], "title-main-workers");
+        // A groups file that is not one, a file that is no profile, a file that is not there.
+        std::fs::write(&groups, "Render*\tnot-a-group\n").unwrap();
+        let refused = profile(&file, Some(&groups)).unwrap_err().to_string();
+        assert!(refused.contains("thread-groups.tsv") && refused.contains("line 1"), "{refused}");
+        let other = tmp.path().join("notes.txt");
+        std::fs::write(&other, "not a profile\n").unwrap();
+        assert!(profile(&other, None).unwrap_err().to_string().contains("not a VICTORY_PROFILE file"));
+        assert!(profile(&tmp.path().join("none.txt"), None).is_err());
+    }
+
+    fn row_of(said: &str, tid: &str) -> Vec<String> {
+        said.lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(tid))
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
     #[test]
     fn title_hash_gives_only_the_hash_and_refuses_the_source_tree() {
         let tmp = tempfile::tempdir().unwrap();

@@ -632,6 +632,109 @@ class Profile(unittest.TestCase):
             names = {line.split("\t")[3]: line.rstrip("\n").split("\t")[10] for line in f if line.startswith("layer")}
         self.assertEqual(names, {"0x1000": "ours::at_0x180001000", "0x1300": "ours::at_0x180001304"})
 
+    def test_the_busiest_threads(self):
+        # A span of 2 s of wall time: busy is each thread's processor time over it.
+        start, end = (1_000_000_000,) + self.start[1:], (3_000_000_000,) + self.end[1:]
+        text, p = perf_cpu.analyse(io.StringIO(perf_text()), start, end, self.maps, self.out, 40, "999")
+        # tid: group, ms a frame, busy, spin; then title, layer, kernel, vkd3d, driver, wine, other.
+        self.assertEqual(tokens(text, "101"), ["list", "8.00", "40.0%", "0.0%", "0.00", "6.00", "0.00", "2.00", "0.00",
+                                               "0.00", "0.00"])
+        self.assertEqual(tokens(text, "100"), ["title-main-workers", "6.00", "30.0%", "16.7%", "4.00", "0.00", "2.00",
+                                               "0.00", "0.00", "0.00", "0.00"])
+        # Wine's Unix side counts as wine, anonymous code as other.
+        self.assertEqual(tokens(text, "102"), ["title-other", "1.40", "7.0%", "0.0%", "0.28", "0.00", "0.00", "0.00",
+                                               "0.00", "0.70", "0.42"])
+        self.assertEqual(tokens(text, "103"), ["title-other", "0.70", "3.5%", "0.0%", "0.70", "0.00", "0.00", "0.00",
+                                               "0.00", "0.00", "0.00", "averaged"])
+        self.assertEqual(tokens(text, "105")[:4] + tokens(text, "105")[-1:], ["heap-sync-records", "0.30", "1.5%",
+                                                                              "0.0%", "0.30"])
+        self.assertEqual(tokens(text, "104")[-1], "averaged")
+        lines = text.split("\n")
+        at = lines.index(next(line for line in lines if line.startswith("busiest threads, top 10")))
+        self.assertEqual([line.split()[0] for line in lines[at + 2:at + 8]], ["101", "100", "102", "103", "105", "104"])
+        self.assertTrue(lines[at + 8].startswith("  (wine: "), lines[at + 8])
+        # The threads split the same time as the groups and the group-by-role cells: each figure is one sum
+        # taken two ways.
+        self.assertEqual({tid: ms(t.ns) for tid, t in p.threads.items()},
+                         {100: 600, 101: 800, 102: 140, 103: 70, 104: 14, 105: 30})
+        cells = {}
+        for t in p.threads.values():
+            for role, ns in t.roles.items():
+                cells[(t.group, role)] = cells.get((t.group, role), 0.0) + ns
+        self.assertEqual({k: ms(v) for k, v in cells.items()}, {k: ms(v) for k, v in p.cells.items()})
+        self.assertEqual(ms(sum(t.spin for t in p.threads.values())), ms(sum(p.group_spin.values())))
+        # Without the span's wall time, busy is not known.
+        text, _ = perf_cpu.analyse(io.StringIO(perf_text()), start, (start[0],) + end[1:], self.maps, self.out)
+        self.assertEqual(tokens(text, "101")[:3], ["list", "8.00", "?"])
+
+    def test_the_busiest_are_ten_by_time_then_id(self):
+        p = perf_cpu.Profile()
+        for tid in range(20, 8, -1):  # 12 threads; 13 and 14 alike
+            p.threads[tid] = perf_cpu.Thread("list")
+            p.threads[tid].ns = float(tid if tid != 14 else 13)
+        self.assertEqual([tid for tid, _ in perf_cpu.busiest_threads(p)], [20, 19, 18, 17, 16, 15, 13, 14, 12, 11])
+        self.assertEqual(perf_cpu.column_of("wine-unix"), "wine")
+        for role in perf_cpu.OTHER_ROLES:
+            self.assertEqual(perf_cpu.column_of(role), "other")
+        for role in perf_cpu.THREAD_COLUMNS:
+            self.assertEqual(perf_cpu.column_of(role), role)
+
+    def test_the_layer_by_module(self):
+        # The layer's code with the spin loop of the title's at 0x1200 and a PAUSE before 0x1310, and samples of
+        # thread 101 in four functions and a block: 8000 units for its 800 ms, 0.1 ms a unit.
+        write(self.d, "deploy/victory.exe", make_pe(code={0x1200: SPIN_LOOP, 0x130E: b"\xf3\x90"}), "wb")
+        write(self.d, "deploy/victory.pdb", b"", "wb")
+        extra = "".join(perf_line(101, 1000, LAYER_AT + rva) for rva in (0x1104, 0x1212, 0x1304, 0x1310))
+        named = {0x1000: "victory_gpu::descriptor::sync_heaps",
+                 0x1100: "<victory_gpu::shadow::Book as core::ops::drop::Drop>::drop",
+                 0x1304: "memcpy",
+                 0x1310: "core::ptr::drop_glue::<victory_gpu::draw::List>"}  # 0x1200: no name
+        cases = "".join("  0x%x) n='%s' ;;\n" % (0x1_8000_0000 + rva, name) for rva, name in named.items())
+        bin_dir = os.path.join(self.d, "bin")
+        os.chmod(write(bin_dir, "llvm-symbolizer", "#!/usr/bin/env bash\n"
+                       "while read -r a; do n=''\n case \"$a\" in\n" + cases + " esac\n"
+                       " printf '{\"Address\":\"%s\",\"Symbol\":[{\"FunctionName\":\"%s\"}]}\\n' \"$a\" \"$n\"\n"
+                       "done\n"), 0o755)
+        with mock.patch.dict(os.environ, {"PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}):
+            text, p = self.analyse(perf_text() + extra)
+        # ms a frame, share of the layer (7 ms), spin, functions: a block's offsets by their own names.
+        self.assertEqual(tokens(text, "victory_gpu::descriptor"), ["3.00", "42.9%", "0.0%", "1"])
+        self.assertEqual(tokens(text, "victory_gpu::shadow"), ["1.00", "14.3%", "0.0%", "1"])
+        self.assertEqual(tokens(text, "memcpy-like"), ["1.00", "14.3%", "0.0%", "1"])
+        self.assertEqual(tokens(text, "core::ptr"), ["1.00", "14.3%", "100.0%", "1"])
+        self.assertEqual(tokens(text, "unnamed"), ["1.00", "14.3%", "100.0%", "1"])
+        lines = text.split("\n")
+        at = lines.index(next(line for line in lines if line.startswith("layer by module, top 20")))
+        self.assertEqual([line.split()[0] for line in lines[at + 1:at + 6]],
+                         ["victory_gpu::descriptor", "core::ptr", "memcpy-like", "unnamed", "victory_gpu::shadow"])
+        self.assertTrue(lines[at + 6].startswith("  (memcpy-like: "), lines[at + 6])
+        # The layer's time is the same sum taken by module and by function.
+        groups = perf_cpu.layer_by_module(p, {0x1000: named[0x1000], 0x1100: named[0x1100], 0x1304: "memcpy",
+                                              0x1310: named[0x1310]})
+        self.assertAlmostEqual(sum(g[0] for g in groups.values()), p.roles["layer"])
+        self.assertEqual(ms(p.roles["layer"]), 700)
+        # The tables name a block by its hottest offset, as before (of two alike, the lower).
+        self.assertIn("list 100% | memcpy", text)
+        self.assertIn("list 100% | victory_gpu::descriptor::sync_heaps", text)
+        with open(self.out + ".functions.tsv") as f:
+            names = {line.split("\t")[3]: line.rstrip("\n").split("\t")[10] for line in f if line.startswith("layer")}
+        self.assertEqual(names, {"0x1000": named[0x1000], "0x1100": named[0x1100], "0x1200": "-", "0x1300": "memcpy"})
+
+    def test_the_layer_by_module_keeps_twenty_rows(self):
+        _, p = self.analyse()
+        groups = {"crate_%02d::m" % i: [(30 - i) * 1e6, 0.0, 1] for i in range(22)}
+        text = perf_cpu.summary_text(p, perf_cpu.Unit(100, 2.0), 2.0, (100, 200), "999",
+                                     {"samples": 13, "malformed": 0}, {"cycles": 13}, [], {}, None, groups)
+        self.assertEqual(tokens(text, "crate_19::m"), ["0.11", "1.8%", "0.0%", "1"])  # 11 ms of the layer's 600
+        self.assertNotIn("crate_20::m", text)
+        self.assertEqual(tokens(text, "the other 2"), ["0.19", "3.2%"])  # 10 and 9 ms
+        # Without names, one line says why.
+        text = perf_cpu.summary_text(p, perf_cpu.Unit(100, 2.0), 2.0, (100, 200), "999",
+                                     {"samples": 13, "malformed": 0}, {"cycles": 13}, [], {},
+                                     "llvm-symbolizer is not on PATH", None)
+        self.assertIn("\nlayer by module: not known (llvm-symbolizer is not on PATH)\n", text)
+        self.assertNotIn("memcpy-like", text)
+
     def test_per_second_without_frames(self):
         start = (self.start[0], None, self.start[2])
         end = (self.start[0] + 4_000_000_000, None, self.end[2])
@@ -711,6 +814,60 @@ class LayerNames(unittest.TestCase):
         with self.stand_in(d, "exit 0\n"):
             self.assertEqual(perf_cpu.layer_names(self.layer(tmpdir(self), pdb=False), [0x1000]),
                              ({}, "no victory.pdb beside victory.exe"))
+
+    def test_the_module_of_a_name(self):
+        # Names as llvm-symbolizer reads them from a victory.pdb rustc and lld-link wrote.
+        cases = {
+            "victory_gpu::descriptor::sync_heaps": "victory_gpu::descriptor",
+            "victory_gpu::host::impl$41::uav_buffer": "victory_gpu::host",
+            "victory_gpu::draw::host_signature::{closure#3}::{closure#0}": "victory_gpu::draw",
+            "victory_gpu::book::made::closure$4<victory_gpu::host::impl$41::uav_buffer::closure_env$0>":
+                "victory_gpu::book",
+            "victory_gpu::object::missing::<12, 10>": "victory_gpu::object",
+            "victory_gpu::init": "victory_gpu",
+            "victory_gpu::init::<u8>": "victory_gpu",
+            "victory::show_config": "victory",
+            "<victory_gpu::host::Batch>::refresh_ahead::<<victory_gpu::host::Host>::submit::{closure#10}>":
+                "victory_gpu::host",
+            "<victory_shader::native::RootParam as core::fmt::Debug>::fmt": "victory_shader::native",
+            "<victory::play::Play as clap_builder::derive::Args>::augment_args": "victory::play",
+            "<alloc::vec::Vec<victory_shader::dxbc::Part>>::push": "alloc::vec",
+            "<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<(f64, f64, usize), "
+            "alloc::alloc::Global> as core::ops::drop::Drop>::drop": "alloc::vec",
+            "core::ptr::drop_glue::<victory_gpu::host::Retired>": "core::ptr",
+            "core::ptr::drop_glue<clap_builder::builder::ext::Extensions>": "core::ptr",
+            "<std::sync::once::Once>::call_once::<victory_hle::modules::lifecycle::spawn_backdrop::{closure#0}>":
+                "std::sync",
+            "enum2$<alloc::collections::btree::map::entry::Entry<alloc::string::String,tuple$<usize,alloc::string::"
+            "String>,alloc::alloc::Global> >::or_try_insert_with": "alloc::collections",
+            "<fn() -> u8 as core::ops::function::FnOnce<()>>::call_once": "core::ops",
+            "core::ops::function::FnOnce::call_once<fn() -> u8>": "core::ops",
+            # A reference, a slice or a primitive: the trait's path, or the core library's method.
+            "<&str as core::convert::Into<clap_builder::util::id::Id>>::into": "core::convert",
+            "<str as alloc::borrow::ToOwned>::to_owned": "alloc::borrow",
+            "<[usize; 2]>::map::<victory_gpu::texture::alias_cast_line::{closure#0}, f64>": "core",
+            "<*mut *mut i8>::is_null": "core",
+            # The C runtime's copies, the allocator, other plain names, none.
+            "memcpy": "memcpy-like",
+            "memmove": "memcpy-like",
+            "__memset_nt": "memcpy-like",
+            "compiler_builtins::mem::memcpy": "memcpy-like",
+            "__rustc::__rust_alloc": "allocator",
+            "__rustc::__rdl_dealloc": "allocator",
+            "std::sys::alloc::windows::process_heap_alloc": "allocator",
+            "alloc::alloc::exchange_malloc": "allocator",
+            "<alloc::alloc::Global as core::alloc::Allocator>::allocate": "allocator",
+            "mi_malloc": "allocator",
+            "_mi_page_malloc": "allocator",
+            "free": "allocator",
+            "_aligned_free": "allocator",
+            "__chkstk": "no path",
+            "victory_gpu::memory::memcpy_rows": "victory_gpu::memory",  # ours, though it copies
+            "": "unnamed",
+            None: "unnamed",
+        }
+        for name, group in cases.items():
+            self.assertEqual(perf_cpu.layer_module(name), group, name)
 
     @unittest.skipUnless(all(shutil.which(t) for t in ("clang-cl", "lld-link", "llvm-symbolizer")),
                          "needs clang-cl, lld-link and llvm-symbolizer")

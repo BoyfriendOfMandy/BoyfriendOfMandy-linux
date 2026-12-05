@@ -159,46 +159,8 @@ impl Framelog {
 }
 
 /// The sampling profiler's output (`VICTORY_PROFILE`): threads, and counted stacks of `module+offset` frames,
-/// innermost first.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Profile {
-    /// Thread id, processor milliseconds, samples.
-    pub threads: Vec<(u64, u64, u64)>,
-    /// Thread id, count, frames.
-    pub stacks: Vec<(u64, u64, Vec<String>)>,
-}
-
-impl Profile {
-    /// Reads the profiler's text: `thread <id> <start> <cpu ms> <samples> <name>` and
-    /// `stack <thread> <phase> <count> <frame>;<frame>;...` lines; others are passed over.
-    pub fn parse(text: &str) -> Profile {
-        let mut profile = Profile::default();
-        for line in text.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            match fields.as_slice() {
-                ["thread", id, _start, cpu, samples, ..] => {
-                    if let (Ok(id), Ok(cpu), Ok(samples)) =
-                        (id.parse(), cpu.parse(), samples.parse())
-                    {
-                        profile.threads.push((id, cpu, samples));
-                    }
-                }
-                ["stack", id, _phase, count, frames] => {
-                    if let (Ok(id), Ok(count)) = (id.parse(), count.parse()) {
-                        let frames = frames
-                            .split(';')
-                            .filter(|f| !f.is_empty())
-                            .map(str::to_owned)
-                            .collect();
-                        profile.stacks.push((id, count, frames));
-                    }
-                }
-                _ => {}
-            }
-        }
-        profile
-    }
-}
+/// innermost first; read as `victory re profile` reads it.
+pub use crate::profile::Profile;
 
 /// The hazard interpreter's verdicts (component D's `victory_re::hazard`), in the shape the reports show them.
 /// The command line fills it from the interpreter; without it the sections that need it say so.
@@ -1055,7 +1017,13 @@ mod tests {
         let profile = Profile::parse(
             "rounds 10\nthread 7 0x1 900 800 main\nstack 7 1 500 app+0x10;victory+0x20;\nstack 7 1 300 ntdll+0x5;victory+0x9;app+0x30;\n",
         );
-        assert_eq!(profile.threads, [(7, 900, 800)]);
+        let threads: Vec<_> = profile
+            .threads
+            .iter()
+            .map(|t| (t.id, t.cpu_ms, t.samples, t.name.as_str()))
+            .collect();
+        assert_eq!(threads, [(7, 900, 800, "main")]);
+        assert_eq!(profile.rounds, Some(10));
         assert_eq!(
             profile.stacks[1],
             (

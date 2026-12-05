@@ -503,10 +503,11 @@ and folder:
 | `anonymous` | code in no file: generated code, stubs, and an image Wine could not map from its file |
 | `unsampled` | a thread's time without a sample of it |
 
-What is printed names roles, thread groups, offsets and the basenames of modules that are not the title's: the
-title is only ever `title`, no path and no thread name is printed, and a PE file that is not under a Wine or Windows
-folder (nor beside `victory.exe`) is printed as `pe-other`, since one loaded from the title's folder may carry the
-title's text in its name.
+What is printed names roles, thread groups, thread ids (numbers the kernel gives), offsets, the basenames of
+modules that are not the title's and the Rust module paths of our layer's functions: the title is only ever `title`,
+no path and no thread name is printed, and a PE file that is not under a Wine or Windows folder (nor beside
+`victory.exe`) is printed as `pe-other`, since one loaded from the title's folder may carry the title's text in its
+name.
 
 **Functions.** A sample in a PE image goes to its function through the image's exception table (`.pdata`), read
 from the file on disk through seeks (the title's is several hundred MB). A chained entry counts with its primary
@@ -531,9 +532,42 @@ by thread group.
 | `perf-cpu-<stamp>.data` | perf's own data, kept |
 | `cpu-<stamp>.maps`, `cpu-<stamp>.end.maps` | `/proc/<pid>/maps` at the start and the end |
 | `cpu-<stamp>.start.threads`, `cpu-<stamp>.end.threads` | each thread's group and processor time (no names) |
-| `cpu-<stamp>.txt` | the summary, as printed: the total and by thread group (with spin and kernel shares), by role, by module, the biggest group-by-role cells, the top 20 title functions, the top 20 layer functions, the top 10 vkd3d-proton functions, the samples and the share left unattributed. Short enough to paste into a chat; no path, no thread name |
-| `cpu-<stamp>.functions.tsv` | a row a function, block or module, by time: role, module (`title` for the title), kind, entry RVA, size, ms a frame (or a second), share, spin share, hottest sampled RVA, the top two thread groups, our layer's name |
+| `cpu-<stamp>.txt` | the summary, as printed: the total and by thread group (with spin and kernel shares), by role, by module, the biggest group-by-role cells, the ten busiest threads by role, the top 20 title functions, the top 20 layer functions, our layer by Rust module, the top 10 vkd3d-proton functions, the samples and the share left unattributed. Short enough to paste into a chat; no path, no thread name |
+| `cpu-<stamp>.functions.tsv` | a row a function, block or module, by time: role, module (`title` for the title), kind, entry RVA, size, ms a frame (or a second), share, spin share, hottest sampled RVA, the top two thread groups, our layer's name (every layer row, where there are names) |
 | `cpu-<stamp>.offsets.txt` | the title's top N functions as the decompile pass's offsets file: the hottest sampled offset of each, a line, then after `#` its ms a frame, its spin share and its function's entry (or block) |
+
+**The busiest threads.** A row a thread, the ten with the most processor time over the span: its thread id (on your
+own machine, while the title runs, `/proc/<pid>/task/<tid>/comm` names it, to write a rule for `thread-groups.tsv`;
+`threads.sh --names` lists every name with its group), its group, its ms a frame, `busy` (its processor time over the span's wall time: 100 % never
+waits), its spin share, then its ms a frame by role: `title`, `layer`, `kernel`, `vkd3d` (vkd3d-proton), `driver`,
+`wine` (Wine's PE files and its Unix side) and `other` (dxgi, nvapi, dlss, vulkan, the system's libraries, anonymous
+code, unsampled time). The roles add up to the thread's ms. `averaged` marks a thread with no processor time of its
+own over the span (it ended during it): its samples are scaled by the process's average. How to read it: when no
+thread is near 100 % busy the frame is held by hand-offs between threads, and which ones is in "Where the frame
+waits" below. Of a title thread's time, `title` is the title's own code; `layer`, `kernel` and `wine` are ours and the
+system's running for it (a fault of ours, a wait, a heap call, a system call).
+
+**Our layer by module.** Our layer's ms a frame by the Rust module of each function's name: the crate and its top
+module (`victory_gpu::descriptor`, `victory_gpu::host`; the crate alone for a function at its root), from the names
+`llvm-symbolizer` reads in `victory.pdb`: every sampled function by its entry, and a 256-byte block's samples offset
+by offset (a block may hold the end of one function and the start of the next). A method is its type's
+(`<victory_gpu::host::Batch>::submit` is `victory_gpu::host`), a trait's method on a primitive the trait's. The
+standard library and other crates follow the same rule (`core::ptr` is mostly drop glue, `std::sync` locks,
+`alloc::vec` growing vectors), and four rows are their own:
+
+| Row | What |
+|---|---|
+| `memcpy-like` | the C runtime's `memcpy`, `memmove`, `memset` and `memcmp`, and `compiler_builtins::mem`. Only the import thunks: the copying itself runs in `vcruntime140.dll` and counts under role `wine`, as the system heap's work in `ntdll.dll` does (the busiest threads' `wine` column) |
+| `allocator` | the Rust allocator's entry points (`__rust_alloc` and the like), `alloc::alloc`, `std::sys::alloc`, mimalloc's `mi_*` where it is linked, and the C runtime's `malloc` and `free`. Our own heap code is `victory_gpu::heap`, the diagnostics build's counting allocator `victory_gpu::copystat` |
+| `no path` | any other plain name (`__chkstk`) |
+| `unnamed` | code without a name in the PDB, or that `llvm-symbolizer` could not place |
+
+The columns: ms a frame, the share of the layer's time, the spin share and the functions in it; the top 20, then the
+rest summed. Without names (no `llvm-symbolizer`, no `victory.pdb` beside `victory.exe`) one line says so and why.
+How to read it: a module's ms is what its work costs the threads that run it, and frame time only where those
+threads hold the frame; read it beside the busiest threads (`victory_gpu::descriptor` on the submit thread when the
+submit thread is the one the frame waits for). The `victory_gpu::descriptor` row is the descriptor bookkeeping,
+partly there because Direct3D 12 keeps descriptors in heaps where the console keeps them in plain memory.
 
 **The title's hot functions, decompiled.** The offsets file is a list of the functions the harness names, read by
 the decompile pass like the one `victory re sites` writes, under the owner's decision of 2026-12-04 ("Decompiling
@@ -567,10 +601,84 @@ Its offsets are of the image named `title` only (the executable, whose build id 
 **Status.** `perf_cpu.py` and `perf_cpu.sh` are tested by `scripts/linux/re/test_perf_cpu.py` with a synthetic PE
 image (sections whose file alignment is not their section alignment, plain, bit-0 and `UNW_FLAG_CHAININFO` chained
 `.pdata` entries, a `PAUSE` loop), synthetic maps, `perf script` text and `/proc` trees, and a stand-in `perf`; the
-seek reader, the module lookup and the function lookup are checked against plain reference forms. The real `perf
-record` and `perf script` (perf 6.8) ran against a Linux process; it has not run against the title under Wine yet.
-Its first run on your machine is its first test there: check that the `title` share is about the processor time the
-title's threads take in `threads.sh`.
+seek reader, the module lookup and the function lookup are checked against plain reference forms. The busiest
+threads are checked to split the same time as the group-by-role cells; the layer by module with a stand-in
+`llvm-symbolizer`, and its grouping on names copied from a real `victory.pdb`. The real `perf record` and `perf
+script` (perf 6.8) ran against a Linux process; it has not run against the title under Wine yet. Its first run on
+your machine is its first test there: check that the `title` share is about the processor time the title's threads
+take in `threads.sh`.
+
+## Where the frame waits
+
+`perf` sees a thread only while it runs: the processor profile says how busy each thread is and in whose code, not
+what a thread waits on while it does not run. The sampler inside the process does: `VICTORY_PROFILE` (the
+diagnostics build, which `play.sh` runs first) suspends the busiest threads every few milliseconds and keeps their
+stacks, waiting or not, and `victory re profile` sums its file up. Section 6 of the report ("The title's own frame
+thread", `--profile`) reads the same file by the same rules.
+
+| `VICTORY_PROFILE=` | The window |
+|---|---|
+| `<from>,<to>,<ms>,<file>` | from `<from>` to `<to>` seconds after the process started, a round every `<ms>` milliseconds |
+| `go,<seconds>,<ms>,<file>` | from when a file `<file>.go` appears, for `<seconds>`: as the frame recorder's `go` file (`docs/replay.md`), for a spot reached after a prologue of any length |
+
+Several windows: `;` between them, each with its own file. At a window's end its file is written (`VIctory: the
+profile is in ...` on the terminal). The file is opened by `victory.exe` under Wine: give it as `Z:` and the Linux
+path (Wine reads `/` as `\`). A `.go` file left from an earlier run starts the window at once, and the terminal says
+so: remove it before a run.
+
+```sh
+mkdir -p $VL_RE/profiles                                                              # the file's folder must exist
+VICTORY_PROFILE="go,30,5,Z:$VL_RE/profiles/boat.txt" FRAMES=1 scripts/linux/play.sh   # play to the spot
+touch $VL_RE/profiles/boat.txt.go                                                     # there: 30 s from now
+scripts/linux/re/victory.sh re profile $VL_RE/profiles/boat.txt --groups $VL_RE/thread-groups.tsv
+```
+
+The file holds each thread seen with its name, and the title's offsets: it is local only, like the knowledge base.
+The summary prints no thread name and no path, and the title only as `title`. Its parts:
+
+- **The busiest threads**: the ten with the most processor time in the window (the sampler's reading, from when it
+  first saw the thread), each with its group (`--groups FILE`'s patterns first, then `threads.sh`'s built-in ones,
+  over the name as the kernel keeps it, 15 bytes), `busy` (its processor time over the window's wall time), and its
+  samples (those with a stack) by the innermost frame: `title` (the title's images), `ours` (`victory.exe`),
+  `other` (vkd3d-proton, Wine's other DLLs, code in no module), `syscall` (ntdll, kernelbase or win32u: in a system
+  call). `frame thread` marks section 6's frame thread: the one with the most samples innermost in the title's code.
+- **Where they wait**: their samples in a system call, by the innermost frame outside ntdll, kernelbase and win32u:
+  the code that called into the system. `from` adds who asked: for a site of ours, the title's frame below it; for
+  another module's (`d3d12core.dll`, `winevulkan.dll`), the title's or ours. `threads (#)`: the busiest threads' rows
+  its samples are from, with their shares. `ntdll, kernelbase, win32u only`: a stack with no frame outside them.
+- **Where they run**: their other samples by the innermost frame. That is an instruction: a hot loop shows as several
+  offsets close together.
+
+Frames are named as the processor profile names modules: `title+<offset>` for the title's executable (`title.2`, ...
+for its DLLs, by the sizes the file holds), `victory.exe+<offset>` for ours (`llvm-symbolizer
+--obj=victory.exe` names it with `victory.pdb` beside it), Wine's, Windows' and the graphics runtime's DLLs by name,
+any other module `pe-other`, code in no module `anonymous`. A title offset is an image offset the decompile pass
+takes.
+
+How to read it, for the title's frame thread: its row says how much of the window it runs its own code, ours, and
+how much it is in a system call; the wait rows with its number say where. A wait in `victory.exe` from a title
+offset is the title waiting on our layer (what it waits for is the code of ours at that offset); a wait in
+`d3d12core.dll` from ours is vkd3d-proton waiting for the card or a queue on our behalf. The same rows for our submit
+and list threads say what each hand-off of the frame waits on.
+
+**What not to trust.**
+
+- **Stacks under Wine are read, not unwound**: the sampler takes a thread's instruction, then the words of its stack
+  that point into images, nearest first (unwinding another thread faults in Wine's `RtlVirtualUnwind`). The frames
+  after the first are likely return addresses, not certain ones: a `from`, or a wait site, can be a stale word.
+- **`syscall` is not only waiting**: a thread in Wine's Unix side (the driver under `winevulkan.dll`, a call to the
+  wineserver) or running ntdll's own code (the heap, a lock's spin) counts there too; its wait site tells them apart.
+- **The threads sampled** are chosen anew every second by the processor time they took since, and at a window's
+  start by their whole time so far: a thread that turns busy is sampled from the next second on. A thread is
+  suspended for each sample: the profile slows what it measures a little.
+- **A thread without a name** is `title-other` here; on Linux (`threads.sh`, `perf_cpu.sh`) it carries the name of
+  the thread that made it, so the two can put it in different groups.
+
+**Status.** The `go` window is tested under Wine (`cargo xwin test -p victory-loader --features diagnostics`), and
+the old form's reading beside it: a window waits for its file, samples a busy thread of the test's own process for
+its length, and writes the file with its window and module lines. One such file was read by the summary by hand.
+The summary and its parts are tested on synthetic profile files, and the thread groups against `threads.py` with one
+shared fixture (`scripts/linux/re/fixtures/thread_groups.txt`). It has not run against the title yet.
 
 ## Reading the reports
 
@@ -586,6 +694,7 @@ runs it under Proton's Wine in `play.sh`'s prefix, with no network, and hands ab
 | `victory re diff <a.vre> <b.vre>` | areas whose class or accesses differ between two sessions |
 | `victory re attribute <file.vre> -o <out.vre>` | the record file again with every chunk's key as the reports read it ("What a key is"), for tools that read record files themselves: the `perf mem` join |
 | `victory re hazards <file.vre> [--frame n]` | each barrier and queue wait of the recorded frames needed or redundant, by pass; overlap candidates; dead work |
+| `victory re profile <profile file> [--groups FILE]` | the summary of a `VICTORY_PROFILE` file: the busiest threads by group, the share of their samples in the title's code, in ours and in a system call, and where they wait and run ("Where the frame waits") |
 | `victory re sites <files...> --keys <keys file> -o <offsets file>` | for the keys of a keys file, the title offsets the records hold: their allocations' call chains and the load and store sites seen, as the offsets file of the decompile pass ("Decompiling the functions the harness names") |
 | `victory re fingerprint <executable> -o functions.tsv` | the unmasked function fingerprints (below), as a fact file |
 | `victory replay <capture> --prune-check` | the replay proof on a captured frame (below) |
@@ -1070,6 +1179,8 @@ What enforces it:
 | `scripts/linux/re/perf_mem_join.py` | the samples joined with a session's records, as AccessSample records |
 | `scripts/linux/re/perf_cpu.sh`, `perf_cpu.py` | the processor profile: time by module, function and thread group, spinning, and the title's top functions as an offsets file |
 | `scripts/linux/re/fixtures/side_files.txt` | the record format's shared test fixture (hex text): read and written the same by the Rust and the Python side |
+| `scripts/linux/re/fixtures/thread_groups.txt` | thread names and their groups under a local rules file: grouped the same by `threads.py` and `victory re profile` |
+| `crates/victory-loader/src/profile.rs`, `crates/victory-re/src/profile.rs` | the sampler inside the process (`VICTORY_PROFILE`) and its file read: whose code a frame is in, thread groups, `victory re profile`'s summary |
 | `scripts/linux/re/kb-init.sh` | the knowledge base |
 | `scripts/linux/re/lib.sh` | shared: the checkout check, the process lookup, labels |
 | `scripts/linux/re/ghidra/import.sh`, `pass.sh`, `common.sh` | Ghidra headless: import, and one fact pass |

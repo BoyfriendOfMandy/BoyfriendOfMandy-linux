@@ -8,6 +8,7 @@ use super::doc::{Basis, Cell, Section, Table, bytes, ms};
 use super::ledger::{self, CardView, Gap, Gpu, Link, MECHANISMS, Memory, Processor, Step};
 use crate::attribution::Part;
 use crate::classify::Class;
+use crate::profile::{self, Names, Owner, owner};
 use crate::{ContextKey, CopyPlace, Phase, Record, StorageEvent, TextureEvent};
 
 /// The most rows a per-area table shows; the rest are summed in a last row.
@@ -565,7 +566,8 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
     section
 }
 
-/// How a profiler frame's module is counted.
+/// How a profiler frame's module is counted here: the title's code with modules that are neither ours nor the
+/// system's ([`crate::profile::owner`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Module {
     Ours,
@@ -574,37 +576,10 @@ enum Module {
 }
 
 fn module_of(frame: &str) -> Module {
-    const SYSTEM: [&str; 22] = [
-        "ntdll",
-        "kernel",
-        "win32u",
-        "user32",
-        "gdi32",
-        "wine",
-        "vkd3d",
-        "d3d1",
-        "dxgi",
-        "nv",
-        "ucrtbase",
-        "msvc",
-        "vcruntime",
-        "combase",
-        "ole",
-        "advapi32",
-        "sechost",
-        "rpcrt4",
-        "ws2_32",
-        "libvkd3d",
-        "dxcore",
-        "?",
-    ];
-    let module = frame.split('+').next().unwrap_or("").to_ascii_lowercase();
-    if module.starts_with("victory") {
-        Module::Ours
-    } else if SYSTEM.iter().any(|s| module.starts_with(s)) {
-        Module::System
-    } else {
-        Module::Other
+    match owner(frame) {
+        Owner::Ours => Module::Ours,
+        Owner::System => Module::System,
+        Owner::Title | Owner::Other => Module::Other,
     }
 }
 
@@ -1645,20 +1620,9 @@ fn frame_thread(data: &Data) -> Section {
         );
         return section;
     };
-    // The thread with the most samples whose innermost frame is in neither our code nor the system's.
-    let mut title_samples: BTreeMap<u64, u64> = BTreeMap::new();
-    for (thread, count, frames) in &profile.stacks {
-        if frames
-            .first()
-            .is_some_and(|f| module_of(f) == Module::Other)
-        {
-            *title_samples.entry(*thread).or_default() += count;
-        }
-    }
-    let Some((&thread, _)) = title_samples
-        .iter()
-        .max_by_key(|(id, n)| (**n, std::cmp::Reverse(**id)))
-    else {
+    // The thread with the most samples whose innermost frame is in the title's code (`victory re profile` marks
+    // the same thread).
+    let Some(thread) = profile::frame_thread(profile) else {
         section.absent("The profile holds no sample whose innermost frame is in the title's code.");
         return section;
     };
@@ -1677,7 +1641,7 @@ fn frame_thread(data: &Data) -> Section {
         })
         .map(|s| s.1)
         .sum();
-    let cpu = profile.threads.iter().find(|t| t.0 == thread).map(|t| t.1);
+    let cpu = profile.threads.iter().find(|t| t.id == thread).map(|t| t.cpu_ms);
     let faults = data
         .records()
         .filter(|(_, r)| matches!(r, Record::ReadFault { .. }))
@@ -1690,15 +1654,13 @@ fn frame_thread(data: &Data) -> Section {
         cpu.map_or("not in the profile".to_owned(), |c| format!("{c} ms (m)")),
         if samples > 0 { waiting as f64 * 100.0 / samples as f64 } else { 0.0 }
     ));
+    // The title's images as title, title.2, ...; any other module that is neither ours nor the system's as
+    // pe-other, code in no module as anonymous.
+    let names = Names::new(profile);
     let mut top: BTreeMap<String, u64> = BTreeMap::new();
     for stack in &stacks {
         if let Some(frame) = stack.2.first() {
-            let offset = frame.split_once('+').map_or("", |f| f.1);
-            let name = match module_of(frame) {
-                Module::Other => format!("title+{offset}"),
-                _ => frame.clone(),
-            };
-            *top.entry(name).or_default() += stack.1;
+            *top.entry(names.frame(frame)).or_default() += stack.1;
         }
     }
     let mut table = Table::new(
