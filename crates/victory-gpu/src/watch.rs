@@ -3308,7 +3308,19 @@ fn guard_locked(
     // opens it under this lock) must not be taken as still soft, guarded with no protection.
     let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
     #[cfg(feature = "diagnostics")]
-    tally(4, 1);
+    {
+        tally(4, 1);
+        // Guarded where the host's kernel tracks writes: how much of it is
+        // views in the books alone, which keep the kernel from being asked
+        // about the range ([`scanned`]), and how much it could answer for.
+        if WRITE_TRACK.get().is_some() && in_view_space(first * BLOCK) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let in_books: usize = soft.iter().map(|&(_, n)| n / BLOCK).sum();
+            GUARDED_IN_TRACKED[0].fetch_add(1, Relaxed);
+            GUARDED_IN_TRACKED[1].fetch_add((last - first) as u64, Relaxed);
+            GUARDED_IN_TRACKED[2].fetch_add(in_books as u64, Relaxed);
+        }
+    }
     for &(block, view) in &came {
         if g.absent.remove(block) && !view {
             g.foreign.insert(block);
@@ -3372,6 +3384,24 @@ fn guard_locked(
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     (g, written)
+}
+
+/// Diagnostics, since the last frame line: the guards' block-by-block looks
+/// at ranges in a view space whose writes the host's kernel tracks
+/// ([`WriteTrack`]), the blocks of those ranges, and those of them that are
+/// views in the runtime's books alone ([`SoftViews`]). The kernel is not
+/// asked about a range that holds one such view, nor about one that holds a
+/// block read-only by our hand, so the whole range is the guards': the
+/// blocks that are not in the books are what an asking cut at their edges
+/// could leave to the kernel, with no protection changed and no fault
+/// (`notes/TRACKING-COSTS.md`, "Not done").
+#[cfg(feature = "diagnostics")]
+static GUARDED_IN_TRACKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`GUARDED_IN_TRACKED`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guarded_in_tracked() -> [u64; 3] {
+    [0, 1, 2].map(|i| GUARDED_IN_TRACKED[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether a submission guards the view memory its lists refresh in one go

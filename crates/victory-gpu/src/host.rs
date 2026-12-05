@@ -11397,6 +11397,15 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    let [looks, blocks, in_books] = crate::watch::guarded_in_tracked().map(|n| n as f64 / frames);
+    if looks > 0.0 {
+        tracing::info!(
+            "guarded where the host's kernel tracks writes, per frame: {looks:.0} looks block by block over {blocks:.0} blocks of \
+             64 KiB, {in_books:.0} of them views in the books alone (VICTORY_SOFT_VIEWS), which keep the kernel from being asked \
+             about their range; the other {:.0} are what it could answer for",
+            blocks - in_books
+        );
+    }
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
          first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",

@@ -4520,7 +4520,11 @@ impl Shadow {
         let skip = gpu_ro_skip();
         let (ranges, read_only) = shader_ranges(address, within, skip);
         GPU_RO_LEFT[usize::from(!skip)].fetch_add(read_only, Ordering::Relaxed);
-        if skip {
+        // (Said for the first ranges only, and the lock of what was said
+        // taken for the first declarations only: dispatches declare the same
+        // ranges thousands of times a frame, on every recording thread.)
+        static LOOKS: AtomicU64 = AtomicU64::new(0);
+        if skip && LOOKS.load(Ordering::Relaxed) < 4096 && LOOKS.fetch_add(1, Ordering::Relaxed) < 4096 {
             static SAID: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
             let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
             let said = said.get_or_insert_with(Default::default);
@@ -7967,14 +7971,22 @@ mod gpu_readonly_tests {
         title_memory_gpu_readonly(title + RO.0, RO.1 - RO.0);
         let (ranges, _) = shader_ranges((title + from) as u64, (to - from) as u64, skip);
         let ranges: Vec<(usize, usize)> = ranges.into_iter().map(|(a, b)| (a as usize, b as usize)).collect();
-        {
-            // (The snapshots noted are taken by whoever asks next: one submission at a time here.)
-            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            for &(a, b) in &ranges {
-                copy.writing(a, b - a);
-            }
-            super::take_snapshots();
+        for &(a, b) in &ranges {
+            copy.writing(a, b - a);
+        }
+        // The snapshots `writing` noted (`wide_back`) are taken here as
+        // `take_snapshots` takes them, this copy's alone: the list is the
+        // process's, and other tests leave notes of copies that are gone.
+        let (from, to) = (side.as_ptr() as usize, side.as_ptr() as usize + LEN);
+        let mine: Vec<(usize, usize, usize)> = {
+            let mut snaps = super::SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let (mine, others) = std::mem::take(&mut *snaps).into_iter().partition(|s| (from..to).contains(&s.0));
+            *snaps = others;
+            mine
+        };
+        for (src, dst, n) in mine {
+            // SAFETY: the copy's bytes and its snapshot's, as `writing` noted them.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n) };
         }
         for &(at, value) in writes {
             side[at] = value;
