@@ -106,6 +106,8 @@ mod lds_loop_tests;
 mod lower;
 #[cfg(test)]
 mod paired_lower_tests;
+#[cfg(test)]
+mod census_tests;
 #[cfg(all(test, windows))]
 mod paired_tests;
 mod own_bits;
@@ -601,6 +603,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _rays = lower::intersect::note_program(container);
     match translate_retried(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+            let _form = census::form("kills leave");
             structure::without_live_quads(|| translate_retried(container))
         }
         other => other,
@@ -610,6 +613,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+            let _form = census::form("first halves paired");
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
@@ -719,7 +723,9 @@ pub fn emit(
         return first;
     }
     LOOPS_OFF.with(|off| off.set(true));
+    let form = census::form("loops apart");
     let again = emit_once(c, native, p, st, io, res);
+    drop(form);
     LOOPS_OFF.with(|off| off.set(false));
     match again {
         Ok(shader) => {
@@ -762,6 +768,7 @@ fn emit_once(
         strict
     };
     if refused(&strict) && lds::last_resort_on() {
+        let _form = census::form("last resort");
         return match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
             Ok(shader) => Ok(shader),
             Err(_) => strict,
@@ -778,6 +785,7 @@ thread_local! {
 /// Runs `f` (a translation) with the wave-wide form on, as `VICTORY_WAVE_WIDE=1` has it for
 /// every program.
 fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
+    let _form = census::form("wide fallback");
     let before = WIDE_FALLBACK.replace(true);
     let out = f();
     WIDE_FALLBACK.set(before);
@@ -896,6 +904,7 @@ fn emit_strict(
         ];
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
+                let _form = census::form(name);
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
@@ -996,6 +1005,7 @@ fn emit_strict(
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
+                    let _form = census::form("without skips, scalars followed");
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -1014,6 +1024,7 @@ fn emit_strict(
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
                         let again = if defrag {
+                            let _form = census::form("half-meets");
                             lower::with_half_meets(|| {
                                 widen(c, native, base, why, driver_loop, wide_on)
                             })
@@ -1037,6 +1048,7 @@ fn emit_strict(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
+                    let _form = census::form(name);
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
@@ -1057,6 +1069,7 @@ fn emit_strict(
             if !strict {
                 for (name, f) in &forms {
                     if let Some((p, st, io, res)) = f {
+                        let _form = census::form(name);
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
@@ -1113,6 +1126,7 @@ fn emit_strict(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let _form = census::form("edges threaded");
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
@@ -1136,6 +1150,7 @@ fn widen(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    let _form = census::form("wave-wide branches");
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
@@ -1163,6 +1178,7 @@ fn widen(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = if pairs {
+            let _form = census::form("pair meetings");
             lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
         } else {
             emit_program(c, native, p, &st, &io, &res)
@@ -1267,7 +1283,9 @@ fn paired(
     p: &ir::Program,
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let form = census::form("paired");
     let r = paired_form(c, native, p, why);
+    drop(form);
     #[cfg(test)]
     TEST_PAIRED.set(Some(match &r {
         Ok((_, wave)) => Ok((*wave, TEST_GROUP_BARRIERS.get())),

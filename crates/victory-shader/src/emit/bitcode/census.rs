@@ -3,7 +3,10 @@
 //!
 //! `VICTORY_SHADER_CENSUS` (any value) turns the counting on; the counts of
 //! the module a thread wrote last are read with [`take`]. The `translate`
-//! command writes them as a table (see `apps/victory/src/translate.rs`).
+//! command writes them as a table (see `apps/victory/src/translate.rs`), with
+//! the form the translator gave the program ([`Census::form`]) and the host's
+//! wave size it asks for: what `scripts/bench/census_join.py` sets against the
+//! card time a run measured per program (`VICTORY_GPU_TIMING`).
 
 use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
@@ -38,10 +41,23 @@ pub const KINDS: [&str; 26] = [
     "blocks",
 ];
 
-/// Instruction counts of one written module, by [`KINDS`].
+/// Instruction counts of one written module, by [`KINDS`], and how the
+/// translator made it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Census {
     pub counts: [u32; KINDS.len()],
+    /// The forms the module was made in ([`form`]), outermost first,
+    /// joined by `+`: `plain` for the first try of a program, which every
+    /// program gets. Otherwise the further tries of `emit::translate` and
+    /// `emit::emit`, most of them for a console wave64 compute program on a
+    /// 32-lane host: `paired`, `loops apart`, `wide fallback`, `last resort`,
+    /// `without early-outs`, `without skips`, `without skips, scalars
+    /// followed`, `wave-wide branches`, `half-meets`, `pair meetings`, `local
+    /// waves`, `local waves, any mask`, `edges threaded`; for any program
+    /// `kills leave` and `first halves paired`.
+    pub form: String,
+    /// The wave size the module asks the host for; 0 when it asks for none.
+    pub wave: u32,
 }
 
 thread_local! {
@@ -49,6 +65,15 @@ thread_local! {
     /// a hash of each one's bitcode, with its counts (a program may be
     /// emitted in several forms before one is kept).
     static WRITTEN: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
+    /// The forms of the translation tries running on this thread ([`form`]),
+    /// outermost first.
+    static FORMS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`enabled`], for its thread only.
+    pub(crate) static TEST_CENSUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -59,6 +84,10 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CENSUS.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
 }
@@ -75,14 +104,44 @@ pub fn take(dxil: &[u8]) -> Option<Census> {
         .map(|w| w.2)
 }
 
-/// Counts `m`, whose written form is `bitcode`, and keeps the result for
-/// [`take`].
-pub(crate) fn note(m: &Module, bitcode: &[u8]) {
+/// Counts `m`, whose written form is `bitcode` and which asks the host for
+/// waves of `wave` lanes, and keeps the result for [`take`], with the forms
+/// it was made in ([`form`]).
+pub(crate) fn note(m: &Module, bitcode: &[u8], wave: Option<u32>) {
     if !enabled() {
         return;
     }
-    let c = m.census();
+    let mut c = m.census();
+    c.form = FORMS.with_borrow(|f| if f.is_empty() { "plain".to_owned() } else { f.join("+") });
+    c.wave = wave.unwrap_or(0);
     WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
+}
+
+/// A try of the translator at a program in a form of its own, while it lives
+/// ([`form`]).
+#[must_use]
+pub struct Form(bool);
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        if self.0 {
+            FORMS.with_borrow_mut(|f| f.pop());
+        }
+    }
+}
+
+/// The modules this thread writes until the guard is dropped are made in the
+/// form `name` ([`Census::form`]), inside the forms of the guards that live
+/// already: one try of the translator at a program. Dropped also when the
+/// try panics (a pipeline's build is caught and its thread goes on). Nothing
+/// without [`enabled`]; nothing else reads the name, and the translation is
+/// the same.
+pub fn form(name: &'static str) -> Form {
+    let on = enabled();
+    if on {
+        FORMS.with_borrow_mut(|f| f.push(name));
+    }
+    Form(on)
 }
 
 fn kind(name: &str) -> usize {

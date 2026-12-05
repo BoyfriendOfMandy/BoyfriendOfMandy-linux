@@ -2018,6 +2018,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
+    let _form = super::census::form(if LOCAL_ANY.get() { "local waves, any mask" } else { "local waves" });
     let was = LOCAL_WAVES.replace(true);
     let r = f();
     LOCAL_WAVES.set(was);

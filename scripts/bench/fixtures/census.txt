@@ -1,0 +1,7 @@
+/data/shaders.pack@0x1000 CS_Blur_Horizontal #1111111111111111 ~aaaa1111 Cs	wave64=1	form=paired	wave=32	c_total=400	x_fcmp=4	x_div=1	x_minmax=2	x_typed_load=0	x_color=0	total=900	barrier=0	wave_op=12	guard_select=30	blocks=20
+/data/shaders.pack@0x2000 CS_Light_Tiles #2222222222222222 ~bbbb2222 Cs	wave64=1	form=wide fallback+wave-wide branches	wave=32	c_total=800	x_fcmp=10	x_div=0	x_minmax=6	x_typed_load=0	x_color=0	total=2400	barrier=24	wave_op=40	guard_select=90	blocks=60
+/data/shaders.pack@0x3000 CS_Histogram #3333333333333333 ~cccc3333 Cs	wave64=1	form=plain	wave=32	c_total=300	x_fcmp=0	x_div=0	x_minmax=0	x_typed_load=0	x_color=0	total=700	barrier=6	wave_op=8	guard_select=10	blocks=12
+/data/shaders.pack@0x4000 CS_Copy_Rows #4444444444444444 ~dddd4444 Cs	wave64=0	form=plain	wave=0	c_total=50	x_fcmp=0	x_div=0	x_minmax=0	x_typed_load=2	x_color=0	total=120	barrier=0	wave_op=0	guard_select=0	blocks=3
+/data/shaders.pack@0x5000 VS_Mesh #5555555555555555 ~eeee5555 Vs	wave64=0	form=plain	wave=0	c_total=120	x_fcmp=0	x_div=0	x_minmax=1	x_typed_load=3	x_color=0	total=380	barrier=0	wave_op=0	guard_select=0	blocks=2
+/data/shaders.pack@0x6000 PS_Mesh #6666666666666666 ~ffff6666 Ps	wave64=0	form=plain	wave=0	c_total=200	x_fcmp=3	x_div=2	x_minmax=0	x_typed_load=0	x_color=2	total=650	barrier=0	wave_op=4	guard_select=12	blocks=5
+/data/shaders.pack@0x7000 CS_Old_Census #7777777777777777 ~abab7777 Cs	wave64=0	c_total=60	total=200	barrier=0	wave_op=0
