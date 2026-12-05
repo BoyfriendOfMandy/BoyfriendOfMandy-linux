@@ -149,6 +149,43 @@ pub const MANY: usize = 64;
 /// What failed, and the kernel's error number.
 pub type Failure = (&'static str, i32);
 
+/// The runs of pages one page-map scan has room for without the switch
+/// ([`many_runs`]): 32, in a list on the stack made at every scan.
+const RUNS: usize = 32;
+
+/// The runs one scan has room for with `VICTORY_SCAN_BUFFER=1`: 4,096 (96
+/// KiB), in a list the books keep from one asking to the next
+/// ([`Books::regions`]). The kernel fills it 512 runs at a time and goes on
+/// by itself until it is full or the walk is done.
+const MANY_RUNS: usize = 4096;
+
+/// Whether [`Tracker::written`] and the look at a view that goes
+/// ([`Tracker::leave`]) give the kernel room for [`MANY_RUNS`] runs a call,
+/// in a list kept from one asking to the next (`VICTORY_SCAN_BUFFER=1`; off
+/// by default: [`RUNS`] a call, on the stack, as before). What they tell is
+/// the same either way (`a_larger_scan_buffer_tells_the_same`): the kernel
+/// names the same pages, in fewer calls.
+///
+/// Why: the audit of 2026-12-05 (`audit-report-final.md` 4.7 and section 5
+/// item 15; slice 06, 3.3) found the scan's room at 32 runs a call
+/// (`linux_abi.rs:384-417`) and one call per run of blocks side by side
+/// (`525-527`), so scattered written pages turn one asking into many
+/// calls. The submitting thread's kernel time at the boat was 34.86 %
+/// `pagemap_scan_pmd_entry` (M, perf, session H): that is mostly the walk
+/// of the page tables, which no room changes. What the room changes is the
+/// calls: a run of blocks in which the kernel finds `n` runs of written
+/// pages took `n / 32` calls, rounded up, and takes `n / 4,096` (D). The
+/// title writes some 7,000 pages a frame (M, `victory-gpu`'s `watch.rs`,
+/// the note on `early`): scattered one by one, up to some 220 calls a frame
+/// before and 2 now (D). Each call takes the address space's lock to read,
+/// makes and frees a buffer of the kernel's, and walks again the part of a
+/// page table where the last one stopped (the kernel's `do_pagemap_scan`);
+/// what that costs a call here is not measured (A).
+fn many_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCAN_BUFFER").is_some_and(|v| v == "1"))
+}
+
 struct Shown {
     file: u64,
     offset: u64,
@@ -170,6 +207,9 @@ struct Books {
     /// and the runs a scan names.
     blocks: Vec<usize>,
     found: Vec<(usize, usize)>,
+    /// The room for the kernel's answer with `VICTORY_SCAN_BUFFER=1`
+    /// ([`many_runs`]), kept the same way; empty without it.
+    regions: Vec<PageRegion>,
 }
 
 impl Books {
@@ -270,6 +310,13 @@ pub struct Tracker {
     /// Set at the first call the kernel refuses: from then on nothing is
     /// answered ([`Tracker::written`] says `None`) and nothing tracked.
     failed: OnceLock<Failure>,
+    /// The runs the books' scans have room for in a list they keep
+    /// ([`many_runs`]: [`MANY_RUNS`]); `None`: [`RUNS`] on the stack, as
+    /// before. (A tracker's own, so that a test can have both.)
+    room: Option<usize>,
+    /// The page-map scans made, for the tests.
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Tracker {
@@ -286,8 +333,17 @@ impl Tracker {
     /// Asks the kernel for what is needed and tries it on a file of its own
     /// ([`Tracker::try_kernel`]). The error names the step that failed.
     pub fn new(sys: Sys) -> Result<Tracker, Failure> {
-        let mut tracker =
-            Tracker { sys, uffd: usize::MAX, pagemap: usize::MAX, named: Named::Written, books: Mutex::default(), failed: OnceLock::new() };
+        let mut tracker = Tracker {
+            sys,
+            uffd: usize::MAX,
+            pagemap: usize::MAX,
+            named: Named::Written,
+            books: Mutex::default(),
+            failed: OnceLock::new(),
+            room: many_runs().then_some(MANY_RUNS),
+            #[cfg(test)]
+            scans: Default::default(),
+        };
         let flags = O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY;
         tracker.uffd = sys.call(SYS_USERFAULTFD, [flags, 0, 0, 0, 0, 0]).map_err(|e| ("userfaultfd", e))?;
         let wanted = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED;
@@ -381,8 +437,26 @@ impl Tracker {
     /// `named` names, with what the kernel says of each run; `clear`:
     /// protected again in the same walk, so that the next scan names only
     /// what is written from now on.
-    fn scan(&self, start: usize, end: usize, clear: bool, named: Named, mut found: impl FnMut(usize, usize, u64)) -> Result<(), i32> {
-        let mut regions = [PageRegion::default(); 32];
+    fn scan(&self, start: usize, end: usize, clear: bool, named: Named, found: impl FnMut(usize, usize, u64)) -> Result<(), i32> {
+        let mut regions = [PageRegion::default(); RUNS];
+        self.scan_into(&mut regions, start, end, clear, named, found)
+    }
+
+    /// [`Tracker::scan`] with the room the books keep (`regions`), if the
+    /// tracker has it ([`Tracker::room`]); else as before, [`RUNS`] on the
+    /// stack.
+    fn scan_kept(&self, regions: &mut Vec<PageRegion>, start: usize, end: usize, clear: bool, named: Named, found: impl FnMut(usize, usize, u64)) -> Result<(), i32> {
+        let Some(room) = self.room else {
+            return self.scan(start, end, clear, named, found);
+        };
+        if regions.len() != room {
+            regions.resize(room, PageRegion::default());
+        }
+        self.scan_into(regions, start, end, clear, named, found)
+    }
+
+    /// [`Tracker::scan`] with room for `regions.len()` runs a call.
+    fn scan_into(&self, regions: &mut [PageRegion], start: usize, end: usize, clear: bool, named: Named, mut found: impl FnMut(usize, usize, u64)) -> Result<(), i32> {
         let (inverted, any) = match named {
             Named::Written => (0, PAGE_IS_WRITTEN),
             Named::WrittenOrAway => (PAGE_IS_PRESENT, PAGE_IS_WRITTEN | PAGE_IS_PRESENT),
@@ -403,6 +477,8 @@ impl Tracker {
                 category_anyof_mask: any,
                 return_mask: PAGE_IS_WRITTEN | PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
             };
+            #[cfg(test)]
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let n = self.ioctl(self.pagemap, PAGEMAP_SCAN, &mut arg)?;
             for region in &regions[..n] {
                 found(region.start as usize, region.end as usize, region.categories);
@@ -476,7 +552,7 @@ impl Tracker {
             written.clear();
             written.resize(run.len(), 0);
             // (Protected and not there is clean: the protection is kept for a page that is dropped.)
-            let scanned = self.scan(first, last, false, Named::WrittenOrAway, |start, end, is| {
+            let scanned = self.scan_kept(&mut books.regions, first, last, false, Named::WrittenOrAway, |start, end, is| {
                 if is & PAGE_IS_WRITTEN != 0 || is & (PAGE_IS_PRESENT | PAGE_IS_SWAPPED) == 0 {
                     for block in (start.max(first) / BLOCK * BLOCK..end.min(last)).step_by(BLOCK) {
                         written[(block - first) / BLOCK] |= parts(block, start, end);
@@ -524,7 +600,7 @@ impl Tracker {
         books.addresses_of(first, last, &mut blocks);
         for run in blocks.chunk_by(|a, b| a + BLOCK == *b) {
             found.clear();
-            if let Err(error) = self.scan(run[0], run[run.len() - 1] + BLOCK, true, self.named, |start, end, _| found.push((start, end))) {
+            if let Err(error) = self.scan_kept(&mut books.regions, run[0], run[run.len() - 1] + BLOCK, true, self.named, |start, end, _| found.push((start, end))) {
                 self.fail("PAGEMAP_SCAN", error);
                 return None;
             }
@@ -690,6 +766,20 @@ mod tests {
         fn new(files: usize) -> Rig {
             let sys = sys();
             let tracker = Tracker::new(sys).expect("write tracking on this kernel");
+            Rig::of(tracker, files)
+        }
+
+        /// [`Rig::new`] with room for `room` runs a scan, in the books'
+        /// kept list, or `None`: [`RUNS`] on the stack, as before the
+        /// switch.
+        fn with_room(files: usize, room: Option<usize>) -> Rig {
+            let mut tracker = Tracker::new(sys()).expect("write tracking on this kernel");
+            tracker.room = room;
+            Rig::of(tracker, files)
+        }
+
+        fn of(tracker: Tracker, files: usize) -> Rig {
+            let sys = sys();
             let files = (0..files)
                 .map(|_| {
                     let fd = sys.call(SYS_MEMFD_CREATE, [c"victory-test".as_ptr() as usize, 1, 0, 0, 0, 0]).unwrap();
@@ -720,6 +810,11 @@ mod tests {
         fn written(&self, at: usize, blocks: usize) -> Vec<(usize, u16)> {
             let told = self.tracker.written(at, at + blocks * BLOCK).expect("tracked");
             told.into_iter().map(|(block, parts)| (block - at / BLOCK, parts)).collect()
+        }
+
+        /// The page-map scans its tracker made so far.
+        fn scans(&self) -> usize {
+            self.tracker.scans.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -1246,5 +1341,181 @@ mod tests {
             }
         }
         assert!(runs > 100, "views went where runs of blocks were shown elsewhere too: {runs}");
+    }
+
+    /// With room for more runs a call, a run of blocks in which the kernel
+    /// finds 64 runs of written pages is one scan where it was two; with
+    /// less room than the runs, the walk goes on where it stopped. What is
+    /// told is the same.
+    #[test]
+    fn a_run_of_blocks_is_one_scan_with_room_for_its_runs() {
+        let rigs = [Rig::with_room(1, None), Rig::with_room(1, Some(MANY_RUNS)), Rig::with_room(1, Some(5))];
+        let mut scans = Vec::new();
+        let mut told = Vec::new();
+        for rig in &rigs {
+            let at = rig.show(0, 0, 0, 8);
+            assert_eq!(rig.written(at, 8).len(), 8, "new there");
+            // Every other kernel page of eight blocks side by side: 64 runs.
+            for page in (0..8 * BLOCK / PAGE).step_by(2) {
+                write(at + page * PAGE);
+            }
+            let before = rig.scans();
+            told.push(rig.written(at, 8));
+            scans.push(rig.scans() - before);
+            assert_eq!(rig.written(at, 8), [], "asked and cleared");
+        }
+        assert_eq!(told[0], told[1]);
+        assert_eq!(told[0], told[2]);
+        if rigs[0].tracker.exact() {
+            assert_eq!(told[0], (0..8).map(|block| (block, 0x5555)).collect::<Vec<_>>());
+            assert_eq!(scans, [2, 1, 13], "32 runs a call, then all of them, then 5");
+        }
+    }
+
+    /// Three rigs, one with the room of before ([`RUNS`] on the stack), one
+    /// with [`MANY_RUNS`] in the books' kept list, one with room for 7: the
+    /// same random shows (blocks at several addresses among them), hides,
+    /// writes (pages one by one, and every second or third page of up to six
+    /// blocks: more runs than 32), pages dropped, tellings and askings on
+    /// all three. After every show and hide all books hold the same to tell,
+    /// and every asking tells the same. The larger room makes fewer scans.
+    #[test]
+    fn a_larger_scan_buffer_tells_the_same() {
+        const SLOTS: usize = 40;
+        let (mut fewer, mut scans) = (0, [0; 3]);
+        for seed in [3_u64, 0x2545_f491_4f6c_dd1d, 0x9e37_79b9_7f4a_7c15] {
+            let rigs = [Rig::with_room(2, None), Rig::with_room(2, Some(MANY_RUNS)), Rig::with_room(2, Some(7))];
+            let mut state = seed;
+            let mut rng = move |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let same = |what: &str, step: usize| {
+                let left: Vec<_> = rigs.iter().map(left).collect();
+                assert!(left.iter().all(|l| *l == left[0]), "seed {seed:#x}, step {step}: {what}");
+            };
+            let mut shown = [false; SLOTS];
+            for step in 0..1500 {
+                match rng(16) {
+                    0..=3 => {
+                        let (slot, file, from, blocks) = (rng(SLOTS - 6), rng(2), rng(10), 1 + rng(6));
+                        for rig in &rigs {
+                            rig.show(slot, file, from, blocks);
+                        }
+                        shown[slot..slot + blocks].fill(true);
+                        same("show", step);
+                    }
+                    4..=5 => {
+                        let (slot, blocks) = (rng(SLOTS - 5), 1 + rng(5));
+                        for rig in &rigs {
+                            rig.hide(rig.space + slot * BLOCK, blocks);
+                        }
+                        shown[slot..slot + blocks].fill(false);
+                        same("hide", step);
+                    }
+                    6..=7 => {
+                        let (slot, page, byte) = (rng(SLOTS), rng(16), rng(PAGE));
+                        if shown[slot] {
+                            for rig in &rigs {
+                                write(rig.space + slot * BLOCK + page * PAGE + byte);
+                            }
+                        }
+                    }
+                    8..=10 => {
+                        // Scattered: every second or third page of blocks shown side by side.
+                        let (slot, blocks, stride, from) = (rng(SLOTS - 6), 1 + rng(6), 2 + rng(2), rng(3));
+                        if shown[slot..slot + blocks].iter().all(|&s| s) {
+                            for rig in &rigs {
+                                for page in (from..blocks * BLOCK / PAGE).step_by(stride) {
+                                    write(rig.space + slot * BLOCK + page * PAGE);
+                                }
+                            }
+                        }
+                    }
+                    11 => {
+                        // Pages dropped from the page tables (counted as written when a view goes).
+                        let (slot, page, pages) = (rng(SLOTS), rng(16), 1 + rng(20));
+                        if shown[slot..(slot + (page + pages).div_ceil(16)).min(SLOTS)].iter().all(|&s| s) {
+                            for rig in &rigs {
+                                let at = rig.space + slot * BLOCK + page * PAGE;
+                                sys().call(SYS_MADVISE, [at, pages * PAGE, MADV_DONTNEED, 0, 0, 0]).unwrap();
+                            }
+                        }
+                    }
+                    12 => {
+                        let (at, len) = (rng(SLOTS * BLOCK), rng(3 * BLOCK));
+                        for rig in &rigs {
+                            rig.tracker.told(rig.space + at, len);
+                        }
+                    }
+                    _ => {
+                        // Now and then all of the space: more runs found at once.
+                        let all = rng(3) == 0;
+                        let (at, len) = if all { (0, SLOTS * BLOCK) } else { (rng(SLOTS * BLOCK), rng(8 * BLOCK)) };
+                        let before: Vec<usize> = rigs.iter().map(Rig::scans).collect();
+                        let answers: Vec<Vec<(usize, u16)>> = rigs
+                            .iter()
+                            .map(|rig| {
+                                let told = rig.tracker.written(rig.space + at, rig.space + at + len).expect("tracked");
+                                told.into_iter().map(|(block, parts)| (block - rig.space / BLOCK, parts)).collect()
+                            })
+                            .collect();
+                        assert_eq!(answers[0], answers[1], "seed {seed:#x}, step {step}: {at:#x} {len:#x}");
+                        assert_eq!(answers[0], answers[2], "seed {seed:#x}, step {step}: {at:#x} {len:#x}, room for 7");
+                        fewer += usize::from(rigs[1].scans() - before[1] < rigs[0].scans() - before[0]);
+                    }
+                }
+            }
+            same("at the end", 1500);
+            for (k, rig) in rigs.iter().enumerate() {
+                assert_eq!(rig.tracker.failure(), None);
+                scans[k] += rig.scans();
+            }
+        }
+        assert!(fewer > 20, "askings that found more than 32 runs: {fewer}");
+        assert!(scans[1] < scans[0] && scans[0] < scans[2], "scans with room for 32, 4,096 and 7 runs: {scans:?}");
+    }
+
+    /// Why a view shown anew is told whole (`Tracker::show`), even where it
+    /// shows the same page at the same address as before: its bytes there
+    /// may have changed while it was away, in ways the books cannot see
+    /// once the address is in none of them (`Books::forget`). Each case
+    /// below would be lost if "wholly written" were dropped for the same
+    /// page shown again (the audit's 4.7: 7 to 13 MB a frame told so).
+    #[test]
+    fn a_page_shown_again_tells_what_changed_while_it_was_away() {
+        let rig = Rig::new(1);
+        let told_at = |at: usize, page: usize| {
+            let told = rig.written(at, 1);
+            told.len() == 1 && told[0].0 == 0 && told[0].1 & 1 << page != 0
+        };
+        // Written through another view of the page while away, and asked
+        // about there: the note is cleared where it was found, and the
+        // address that went is in no book to be told.
+        let (a, b) = (rig.show(0, 0, 3, 1), rig.show(8, 0, 3, 1));
+        rig.written(rig.space, 32);
+        rig.hide(a, 1);
+        write(b + 4 * PAGE);
+        assert_eq!(rig.written(b, 1), [(0, 1 << 4)]);
+        assert!(told_at(rig.show(0, 0, 3, 1), 4), "written through another view while away");
+        // Written through the address itself, never asked about, by a page
+        // shown nowhere else: the kernel's note goes with the mapping.
+        let c = rig.show(16, 0, 5, 1);
+        rig.written(c, 1);
+        write(c + 2 * PAGE);
+        rig.hide(c, 1);
+        assert!(told_at(rig.show(16, 0, 5, 1), 2), "written there before it went");
+        // Written while shown nowhere, through a mapping the tracker does not
+        // know (as the runtime's own view of a section, which the storage
+        // reads write into: told only where the page is shown then).
+        rig.written(c, 1);
+        rig.hide(c, 1);
+        let other = sys().call(SYS_MMAP, [0, BLOCK, PROT_READ_WRITE, MAP_SHARED, rig.files[0], 5 * BLOCK]).unwrap();
+        write(other + 11 * PAGE);
+        sys().call(SYS_MUNMAP, [other, BLOCK, 0, 0, 0, 0]).unwrap();
+        assert!(told_at(rig.show(16, 0, 5, 1), 11), "written while shown nowhere");
+        assert_eq!(rig.tracker.failure(), None);
     }
 }
