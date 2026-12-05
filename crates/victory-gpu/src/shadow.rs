@@ -2069,7 +2069,7 @@ pub(crate) fn wait_spin() -> u64 {
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
-fn wide_threads() -> usize {
+pub(crate) fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
@@ -2146,9 +2146,28 @@ thread_local! {
 
 /// Runs a job of [`wide`]'s, noted as one ([`IN_WIDE`]).
 fn in_wide_job(job: Job) {
+    in_wide(job);
+}
+
+/// Runs `work` noted as a job of [`wide`]'s ([`IN_WIDE`]).
+fn in_wide<T>(work: impl FnOnce() -> T) -> T {
     let was = IN_WIDE.replace(true);
-    job();
+    let done = work();
     IN_WIDE.set(was);
+    done
+}
+
+/// Whether a spread from this thread is done here, all of it ([`wide_nested`]).
+fn wide_in_place() -> bool {
+    IN_WIDE.get() && wide_nested()
+}
+
+/// Calls `work` with every number below `count`, as jobs of [`wide`]'s on the
+/// one pool (`VICTORY_ONE_POOL=1`, `crate::spread`): this thread and at most
+/// as many helpers as [`wide`] keeps, with no job boxed and no queue.
+fn spread_wide(count: usize, work: &(dyn Fn(usize) + Sync)) {
+    let _wide = crate::timeline::span("work spread over threads");
+    crate::spread::each(wide_threads(), count, &|i| in_wide(|| work(i)));
 }
 
 /// Whether a job of [`wide`]'s does work it spreads itself, in place
@@ -2177,10 +2196,20 @@ static WIDE_NESTED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 || IN_WIDE.get() && wide_nested() {
+    if jobs.len() < 2 || wide_in_place() {
         for job in jobs {
             job();
         }
+        return;
+    }
+    if crate::spread::on() {
+        // Each number is handed out once: each job is taken once.
+        let jobs: Vec<Mutex<Option<Job>>> = jobs.into_iter().map(|job| Mutex::new(Some(job))).collect();
+        spread_wide(jobs.len(), &|i| {
+            if let Some(job) = jobs[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                job();
+            }
+        });
         return;
     }
     let workers = workers();
@@ -2245,6 +2274,15 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if crate::spread::on() {
+        // (As `wide` does for fewer than two jobs, or in place.)
+        if n < 2 || wide_in_place() {
+            (0..n).for_each(work);
+        } else {
+            spread_wide(n, &work);
+        }
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -2297,6 +2335,20 @@ pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl F
     let threads = (wide_threads() + 1).min(shares(n, single, chunk));
     if threads < 2 {
         (0..n).for_each(work);
+        return;
+    }
+    if crate::spread::on() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let share = |_: usize| {
+            while let Some((from, to)) = claim(&next, n, single, chunk) {
+                (from..to).for_each(&work);
+            }
+        };
+        if wide_in_place() {
+            (0..threads).for_each(share);
+        } else {
+            spread_wide(threads, &share);
+        }
         return;
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2540,8 +2592,9 @@ mod wide_tests {
     /// What a pass costs beyond its work (`VICTORY_PASSES_HOT`): passes of
     /// as many pieces as there are threads, each 20 us of work, with 300 us
     /// of the submitting thread's own work between them (as between a
-    /// submission's passes), as before (the helpers asleep between passes)
-    /// and with the helpers kept awake. Run with `cargo test --release -p
+    /// submission's passes), as before (the helpers asleep between passes),
+    /// with the helpers kept awake, and on the one pool (`crate::spread`,
+    /// its caller waiting awake 50 us at most). Run with `cargo test --release -p
     /// victory-gpu -- --ignored --nocapture pass_overhead`.
     #[test]
     #[ignore = "benchmark"]
@@ -2565,8 +2618,9 @@ mod wide_tests {
                 })
             })
             .collect();
-        for (name, hot) in [("as before", 0), ("helpers hot", 2000)] {
+        for (name, hot, one_pool) in [("as before", 0, false), ("helpers hot", 2000, false), ("one pool (VICTORY_ONE_POOL=1)", 0, true)] {
             super::set_passes_hot(Some(hot));
+            crate::spread::set_on_here(Some(one_pool));
             let _hot = super::hot();
             let mut took: Vec<f64> = Vec::with_capacity(PASSES);
             for _ in 0..PASSES {
@@ -2587,6 +2641,7 @@ mod wide_tests {
             );
         }
         super::set_passes_hot(None);
+        crate::spread::set_on_here(None);
         stop.store(true, Ordering::Relaxed);
         busy_threads.into_iter().for_each(|t| t.join().unwrap());
     }
@@ -2659,6 +2714,59 @@ mod wide_tests {
             wide(jobs);
             assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
         }
+    }
+
+    /// The one pool (`VICTORY_ONE_POOL=1`, `crate::spread`) does what the
+    /// kept threads do, from many callers at once: every job and every
+    /// number once, and the same bytes written, through `wide`, `wide_each`
+    /// and `wide_each_from` (one at a time and in chunks).
+    #[test]
+    fn the_one_pool_does_the_same_work() {
+        /// What each number is made into.
+        fn made(caller: usize, i: usize) -> usize {
+            (i.wrapping_mul(0x9e37_79b9) ^ (caller << 20)).rotate_left(11)
+        }
+        /// The results of every way of spreading, and how often each number
+        /// was called, with the switch as `one_pool` says on this thread.
+        fn spread_all(one_pool: bool, caller: usize, n: usize) -> (Vec<usize>, Vec<u32>) {
+            crate::spread::set_on_here(Some(one_pool));
+            let out: Arc<Vec<AtomicUsize>> = Arc::new((0..4 * n).map(|_| AtomicUsize::new(0)).collect());
+            let calls: Arc<Vec<std::sync::atomic::AtomicU32>> =
+                Arc::new((0..4 * n).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+            let note = move |out: &Arc<Vec<AtomicUsize>>, calls: &Arc<Vec<std::sync::atomic::AtomicU32>>, at: usize| {
+                calls[at].fetch_add(1, Ordering::Relaxed);
+                out[at].store(made(caller, at), Ordering::Relaxed);
+            };
+            let jobs: Vec<Job> = (0..n)
+                .map(|i| {
+                    let (out, calls) = (out.clone(), calls.clone());
+                    Box::new(move || note(&out, &calls, i)) as Job
+                })
+                .collect();
+            wide(jobs);
+            let (o, c) = (out.clone(), calls.clone());
+            super::wide_each(n, move |i| note(&o, &c, n + i));
+            let (o, c) = (out.clone(), calls.clone());
+            super::wide_each_from(n, n / 5, 1, move |i| note(&o, &c, 2 * n + i));
+            let (o, c) = (out.clone(), calls.clone());
+            super::wide_each_from(n, n / 5, 7, move |i| note(&o, &c, 3 * n + i));
+            crate::spread::set_on_here(None);
+            (out.iter().map(|o| o.load(Ordering::Relaxed)).collect(), calls.iter().map(|c| c.load(Ordering::Relaxed)).collect())
+        }
+        std::thread::scope(|s| {
+            for caller in 0..12usize {
+                s.spawn(move || {
+                    for n in [0usize, 1, 2, 3, 9, 64, 517] {
+                        let (before, called_before) = spread_all(false, caller, n);
+                        let (now, called_now) = spread_all(true, caller, n);
+                        assert!(called_before.iter().all(|&c| c == 1), "{n}: each once, as before");
+                        assert!(called_now.iter().all(|&c| c == 1), "{n}: each once, in the one pool");
+                        assert_eq!(before, now, "{n}: the same bytes");
+                        assert_eq!(now, (0..4 * n).map(|at| made(caller, at)).collect::<Vec<_>>());
+                    }
+                });
+            }
+        });
     }
 
     /// Copies cut into jobs copy every byte once: long ones, short ones

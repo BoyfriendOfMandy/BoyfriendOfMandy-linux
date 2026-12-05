@@ -336,21 +336,48 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
     Some((work, state.next - 1))
 }
 
-/// [`Pool::each`] on the threads kept for landing.
+/// [`Pool::each`] on the threads kept for landing (with `VICTORY_ONE_POOL=1`,
+/// on as many of the one pool's: `crate::spread`).
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if crate::spread::on() {
+        return crate::spread::each(threads() - 1, count, f);
+    }
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
-/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
-pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
-    static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("victory-under", threads.clamp(1, 16))
+/// The threads [`each_under`] spreads over, its caller counted.
+fn under_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize).clamp(1, 16)
     })
-    .each(count, f);
+}
+
+/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
+/// (`VICTORY_UNDER_THREADS`, 6 with this one; with `VICTORY_ONE_POOL=1`, as
+/// many of the one pool's).
+pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if crate::spread::on() {
+        return crate::spread::each(under_threads() - 1, count, f);
+    }
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-under", under_threads())).each(count, f);
+}
+
+/// The threads [`each_view`] spreads over, its caller counted.
+fn view_threads(records: bool) -> usize {
+    static THREADS: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
+    *THREADS[usize::from(records)].get_or_init(|| {
+        let asked = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        asked.unwrap_or(if records { 6usize } else { 4 }).clamp(1, 16)
+    })
+}
+
+/// The most helpers any of these pools has, its caller not counted: the one
+/// pool has as many (`crate::spread`).
+pub(crate) fn most_helpers() -> usize {
+    [threads(), under_threads(), view_threads(false), view_threads(true)].into_iter().max().unwrap_or(1) - 1
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
@@ -358,13 +385,15 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// on this one alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
+/// (With `VICTORY_ONE_POOL=1` each takes the one pool's helpers that are idle,
+/// as many as it had at most, and neither waits for the other.)
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if crate::spread::on() {
+        return crate::spread::each(view_threads(records) - 1, count, f);
+    }
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
-        .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
-        })
+        .get_or_init(|| Pool::new(if records { "victory-records" } else { "victory-views" }, view_threads(records)))
         .each(count, f);
 }
 
