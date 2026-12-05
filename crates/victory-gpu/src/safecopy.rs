@@ -222,6 +222,40 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_take",
+    ".globl victory_safe_take_at",
+    ".globl victory_safe_take_after",
+    ".globl victory_safe_take_failed",
+    // rcx title memory, rdx a copy of it (ours), r8 records of 32 bytes, r9
+    // a byte per record: each record of title memory is read once and
+    // compared with the copy's by dwords; the dwords that differ get their
+    // bits in the record's byte (dword n: bit n), and a record in which any
+    // differs goes over the copy's. rax: the records left when a page of
+    // title memory could not be read (0: all done, and those before it are).
+    "victory_safe_take:",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_take_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_take_after:",
+    "vpcmpeqd ymm1, ymm0, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "mov byte ptr [r9], al",
+    "jz 4f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r9",
+    "dec r8",
+    "jnz 2b",
+    "3:",
+    "victory_safe_take_failed:",
+    "vzeroupper",
+    "mov rax, r8",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -241,6 +275,10 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_take(title: *const u8, held: *mut u8, records: usize, masks: *mut u8) -> usize;
+    fn victory_safe_take_at();
+    fn victory_safe_take_after();
+    fn victory_safe_take_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -258,6 +296,26 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+}
+
+/// Title memory taken into a copy of it in one pass: each of the `records`
+/// records of 32 bytes at `title` is read once and compared, dword by dword,
+/// with the one at `held`; the dwords that differ get their bits in the
+/// record's byte of `masks` (dword n of the record: bit n, 0 where none
+/// differs), and a record in which any differs goes over the one in `held`
+/// (its other dwords are the same). Returns the records left when a page of
+/// title memory could not be read (0: all done): those before it are done,
+/// the others and their bytes of `masks` are as they were.
+///
+/// # Safety
+/// `held` holds `records * 32` bytes of ours that nothing else reads or
+/// writes meanwhile, and `masks` at least `records` bytes; `title` is as
+/// [`copy`]'s source. [`on`] must have been asked.
+pub(crate) unsafe fn take(title: *const u8, held: *mut u8, records: usize, masks: &mut [u8]) -> usize {
+    assert!(masks.len() >= records);
+    // SAFETY: a fault reading title memory leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_take(title, held, records, masks.as_mut_ptr()) }
 }
 
 /// What [`merge`] did.
@@ -501,6 +559,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_take_at as *const () as usize, victory_safe_take_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_take_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -918,6 +980,53 @@ mod tests {
         assert_eq!(found, [0]);
         assert_eq!(seen[..32], title[..32]);
         assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
+    }
+
+    /// Each record is read once: the dwords that differ get their bits and
+    /// the record goes over the copy's; a page that is not there stops it,
+    /// with the records before it done and the others as they were.
+    #[test]
+    fn taken_records_hold_the_dwords_that_differed() {
+        assert!(on());
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        let records: usize = (3 << 12) / 32;
+        // SAFETY: inside the allocation.
+        let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
+        let mut held = title.clone();
+        // (record, dword, byte in it): the masks they make.
+        let changes = [(0usize, 0usize, 0usize), (0, 7, 3), (1, 3, 1), (1, 4, 2), (63, 5, 0), (64, 0, 3), (200, 1, 1), (383, 7, 3)];
+        let mut want = vec![0u8; records];
+        for &(record, dword, byte) in &changes {
+            held[record * 32 + dword * 4 + byte] ^= 0x5A;
+            want[record] |= 1 << dword;
+        }
+        let mut masks = vec![0xEEu8; records];
+        // SAFETY: inside the allocation; `held` and `masks` are ours.
+        assert_eq!(unsafe { take(pages.0, held.as_mut_ptr(), records, &mut masks) }, 0);
+        assert_eq!(masks, want);
+        assert_eq!(held, title);
+        // SAFETY: as above.
+        assert_eq!(unsafe { take(pages.0, held.as_mut_ptr(), records, &mut masks) }, 0);
+        assert!(masks.iter().all(|&m| m == 0));
+        // The second page is not there: records 0 and 200 (on the third) differ.
+        for n in [0usize, 200] {
+            held[n * 32 + 4] ^= 0x22;
+        }
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        masks.fill(0xEE);
+        // SAFETY: as above; the page that is not there stops the call.
+        let left = unsafe { take(pages.0, held.as_mut_ptr(), records, &mut masks) };
+        assert_eq!(left, records - 128, "the records from the second page on");
+        assert_eq!(masks[0], 0b10);
+        assert!(masks[1..128].iter().all(|&m| m == 0));
+        assert!(masks[128..].iter().all(|&m| m == 0xEE));
+        assert_eq!(held[..32], title[..32]);
+        assert_ne!(held[200 * 32..201 * 32], title[200 * 32..201 * 32]);
+        // Nothing to take: nothing read.
+        // SAFETY: no record; the address is no one's.
+        assert_eq!(unsafe { take(std::ptr::without_provenance(0x1000), held.as_mut_ptr(), 0, &mut masks) }, 0);
     }
 
     /// The dwords that changed are stored, and no byte of any other, at
