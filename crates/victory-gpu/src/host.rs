@@ -7784,133 +7784,153 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut upload_slot = None;
+        // The list that sends what changed. `own`: the submission's own bytes
+        // (`send`), which the list reads, and the copy queue first when it
+        // takes them up; `filled` returns once they are all in their memory
+        // (`send::fill_beside`).
+        let mut record = |own: Option<&send::Own>, filled: &dyn Fn()| {
+            if !dirty.is_empty() {
+                let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                    fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                };
+                let _recording = crate::timeline::span("copies in the card's memory: the list");
+                let (allocator, list) = &sync;
+                // SAFETY: the list's last run finished (it ran ahead of a
+                // submission that was waited for, and came back after that);
+                // live buffers, and the ranges lie in them.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                        #[cfg(feature = "diagnostics")]
+                        let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
+                        if upcheck::on() {
+                            looks = upcheck::record(self, list, &dirty);
+                        }
+                        // Every copy first, then one barrier call, then every
+                        // pass: a wait between each copy and its pass had the
+                        // card do them one after the other.
+                        let mut sent = Vec::new();
+                        let mut transitioned = Vec::new();
+                        if let Some(own) = own {
+                            // Only the private snapshot is immutable for the entire
+                            // asynchronous transfer. Keep shared staging on DIRECT.
+                            if upq::on() && looks.is_none() {
+                                let (source, used) = own.source();
+                                if upq::wants(used) {
+                                    // The copy queue reads the memory.
+                                    filled();
+                                    upload_slot = upq::send(self, &self.queue, source, used);
+                                    if upload_slot.is_none() && used != 0 {
+                                        upq::fallback();
+                                    }
+                                }
+                            }
+                            own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
+                                upload_slot.as_ref().and_then(upq::Slot::bounce));
+                        }
+                        for (shadow, ranges) in &dirty {
+                            let Some((staging, before, _)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            if own.is_none() {
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                }
+                            }
+                            let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                            crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                            if own.is_none() && before.is_some() && !ranges.is_empty() {
+                                let raw = shadow.buffer.as_raw();
+                                if !transitioned.contains(&raw) {
+                                    transitioned.push(raw);
+                                    sent.push(transition(
+                                        &shadow.buffer,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    ));
+                                }
+                            }
+                        }
+                        if !sent.is_empty() {
+                            list.ResourceBarrier(&sent);
+                        }
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (shadow, ranges) in &dirty {
+                            let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            // No twin (it cost the card the copy's size again,
+                            // 399 MB in run 75): `before` holds a 128-bit hash
+                            // of each 64 KiB piece. The pieces just sent up are
+                            // hashed again, all of them the first time; the
+                            // compare after the lists hashes the declared
+                            // pieces and flags those whose hash is another.
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
+                            list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            let joins = rehash_runs() || own.is_some();
+                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                vec![shadow.card_run(0, usize::MAX)]
+                            } else {
+                                // (In order: the next of the same piece, of the
+                                // tens of thousands there are, says nothing.)
+                                let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                                for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                                    match runs.last_mut() {
+                                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                        _ => runs.push(run),
+                                    }
+                                }
+                                runs
+                            };
+                            // The same pieces in fewer passes (`rehash_runs`).
+                            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                            // Pending pieces keep their hashes (`lazy`).
+                            let runs = if lazy::on(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                lazy::hold_back(shadow, runs)
+                            } else {
+                                runs
+                            };
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                            for run in runs {
+                                card_pass(list, &run, size as u32, 0, 0);
+                            }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        ownstamps::end(self, list, stamp);
+                        list.Close()?;
+                        // The list reads the memory.
+                        filled();
+                        self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })()
+                };
+                if let Err(e) = recorded {
+                    fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                }
+                used.push((false, sync));
+            }
+        };
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
-        taking.end();
-        if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
-                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
-            };
-            let _recording = crate::timeline::span("copies in the card's memory: the list");
-            let (allocator, list) = &sync;
-            // SAFETY: the list's last run finished (it ran ahead of a
-            // submission that was waited for, and came back after that);
-            // live buffers, and the ranges lie in them.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    #[cfg(feature = "diagnostics")]
-                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
-                    if upcheck::on() {
-                        looks = upcheck::record(self, list, &dirty);
-                    }
-                    // Every copy first, then one barrier call, then every
-                    // pass: a wait between each copy and its pass had the
-                    // card do them one after the other.
-                    let mut sent = Vec::new();
-                    let mut transitioned = Vec::new();
-                    if let Some(own) = &own {
-                        // Only the private snapshot is immutable for the entire
-                        // asynchronous transfer. Keep shared staging on DIRECT.
-                        if upq::on() && looks.is_none() {
-                            let (source, used) = own.source();
-                            if upq::wants(used) {
-                                upload_slot = upq::send(self, &self.queue, source, used);
-                                if upload_slot.is_none() && used != 0 {
-                                    upq::fallback();
-                                }
-                            }
-                        }
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            upload_slot.as_ref().and_then(upq::Slot::bounce));
-                    }
-                    for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        if own.is_none() {
-                            for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            }
-                        }
-                        let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                        crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                        #[cfg(feature = "diagnostics")]
-                        traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
-                            let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
-                                sent.push(transition(
-                                    &shadow.buffer,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
-                            }
-                        }
-                    }
-                    if !sent.is_empty() {
-                        list.ResourceBarrier(&sent);
-                    }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
-                        let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
-                        list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
-                                }
-                            }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        // Pending pieces keep their hashes (`lazy`).
-                        let runs = if lazy::on(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            lazy::hold_back(shadow, runs)
-                        } else {
-                            runs
-                        };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
-                        }
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    ownstamps::end(self, list, stamp);
-                    list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })()
-            };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
-            }
-            used.push((false, sync));
-        }
+        let own = if send::own() && send::fill_beside() {
+            let (own, ()) = send::take_beside(self, &dirty, |own, filled| {
+                taking.end();
+                record(own, filled);
+            });
+            own
+        } else {
+            let own = if send::own() { send::take(self, &dirty) } else { None };
+            taking.end();
+            record(own.as_ref(), &|| {});
+            own
+        };
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),

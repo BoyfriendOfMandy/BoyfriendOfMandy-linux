@@ -285,17 +285,63 @@ impl Pool {
         }
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the lifetime is left out only until this call returns, and
-        // it does not before no helper is inside `f` and none can enter.
-        let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
-        let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
-        drop(state);
+        self.begin(count, f);
         if count > self.threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
         }
+        self.join(f);
+    }
+
+    /// [`Pool::each`], with `beside` run on this thread meanwhile: the
+    /// helpers begin on `f` at once, and this thread joins them when `beside`
+    /// calls the function it is handed, which returns when every call of `f`
+    /// has (a second call does nothing), or else when `beside` returns.
+    /// Returns what `beside` does, and only once every call of `f` has
+    /// returned, whether `beside` returned or panicked. `beside` must not use
+    /// this pool: its turn is held.
+    fn each_beside<R>(&self, count: usize, f: &(dyn Fn(usize) + Sync), beside: impl FnOnce(&dyn Fn()) -> R) -> R {
+        if count == 0 || self.threads < 2 {
+            // No helper to hand it to: all of it first, on this thread.
+            (0..count).for_each(f);
+            return beside(&|| {});
+        }
+        let _spread = crate::timeline::span("landing: spread over threads beside other work");
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.begin(count, f);
+        // This thread is at other work: a helper for each number, up to all.
+        if count >= self.threads - 1 {
+            self.more.notify_all();
+        } else {
+            (0..count).for_each(|_| self.more.notify_one());
+        }
+        let joined = std::cell::Cell::new(false);
+        let join = || {
+            if !joined.replace(true) {
+                self.join(f);
+            }
+        };
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| beside(&join)));
+        join();
+        done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// Hands a batch to the helpers, under the turn; they begin when told.
+    /// The caller calls [`Pool::join`] before it returns.
+    fn begin(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        // SAFETY: the lifetime is left out only until the caller's call
+        // returns, and it does not before `join` has, which is when no helper
+        // is inside `f` and none can enter.
+        let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
+        let mut state = self.state();
+        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+    }
+
+    /// This thread takes the numbers of the batch that are left; returns when
+    /// no helper is inside `f` any more and none can enter, then passes on a
+    /// panic of a call, if there was one.
+    fn join(&self, f: &(dyn Fn(usize) + Sync)) {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
                 let Some((_, i)) = take(&mut self.state()) else { break };
@@ -361,8 +407,21 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     if crate::spread::on() {
         return crate::spread::each(under_threads() - 1, count, f);
     }
+    under().each(count, f);
+}
+
+/// The threads kept for the title's bytes under flights' writes
+/// ([`under_threads`]), as one pool of their own.
+fn under() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-under", under_threads())).each(count, f);
+    POOL.get_or_init(|| Pool::new("victory-under", under_threads()))
+}
+
+/// [`Pool::each_beside`] on the same threads as [`each_under`] (the
+/// submission's own bytes, `crate::host::send`). Always the pool of its own:
+/// `VICTORY_ONE_POOL` does not apply to it.
+pub(crate) fn each_under_beside<R>(count: usize, f: &(dyn Fn(usize) + Sync), beside: impl FnOnce(&dyn Fn()) -> R) -> R {
+    under().each_beside(count, f, beside)
 }
 
 /// The threads [`each_view`] spreads over, its caller counted.
