@@ -564,6 +564,10 @@ def report(path, defaults):
         if h.startswith("note: ") and "vm.max_map_count" in h:
             out.append("WARNING: three Linux defaults were off in this run (vm.max_map_count too low): its numbers "
                        "do not compare with runs that had them")
+        # A switch the build did not know (play.sh looks for its name in the executable): the run measured nothing
+        # of it, whatever its numbers say.
+        if h.startswith("note: switches this build of victory.exe does not know"):
+            out.append("WARNING: " + scrub(h[len("note: "):], 300))
     for h in head:
         if h.startswith("note: "):
             out.append(scrub(h, 300))

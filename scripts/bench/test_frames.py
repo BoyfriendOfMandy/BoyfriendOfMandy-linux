@@ -981,6 +981,53 @@ class Playtest(unittest.TestCase):
         self.assertIn('"VICTORY_RELAY_EACH"', sources)
         self.assertNotIn("VICTORY_RELAY_EACH", linux, "off unless a run asks for it")
         self.assertNotIn("VICTORY_RELAY_EACH", defaults, "not in the launcher's settings")
+        # The independent audit's fixes (2026-12-05): each behind a switch the layer reads, off in play.sh and the
+        # launcher, a run of its own and, where the switch can turn while the title runs, an in-run A/B. None is in
+        # the default or second lists.
+        fixes = {
+            "clamponce": ["VICTORY_CLAMP_ONCE=1"], "abclamponce": ["VICTORY_AB=10,VICTORY_CLAMP_ONCE"],
+            "clamponce1": ["VICTORY_INDIRECT_BATCH=1", "VICTORY_CLAMP_ONCE=1"],
+            "rootintern": ["VICTORY_ROOT_INTERN=1"], "scanbuf": ["VICTORY_SCAN_BUFFER=1"],
+            "askindex": ["VICTORY_ASK_INDEX=1"],
+            "slotblocks": ["VICTORY_SLOT_BLOCKS=1"], "abslotblocks": ["VICTORY_AB=10,VICTORY_SLOT_BLOCKS"],
+            "hostqueries": ["VICTORY_HOST_QUERIES_KEPT=1"], "abhostqueries": ["VICTORY_AB=10,VICTORY_HOST_QUERIES_KEPT"],
+            "targetviews": ["VICTORY_TARGET_VIEWS_KEPT=1"], "abtargetviews": ["VICTORY_AB=10,VICTORY_TARGET_VIEWS_KEPT"],
+            "memcpysize": ["VICTORY_OWN_MEMCPY=2"], "dspworker": ["VICTORY_DSP_WORKER=1"],
+            "xordetile": ["VICTORY_XOR_DETILE_TABLES=1"],
+            "onepass": ["VICTORY_REFRESH_ONE_PASS=1"], "abonepass": ["VICTORY_AB=10,VICTORY_REFRESH_ONE_PASS"],
+            "onepassblocks": ["VICTORY_TAKE_BLOCKS=1", "VICTORY_REFRESH_ONE_PASS=1"],
+            "boundwaits": ["VICTORY_BOUNDED_WAITS=1"], "boundwaits2": ["VICTORY_BOUNDED_WAITS=1"],
+            "linebyqueue": ["VICTORY_LINE_BY_QUEUE=1"], "ablinebyqueue": ["VICTORY_AB=10,VICTORY_LINE_BY_QUEUE"],
+            "keysnapshot": ["VICTORY_KEYBOARD_SNAPSHOT=1"],
+            "eventcheck": ["VICTORY_EVENT_CHECK=1"], "eventcheckall": ["VICTORY_EVENT_CHECK=all"],
+            "stagingrecord": ["VICTORY_STAGING_IN_RECORD=1"],
+            "sendbar": ["VICTORY_SEND_BAR=1"], "sendbeside": ["VICTORY_SEND_FILL_BESIDE=1"],
+            "sendbarbeside": ["VICTORY_SEND_BAR=1", "VICTORY_SEND_FILL_BESIDE=1"],
+            "absendbeside": ["VICTORY_AB=10,VICTORY_SEND_FILL_BESIDE"],
+            "absendbarbeside": ["VICTORY_SEND_BAR=1", "VICTORY_AB=10,VICTORY_SEND_FILL_BESIDE"],
+            "freecontainers": ["VICTORY_FREE_CONTAINERS=1"],
+            "abfreecontainers": ["VICTORY_AB=10,VICTORY_FREE_CONTAINERS"],
+            "onepool": ["VICTORY_ONE_POOL=1"], "abonepool": ["VICTORY_AB=10,VICTORY_ONE_POOL"],
+            "fencewaiters": ["VICTORY_FENCE_WAITERS=1"], "abfencewaiters": ["VICTORY_AB=10,VICTORY_FENCE_WAITERS"],
+            "relaywalk": ["VICTORY_RELAY_WALK=1"], "abrelaywalk": ["VICTORY_AB=10,VICTORY_RELAY_WALK"],
+            "askgroupcheck": ["VICTORY_ASK_GROUP=check"],
+            "smallbatch": ["VICTORY_HOST_QUERIES_KEPT=1", "VICTORY_TARGET_VIEWS_KEPT=1", "VICTORY_STAGING_IN_RECORD=1",
+                           "VICTORY_ASK_INDEX=1", "VICTORY_SCAN_BUFFER=1", "VICTORY_RELAY_WALK=1",
+                           "VICTORY_FENCE_WAITERS=1"],
+            "auditcounts": ["VICTORY_EVENT_CHECK=1", "VICTORY_ASK_GROUP=check"],
+        }
+        for name, switches in fixes.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            for switch in switches:
+                for key in [switch.split("=", 1)[0]] + switch.split("=", 1)[1].split(",")[1:]:
+                    if key == "VICTORY_AB":
+                        continue
+                    self.assertTrue(f'"{key}"' in sources, f"{key} is not read by the layer")
+                    if key != "VICTORY_INDIRECT_BATCH":
+                        self.assertNotIn(key, linux, f"{key}: off unless a run asks for it")
+                        self.assertNotIn(key, defaults, f"{key}: not in the launcher's settings")
         self.assertIn('asked_for!("VICTORY_PAGES_BESIDE")', sources)
         with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
             table = [line.rstrip("\n").split("|") for line in f]
@@ -1132,7 +1179,7 @@ exit "${EXIT:-0}"
 
 
 class PlaySh(unittest.TestCase):
-    def run_play(self, d, expect=0, system32=(), **extra):
+    def run_play(self, d, expect=0, system32=(), exe_holds="", **extra):
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
         proton = os.path.join(d, "proton")
@@ -1140,7 +1187,7 @@ class PlaySh(unittest.TestCase):
         for tool in ("wine", "wineserver"):
             os.chmod(write(os.path.join(proton, "files", "bin"), tool, FAKE_TOOL), 0o755)
         write(proton, "version", "1 GE-Proton-test\n")
-        exe = write(d, "victory.exe", "")
+        exe = write(d, "victory.exe", exe_holds)
         game = write(d, "game.exe", "")
         prefix = os.path.join(d, "prefix")
         os.makedirs(os.path.join(prefix, "pfx"))  # made already: no Proton launcher run
@@ -1157,6 +1204,29 @@ class PlaySh(unittest.TestCase):
         self.assertEqual(done.returncode, expect, done.stderr)
         with open(calls) as f:
             return f.read().splitlines(), os.path.join(d, "vl", "logs")
+
+    def test_a_switch_the_build_does_not_know_is_warned_of(self):
+        # A switch the run turns on that the executable does not hold (a run ahead of the pull request that adds
+        # it, a diagnostics switch on a release build, an old build) did nothing: the log notes it and the report
+        # warns of it. A switch turned off and one the build holds are not named; the names VICTORY_AB turns count.
+        def head_and_report(d, **extra):
+            limit = write(d, "max_map_count", "1048576\n")
+            _, logs = self.run_play(d, exe_holds="..VICTORY_KNOWN..VICTORY_AB..", MAX_MAP_COUNT_FILE=limit, **extra)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                return head, f.read()
+
+        said = "switches this build of victory.exe does not know, so they do nothing in this run: VICTORY_ABNEW VICTORY_NEWER"
+        with tempfile.TemporaryDirectory() as d:
+            head, report = head_and_report(d, VICTORY_KNOWN="1", VICTORY_NEWER="1", VICTORY_OFF="0",
+                                           VICTORY_AB="10,VICTORY_KNOWN,VICTORY_ABNEW")
+        self.assertIn(f"# note: {said}\n", head)
+        self.assertIn(f"WARNING: {said}\n", report)
+        with tempfile.TemporaryDirectory() as d:
+            head, report = head_and_report(d, VICTORY_KNOWN="1", VICTORY_OFF="off")
+        self.assertNotIn("does not know", head)
+        self.assertNotIn("WARNING", report)
 
     def test_each_run_starts_its_own_wineserver_before_wine(self):
         # A server up from a run with other wait settings would end the title (Wine: "Server is running

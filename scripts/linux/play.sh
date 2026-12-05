@@ -87,6 +87,9 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# The VICTORY_* switches the caller set (a playtest.sh run, or by hand), before any default below: checked
+# against the build before the run.
+ASKED="$(compgen -e | grep '^VICTORY_' | tr '\n' ' ' || true)"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -343,6 +346,31 @@ CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
 # PRELOAD=1: `victory preload` over the title folder (translate, warm the driver cache, fill the library) instead of a run.
 [ "${PRELOAD:-0}" = 1 ] && CMD=("$WINE" "$VICTORY_EXE" preload "$(winpath "$(dirname "$GAME_EXE")")")
 if [ ${#TITLE_ARGS[@]} -gt 0 ]; then CMD+=(-- "${TITLE_ARGS[@]}"); fi
+# A switch the build does not know does nothing: a run ahead of the pull request that adds it, a diagnostics
+# switch on a release build, or an old build. Named loudly, here and in the run's report, so such a run is not read
+# as "no effect". Only switches the caller turned on count (a value other than empty, 0 or off), with the names
+# VICTORY_AB turns; a name is known when the executable holds it.
+if [ "$DRY" -eq 0 ] && [ -n "$ASKED" ] && [ -f "$VICTORY_EXE" ] && command -v python3 >/dev/null 2>&1; then
+    UNKNOWN="$(VICTORY_ASKED="$ASKED" python3 - "$VICTORY_EXE" <<'PY'
+import os, re, sys
+with open(sys.argv[1], "rb") as f:
+    data = f.read()
+unknown = set()
+for key in os.environ.get("VICTORY_ASKED", "").split():
+    value = os.environ.get(key, "")
+    if key == "VICTORY_EXE" or value.strip().lower() in ("", "0", "off"):
+        continue
+    for name in [key] + re.findall(r"VICTORY_[A-Z0-9_]+", value):
+        if name.encode() not in data:
+            unknown.add(name)
+print(" ".join(sorted(unknown)))
+PY
+)" || UNKNOWN=""
+    if [ -n "$UNKNOWN" ]; then
+        note "switches this build of victory.exe does not know, so they do nothing in this run: $UNKNOWN"
+        echo "WARNING  this build does not know $UNKNOWN: the run measures nothing of them (an older or release build?)" >&2
+    fi
+fi
 NETWORK="none (unshare -rn; NET=1 allows it)"
 [ "${NET:-0}" = 1 ] && NETWORK="allowed (NET=1)"
 

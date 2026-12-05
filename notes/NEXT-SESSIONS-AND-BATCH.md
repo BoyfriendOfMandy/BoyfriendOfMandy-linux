@@ -1,3 +1,40 @@
+# The independent audit's fixes: built, all off (2026-12-05, late)
+
+Built behind switches, each off by default with a row in `playtest.sh` (the rows after `abbeside`; an `ab…` row
+where the switch can turn while the title runs). The README lists them with their pull requests.
+- **The fence path:** `VICTORY_FENCE_WAITERS` (#129), `VICTORY_RELAY_WALK` (#132), `VICTORY_LINE_BY_QUEUE` (#123),
+  and stage 4a of the submit restructure as a check that changes nothing, `VICTORY_ASK_GROUP=check` (#134).
+- **The submitting stage's copies:** `VICTORY_SEND_FILL_BESIDE` (#130), `VICTORY_REFRESH_ONE_PASS` (#127),
+  `VICTORY_OWN_MEMCPY=2` (#118), `VICTORY_ONE_POOL` (#125).
+- **Translation:** `VICTORY_ROOT_INTERN` (#115), `VICTORY_SLOT_BLOCKS` (#111), `VICTORY_HOST_QUERIES_KEPT` (#114),
+  `VICTORY_TARGET_VIEWS_KEPT` (#120), `VICTORY_STAGING_IN_RECORD` (#128), `VICTORY_CLAMP_ONCE` (#113).
+- **Tracking:** `VICTORY_SCAN_BUFFER` (#116), `VICTORY_ASK_INDEX` (#117); the event census `VICTORY_EVENT_CHECK`
+  (#126) and the view-change counters (#133), diagnostics only.
+- **Elsewhere:** `VICTORY_XOR_DETILE_TABLES` (#121, 10-22 times as fast, M on one core), `VICTORY_BOUNDED_WAITS`
+  (#122), `VICTORY_FREE_CONTAINERS` (#131), `VICTORY_DSP_WORKER` (#119), `VICTORY_KEYBOARD_SNAPSHOT` (#124).
+- **Tools, no switch:** the census join, each program's card time against the form the translator gave it (#135,
+  `scripts/bench/census_join.py`); the store census, each program's stores by kind (#136, design 3 stage 0's
+  offline half).
+
+Sizes are D or A unless the pull request says M; the harness rows measure them, by the adoption rule below.
+
+**The next build needs a preload.** #122, #135 and #136 changed the translator's source, so the first start after it translates
+every shader again, with the same output. `boundwaits` translates again with its switch on: `boundwaits2`, its
+second start, is the run to judge.
+
+**Not built, and why** (each with code references in its pull request or the implementer's report):
+- design 5 stage 1 (`VICTORY_ROOT_VIEW_END`): a root view has no size the layer can see, so a bound would cut real
+  vertex streams; a measurement of how far each program reads each view comes first;
+- section 5 item 6 (a list's state without its lock): its soundness rests on every hand-over of a list between
+  threads, for an uncontended lock; it goes to the design work;
+- section 5 item 7: already done, `VICTORY_DECLARE_ONCE`, on since c8ede508;
+- section 5 item 18 (texture copy-backs once a frame): unsafe, since read-backs must land before the title is told;
+- section 5 item 20 (the last pass drawn into the swap chain): at most 0.03 ms of card time a frame (M), and unsafe
+  with flip-discard, frame generation and our overlays;
+- the line woken by events alone: the 1 ms look covers values the title writes without a call;
+- `bcpack` lanes decoded apart: which lane takes each byte depends on the decode itself;
+- the BAR sends' fill on the helpers: done since 041d0ee6; what was left is #130.
+
 # The title's busiest thread waits on our fence (2026-12-05, night)
 
 Measured (M), derived (D) or assumed (A):
