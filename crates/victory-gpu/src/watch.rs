@@ -5962,6 +5962,9 @@ mod tests {
     #[test]
     fn waits_for_the_guards_are_told_by_holder_and_waiter() {
         use crate::view_census::{Doing, doing, waits_so_far};
+        // (Alone, as every test that takes the guards: a fault in another test that finds them held here would go
+        // another way than it means to.)
+        let _memory = memory_alone();
         let before = waits_so_far(Doing::Told, Doing::Asking);
         let (holding, held) = std::sync::mpsc::channel();
         // (The holder keeps the lock until the waiter is about to ask for it, and a while longer, so the test does
