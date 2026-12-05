@@ -981,6 +981,49 @@ class Playtest(unittest.TestCase):
         self.assertIn('"VICTORY_RELAY_EACH"', sources)
         self.assertNotIn("VICTORY_RELAY_EACH", linux, "off unless a run asks for it")
         self.assertNotIn("VICTORY_RELAY_EACH", defaults, "not in the launcher's settings")
+        # The independent audit's fixes (2026-12-05): each behind a switch the layer reads, off in play.sh and the
+        # launcher, a run of its own and, where the switch can turn while the title runs, an in-run A/B. None is in
+        # the default or second lists.
+        fixes = {
+            "clamponce": ["VICTORY_CLAMP_ONCE=1"], "abclamponce": ["VICTORY_AB=10,VICTORY_CLAMP_ONCE"],
+            "clamponce1": ["VICTORY_INDIRECT_BATCH=1", "VICTORY_CLAMP_ONCE=1"],
+            "rootintern": ["VICTORY_ROOT_INTERN=1"], "scanbuf": ["VICTORY_SCAN_BUFFER=1"],
+            "askindex": ["VICTORY_ASK_INDEX=1"],
+            "slotblocks": ["VICTORY_SLOT_BLOCKS=1"], "abslotblocks": ["VICTORY_AB=10,VICTORY_SLOT_BLOCKS"],
+            "hostqueries": ["VICTORY_HOST_QUERIES_KEPT=1"], "abhostqueries": ["VICTORY_AB=10,VICTORY_HOST_QUERIES_KEPT"],
+            "targetviews": ["VICTORY_TARGET_VIEWS_KEPT=1"], "abtargetviews": ["VICTORY_AB=10,VICTORY_TARGET_VIEWS_KEPT"],
+            "memcpysize": ["VICTORY_OWN_MEMCPY=2"], "dspworker": ["VICTORY_DSP_WORKER=1"],
+            "xordetile": ["VICTORY_XOR_DETILE_TABLES=1"],
+            "onepass": ["VICTORY_REFRESH_ONE_PASS=1"], "abonepass": ["VICTORY_AB=10,VICTORY_REFRESH_ONE_PASS"],
+            "onepassblocks": ["VICTORY_TAKE_BLOCKS=1", "VICTORY_REFRESH_ONE_PASS=1"],
+            "boundwaits": ["VICTORY_BOUNDED_WAITS=1"], "boundwaits2": ["VICTORY_BOUNDED_WAITS=1"],
+            "linebyqueue": ["VICTORY_LINE_BY_QUEUE=1"], "ablinebyqueue": ["VICTORY_AB=10,VICTORY_LINE_BY_QUEUE"],
+            "keysnapshot": ["VICTORY_KEYBOARD_SNAPSHOT=1"],
+            "eventcheck": ["VICTORY_EVENT_CHECK=1"], "eventcheckall": ["VICTORY_EVENT_CHECK=all"],
+            "stagingrecord": ["VICTORY_STAGING_IN_RECORD=1"],
+            "sendbar": ["VICTORY_SEND_BAR=1"], "sendbeside": ["VICTORY_SEND_FILL_BESIDE=1"],
+            "sendbarbeside": ["VICTORY_SEND_BAR=1", "VICTORY_SEND_FILL_BESIDE=1"],
+            "absendbeside": ["VICTORY_AB=10,VICTORY_SEND_FILL_BESIDE"],
+            "absendbarbeside": ["VICTORY_SEND_BAR=1", "VICTORY_AB=10,VICTORY_SEND_FILL_BESIDE"],
+            "freecontainers": ["VICTORY_FREE_CONTAINERS=1"],
+            "abfreecontainers": ["VICTORY_AB=10,VICTORY_FREE_CONTAINERS"],
+            "onepool": ["VICTORY_ONE_POOL=1"], "abonepool": ["VICTORY_AB=10,VICTORY_ONE_POOL"],
+            "fencewaiters": ["VICTORY_FENCE_WAITERS=1"], "abfencewaiters": ["VICTORY_AB=10,VICTORY_FENCE_WAITERS"],
+            "relaywalk": ["VICTORY_RELAY_WALK=1"], "abrelaywalk": ["VICTORY_AB=10,VICTORY_RELAY_WALK"],
+            "askgroupcheck": ["VICTORY_ASK_GROUP=check"],
+        }
+        for name, switches in fixes.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            for switch in switches:
+                for key in [switch.split("=", 1)[0]] + switch.split("=", 1)[1].split(",")[1:]:
+                    if key == "VICTORY_AB":
+                        continue
+                    self.assertTrue(f'"{key}"' in sources, f"{key} is not read by the layer")
+                    if key != "VICTORY_INDIRECT_BATCH":
+                        self.assertNotIn(key, linux, f"{key}: off unless a run asks for it")
+                        self.assertNotIn(key, defaults, f"{key}: not in the launcher's settings")
         self.assertIn('asked_for!("VICTORY_PAGES_BESIDE")', sources)
         with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
             table = [line.rstrip("\n").split("|") for line in f]
