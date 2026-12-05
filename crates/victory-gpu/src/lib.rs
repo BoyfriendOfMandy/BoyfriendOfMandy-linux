@@ -49,6 +49,11 @@ mod draw;
 #[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
+/// `VICTORY_EVENT_CHECK` (diagnostics builds): what the write tracking finds written, against what the events the
+/// layer sees would have named, per area and writer.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[doc(hidden)]
+pub mod event_check;
 #[cfg(windows)]
 mod external;
 pub mod fence;

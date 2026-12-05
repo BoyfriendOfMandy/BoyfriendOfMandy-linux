@@ -2169,6 +2169,9 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        // And to the event census (`VICTORY_EVENT_CHECK`; one load without it).
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::event_check::told(request.destination as usize, len, victory_gpu::event_check::Writer::Storage);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;

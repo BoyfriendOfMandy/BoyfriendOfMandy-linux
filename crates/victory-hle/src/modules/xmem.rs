@@ -1261,6 +1261,9 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }
+        // A storage request's bytes, there: told to the event census (`VICTORY_EVENT_CHECK`; one load without it).
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::event_check::told(at, bytes, victory_gpu::event_check::Writer::Storage);
     }
     RUNS.set(runs);
 }

@@ -3442,6 +3442,15 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let put = put_changed_here(at, title, merged);
+    // The bytes are there: told to the event census (one load without it).
+    #[cfg(feature = "diagnostics")]
+    crate::event_check::told(at, title.len(), crate::event_check::Writer::Landing);
+    put
+}
+
+/// [`put_changed`]'s work: the bytes put.
+fn put_changed_here(at: usize, title: &[u8], merged: &[u8]) -> usize {
     // A size answered at the builder's call stays: the builder's own store
     // lands frames later (`crate::dxr`).
     let kept = crate::dxr::keep_answers(at, title, merged);

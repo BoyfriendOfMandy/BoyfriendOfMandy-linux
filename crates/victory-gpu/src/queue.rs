@@ -906,6 +906,9 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        // The bytes are there: told to the event census (one load without it).
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::event_check::told(at as usize, bytes, crate::event_check::Writer::LayerCopy);
         // A fence's value: the events waiting for it are set.
         crate::fence::written(at as usize, bytes);
     }
@@ -1006,6 +1009,9 @@ extern "system" fn present(
     // hooks' frame ends, whose map names their areas.)
     #[cfg(windows)]
     crate::flush::presented();
+    // (The event census's frame, before the memory hooks' too.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::event_check::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::re_mem::presented();
     // (For `VICTORY_JOIN_PARTS_DRAWS`: how many draws this frame ran.)
