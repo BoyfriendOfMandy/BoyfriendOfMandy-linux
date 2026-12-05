@@ -439,6 +439,10 @@ pub(crate) struct HostPipeline {
     /// shader from pieces stands for (`Shader::is`) is kept from its first
     /// asking on.
     pub(crate) bakes: std::sync::OnceLock<bool>,
+    /// Its root signature's blob, hashed, for the count of distinct root signatures among the pipelines drawn
+    /// (diagnostics builds, `crate::bind_census`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) census: crate::bind_census::Drawn,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -681,6 +685,8 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 bakes: std::sync::OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                census: crate::bind_census::Drawn::of(&root_blob),
             });
         }
         let Some(g) = g else {
@@ -762,6 +768,8 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 bakes: std::sync::OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                census: crate::bind_census::Drawn::of(&root_blob),
             });
         }
 
@@ -909,6 +917,8 @@ impl HostPipeline {
                 )
             },
             bakes: std::sync::OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            census: crate::bind_census::Drawn::of(&root_blob),
         })
     }
 }

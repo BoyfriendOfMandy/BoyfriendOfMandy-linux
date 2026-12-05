@@ -56,6 +56,15 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// Counts a host call the binding of a draw or dispatch makes, by its kind (diagnostics builds,
+/// [`crate::bind_census::Call`]); nothing in other builds.
+macro_rules! census {
+    ($call:ident) => {
+        #[cfg(feature = "diagnostics")]
+        crate::bind_census::called(crate::bind_census::Call::$call);
+    };
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -798,6 +807,10 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// [`State::rebinds`] and the host pipeline at the last binding, for what the next finds changed
+    /// (`crate::bind_census`).
+    #[cfg(feature = "diagnostics")]
+    census: ([u64; 2], usize),
 }
 
 impl Drop for State {
@@ -2478,6 +2491,7 @@ impl State {
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
             if count > 0 {
+                census!(VertexBuffers);
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
         }
@@ -2492,6 +2506,7 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
+            census!(IndexBuffer);
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
@@ -2537,6 +2552,20 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // What the title changed since the last binding on this list, counted (`crate::bind_census`): the first
+        // on its host list finds the heaps not set yet; our own work that bound a pipeline since forgot the one
+        // bound here.
+        #[cfg(feature = "diagnostics")]
+        {
+            let pipeline = p.pso.as_raw() as usize;
+            let (before, pipeline_before) = self.census;
+            let first = !self.host_heaps_set;
+            let change = crate::bind_census::change(first, before, self.rebinds, pipeline_before, pipeline);
+            let ours = self.host_pipeline != pipeline || self.host_rests != list.rests();
+            crate::bind_census::bound(change, ours);
+            crate::bind_census::drawn(pipeline, p.root.as_raw() as usize, &p.census);
+            self.census = (self.rebinds, pipeline);
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2585,6 +2614,7 @@ impl State {
                 heaps.push(Some(h));
             }
             if !heaps.is_empty() {
+                census!(Heaps);
                 // SAFETY: an open list and shader-visible heaps.
                 unsafe { l.SetDescriptorHeaps(&heaps) };
             }
@@ -2610,6 +2640,7 @@ impl State {
         self.rested(list);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            census!(RootSignature);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2623,6 +2654,7 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            census!(Pipeline);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -2702,6 +2734,7 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
+                census!(Constants);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -2716,6 +2749,7 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
+                            census!(RootView);
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -2735,6 +2769,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
+                                census!(RootView);
                                 if compute {
                                     l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
@@ -2753,6 +2788,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
+                                census!(RootView);
                                 if compute {
                                     l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
@@ -2797,6 +2833,7 @@ impl State {
                             None,
                         ));
                     }
+                    census!(RootView);
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -2814,6 +2851,7 @@ impl State {
                         // SAFETY: an open list; the buffer lives for the process.
                         unsafe {
                             if compute {
+                                census!(RootView);
                                 l.SetComputeRootUnorderedAccessView(param, gpu);
                             }
                         }
@@ -2823,6 +2861,7 @@ impl State {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
+                        census!(RootView);
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -2838,6 +2877,7 @@ impl State {
                 if slot == victory_shader::emit::SLOT_SAMPLED {
                     // Ours: where shaders mark the texture slots they read.
                     if let Some(gpu) = crate::sampled::gpu() {
+                        census!(RootView);
                         // SAFETY: an open list; the buffer lives as long as
                         // the process.
                         unsafe {
@@ -2926,6 +2966,7 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
+            census!(RootView);
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -2979,6 +3020,7 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
+        census!(Table);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3065,6 +3107,7 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
+        census!(Table);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -4691,6 +4734,7 @@ impl State {
                 once!(pipeline = &*p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
+                census!(Constants);
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
@@ -6157,6 +6201,7 @@ impl State {
                 SizeInBytes: (rects * 6 * stride as u64) as u32,
                 StrideInBytes: v.stride,
             };
+            census!(VertexBuffers);
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
         }

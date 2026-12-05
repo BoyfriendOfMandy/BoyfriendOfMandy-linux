@@ -13061,6 +13061,8 @@ impl Meter {
         }
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::bind_census::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
