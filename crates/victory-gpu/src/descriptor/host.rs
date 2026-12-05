@@ -132,6 +132,9 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    /// The heap's first shader-visible handle, asked once when it was made
+    /// ([`HostHeap::gpu_handle`]).
+    gpu_start: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -3216,6 +3219,7 @@ impl HostHeap {
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
+            gpu_start: gpu,
             step,
             count,
             dynamic: extra,
@@ -5349,10 +5353,22 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// The shader-visible handle of slot `index`.
+    /// The shader-visible handle of slot `index`. The heap's first is kept
+    /// from its making with `crate::host::host_queries_kept`, else asked at
+    /// every call as before.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        self.gpu_handle_as(index, crate::host::host_queries_kept())
+    }
+
+    /// [`HostHeap::gpu_handle`], from the first handle kept (`kept`) or
+    /// asked.
+    fn gpu_handle_as(&self, index: u32, kept: bool) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        let start = if kept {
+            self.gpu_start
+        } else {
+            // SAFETY: a live shader-visible heap.
+            unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr }
+        };
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: start + u64::from(index) * u64::from(self.step),
         }
@@ -6510,7 +6526,7 @@ fn buffer_srv(
             let start = unsafe {
                 host.device
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                shadow.buffer_address() + first * 4
             };
             settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
@@ -6555,9 +6571,7 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+    if !shadow.unordered() {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
@@ -6595,8 +6609,12 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = if crate::host::host_queries_kept() {
+        shadow.width()
+    } else {
+        // SAFETY: a live buffer.
+        unsafe { shadow.buffer.GetDesc() }.Width
+    };
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6631,7 +6649,7 @@ fn buffer_uav(
             let start = unsafe {
                 host.device
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                shadow.buffer_address() + first * 4
             };
             settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
@@ -9665,6 +9683,26 @@ mod tests {
         assert_eq!(a.texture_news().0, b.texture_news().0);
         for slot in 0..80u32 {
             assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot));
+        }
+    }
+
+    /// `VICTORY_HOST_QUERIES_KEPT` (`crate::host::host_queries_kept`): the
+    /// shader-visible handle of a slot from the first handle kept is the one
+    /// from the first handle asked, for the first slot, title slots, dynamic
+    /// slots and the last.
+    #[test]
+    fn a_kept_first_handle_gives_the_handles_asked() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        // SAFETY: a live shader-visible heap.
+        let start = unsafe { heap.heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        assert_eq!(heap.gpu_start, start);
+        let last = heap.count + heap.dynamic - 1;
+        for index in [0, 1, 3, heap.count, heap.count + 1, last] {
+            let asked = heap.gpu_handle_as(index, false).ptr;
+            assert_eq!(heap.gpu_handle_as(index, true).ptr, asked, "slot {index}");
+            assert_eq!(asked, start + u64::from(index) * u64::from(heap.step));
         }
     }
 

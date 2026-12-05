@@ -169,6 +169,11 @@ pub(crate) struct Shadow {
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
+    /// The GPU address of `buffer` and whether its flags let shaders write
+    /// it, once asked with `crate::host::host_queries_kept`
+    /// ([`Shadow::buffer_address`], [`Shadow::unordered`]).
+    address: std::sync::OnceLock<u64>,
+    unordered: std::sync::OnceLock<bool>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -4484,6 +4489,36 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    /// The host buffer's own GPU address (`GetGPUVirtualAddress`; of a copy
+    /// in place, where its heap begins, not [`Shadow::gpu`] of its start):
+    /// asked once with `crate::host::host_queries_kept`, else at every call
+    /// as before.
+    pub(crate) fn buffer_address(&self) -> u64 {
+        self.buffer_address_as(crate::host::host_queries_kept())
+    }
+
+    /// [`Shadow::buffer_address`], kept (`kept`) or asked.
+    fn buffer_address_as(&self, kept: bool) -> u64 {
+        // SAFETY: a live buffer.
+        let ask = || unsafe { self.buffer.GetGPUVirtualAddress() };
+        if kept { *self.address.get_or_init(ask) } else { ask() }
+    }
+
+    /// Whether the host buffer's flags let shaders write it
+    /// (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`): asked once with
+    /// `crate::host::host_queries_kept`, else at every call as before.
+    pub(crate) fn unordered(&self) -> bool {
+        self.unordered_as(crate::host::host_queries_kept())
+    }
+
+    /// [`Shadow::unordered`], kept (`kept`) or asked.
+    fn unordered_as(&self, kept: bool) -> bool {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // SAFETY: a live buffer.
+        let ask = || unsafe { self.buffer.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+        if kept { *self.unordered.get_or_init(ask) } else { ask() }
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4492,6 +4527,8 @@ impl Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
+            address: Default::default(),
+            unordered: Default::default(),
             buffer,
             data,
             gpu,
@@ -6385,6 +6422,48 @@ impl Shadow {
             *at = (*at).max(now);
         }
         held
+    }
+}
+
+/// `VICTORY_HOST_QUERIES_KEPT` (`crate::host::host_queries_kept`): what a
+/// copy keeps of its buffer is what the driver answers.
+#[cfg(test)]
+mod kept_tests {
+    use super::Shadow;
+
+    /// A copy of title memory at `title` in `buffer` (nothing reads its
+    /// bytes here).
+    fn copy_in(buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource, title: u64, len: u64) -> Shadow {
+        Shadow::new(buffer, std::ptr::null_mut(), 0, title, len)
+    }
+
+    /// A buffer's address and whether shaders may write it: kept, the same
+    /// as asked, before and after it was kept, for a buffer shaders may
+    /// write and for one they may not.
+    #[test]
+    fn a_kept_address_and_flag_are_what_the_driver_says() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        let (Some(written), Some((plain, _))) = (host.uav_buffer(1 << 16), host.upload_buffer(1 << 16)) else {
+            eprintln!("no host buffers; skipped");
+            return;
+        };
+        for (buffer, unordered) in [(written, true), (plain, false)] {
+            let copy = copy_in(buffer, 0x7000_0000, 1 << 16);
+            // SAFETY: a live buffer.
+            let address = unsafe { copy.buffer.GetGPUVirtualAddress() };
+            assert_ne!(address, 0);
+            for _ in 0..2 {
+                assert_eq!(copy.buffer_address_as(false), address);
+                assert_eq!(copy.buffer_address_as(true), address);
+                assert_eq!(copy.unordered_as(false), unordered);
+                assert_eq!(copy.unordered_as(true), unordered);
+            }
+            assert_eq!(copy.address.get(), Some(&address), "kept once asked");
+            assert_eq!(copy.unordered.get(), Some(&unordered));
+        }
     }
 }
 

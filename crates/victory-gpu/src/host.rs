@@ -38,6 +38,35 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
+/// Whether what host objects answer to queries whose answer never changes
+/// is kept beside the object (`VICTORY_HOST_QUERIES_KEPT=1`; off by
+/// default; `VICTORY_AB` can name it):
+/// - a host copy's buffer address and whether shaders may write it
+///   (`crate::shadow::Shadow::buffer_address`, `Shadow::unordered`; its
+///   width was kept already, `Shadow::width`);
+/// - a host view heap's first shader-visible handle
+///   (`crate::descriptor::host::HostHeap::gpu_handle`);
+/// - a host list's newer interfaces ([`HostList::list1`],
+///   [`HostList::list6`]).
+///
+/// Without it every bind or dispatch asks the driver again:
+/// `GetGPUVirtualAddress` and `GetDesc` of a buffer per root view bound and
+/// per unordered buffer view made, `GetGPUDescriptorHandleForHeapStart` per
+/// one-view table bound, and `QueryInterface` (a reference taken and given
+/// back) per mesh dispatch and per depth-bounds call (`draw.rs:2901`,
+/// `2309`, `5363`, `7387`; `descriptor/host.rs:5353`, `6559`). The audit's
+/// final report, section 5 item 2, part of section 4.6: the `list` threads
+/// spend 172.7 / 289.8 ms a frame (M). Each answer is fixed for the life of
+/// the object it is kept beside: a resource's address and description and
+/// a heap's start do not change, and a list's interfaces are the same
+/// object as the list. So the kept answer is the one the driver would give.
+/// Size: a call into the driver of some tens of nanoseconds each, some
+/// thousands to tens of thousands a frame over all list threads, well under
+/// a millisecond of their time in all (A).
+pub(crate) fn host_queries_kept() -> bool {
+    crate::asked_for!("VICTORY_HOST_QUERIES_KEPT")
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -1441,6 +1470,39 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_HOST_QUERIES_KEPT` (`super::host_queries_kept`): a host
+    /// list's newer interfaces, kept, are there when asking finds them, and
+    /// are the list itself (one object: the same `IUnknown`).
+    #[test]
+    fn a_lists_kept_interfaces_are_the_list() {
+        use windows::core::{IUnknown, Interface};
+        let Some(host) = super::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let identity = |unknown: windows::core::Result<IUnknown>| unknown.ok().map(|u| u.as_raw() as usize);
+        let own = identity(list.list.cast());
+        assert!(own.is_some());
+        for _ in 0..2 {
+            let (kept, asked) = (list.list1_as(true), list.list1_as(false));
+            assert_eq!(kept.is_some(), asked.is_some());
+            assert_eq!(kept.is_some(), list.list.cast::<super::ID3D12GraphicsCommandList1>().is_ok());
+            for interface in [kept, asked].into_iter().flatten() {
+                assert_eq!(identity(interface.cast()), own);
+            }
+            let (kept, asked) = (list.list6_as(true), list.list6_as(false));
+            assert_eq!(kept.is_some(), asked.is_some());
+            assert_eq!(kept.is_some(), list.list.cast::<super::ID3D12GraphicsCommandList6>().is_ok());
+            for interface in [kept, asked].into_iter().flatten() {
+                assert_eq!(identity(interface.cast()), own);
+            }
+        }
+        // Kept: borrowed from the list, not asked again.
+        assert!(matches!(list.list1_as(true), Some(std::borrow::Cow::Borrowed(_)) | None));
+        assert!(matches!(list.list6_as(true), Some(std::borrow::Cow::Borrowed(_)) | None));
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
@@ -1735,6 +1797,10 @@ pub(crate) struct HostList {
     rests: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// The list as its newer interfaces, once asked with
+    /// [`host_queries_kept`] ([`HostList::list1`], [`HostList::list6`]).
+    list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
+    list6: OnceLock<Option<ID3D12GraphicsCommandList6>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -7158,6 +7224,8 @@ impl Host {
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
+                list1: OnceLock::new(),
+                list6: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -9426,6 +9494,40 @@ impl Host {
 }
 
 impl HostList {
+    /// The list as `ID3D12GraphicsCommandList1` (depth bounds, resolving a
+    /// region), if the host has it: asked once with [`host_queries_kept`],
+    /// else at every call as before.
+    pub(crate) fn list1(&self) -> Option<std::borrow::Cow<'_, ID3D12GraphicsCommandList1>> {
+        self.list1_as(host_queries_kept())
+    }
+
+    /// [`HostList::list1`], kept (`kept`) or asked.
+    fn list1_as(&self, kept: bool) -> Option<std::borrow::Cow<'_, ID3D12GraphicsCommandList1>> {
+        use windows::core::Interface;
+        if kept {
+            self.list1.get_or_init(|| self.list.cast().ok()).as_ref().map(std::borrow::Cow::Borrowed)
+        } else {
+            self.list.cast().ok().map(std::borrow::Cow::Owned)
+        }
+    }
+
+    /// The list as `ID3D12GraphicsCommandList6` (mesh dispatches), if the
+    /// host has it: asked once with [`host_queries_kept`], else at every
+    /// call as before.
+    pub(crate) fn list6(&self) -> Option<std::borrow::Cow<'_, ID3D12GraphicsCommandList6>> {
+        self.list6_as(host_queries_kept())
+    }
+
+    /// [`HostList::list6`], kept (`kept`) or asked.
+    fn list6_as(&self, kept: bool) -> Option<std::borrow::Cow<'_, ID3D12GraphicsCommandList6>> {
+        use windows::core::Interface;
+        if kept {
+            self.list6.get_or_init(|| self.list.cast().ok()).as_ref().map(std::borrow::Cow::Borrowed)
+        } else {
+            self.list.cast().ok().map(std::borrow::Cow::Owned)
+        }
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
