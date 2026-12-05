@@ -3423,6 +3423,124 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Whether a refresh takes the pages it compares in one pass
+/// (`VICTORY_REFRESH_ONE_PASS=1`; off by default; `VICTORY_AB` can name it):
+/// each 32 bytes of title memory read once, compared by dwords with what the
+/// copy's CPU side holds, and put over it where any differ
+/// ([`crate::safecopy::take`], [`take_once`]).
+///
+/// Before, [`Shadow::take`] read each page of title memory whole into a
+/// buffer of the thread's ([`crate::host::copy_mapped`]), compared the buffer
+/// with the CPU side ([`word_runs`]) and copied what differed from the
+/// buffer: three passes over the page, and [`Shadow::take_landed`] the same
+/// by 4 KiB. The audit of 2026-12 (section 4.10; slice 01, 3.5, at
+/// `shadow.rs:5793-5842`) counts these in the submitting threads' "copy 9.0"
+/// and "refreshes 8.3" ms a frame (M, session J) and finds that one pass
+/// halves their memory traffic (D). They run for copies in the card's memory
+/// that send only what changed ([`send_changed`], [`Shadow::keep_stores`])
+/// and for the pages a landing wrote, or all written pages ([`land_echo`],
+/// [`take_blocks`]). What it can save is bounded by the bytes compared: a
+/// frame compares some 12 MB this way ([`word_runs`], M by that comment),
+/// and one pass spares two passes over them in the thread's cache, some
+/// 24 MB, about half a millisecond a frame at 50 GB/s (D, the rate A).
+///
+/// The bytes the CPU side ends with, and the ranges told as written (to the
+/// kept snapshot, and to go up to the card), are those of before (the tests
+/// in `one_pass_tests`). Where they might not be it is not used
+/// ([`one_pass_for`]).
+fn one_pass() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ONE_PASS_IN_TEST.get() {
+        return on;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REFRESH_ONE_PASS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_ONE_PASS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`one_pass`] for this thread's refreshes (`None`: by the switch).
+    static ONE_PASS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `n` bytes of title memory at `at` are taken in one pass: it is
+/// asked for ([`one_pass`]), and it does there what the passes of before do.
+/// Not with the upload check (`VICTORY_UPCOPY_CHECK`, which wants the bytes
+/// of before), copies by the kernel (`VICTORY_SAFE_COPY=0`), views in the
+/// runtime's books alone (read from their pages), the copy timings of
+/// diagnostics builds (`VICTORY_COPY_MODE`), a range not of whole dwords
+/// (compared by bytes before), or a processor without AVX2.
+fn one_pass_for(at: usize, n: usize) -> bool {
+    if !one_pass() || !at.is_multiple_of(4) || !n.is_multiple_of(4) || crate::host::upcheck::on() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        return false;
+    }
+    crate::safecopy::on() && crate::watch::soft().is_none() && std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// Title memory `[at, at + held.len())` into `held`, the copy's CPU side
+/// there, in one pass ([`one_pass`]). Returns the runs of dwords that
+/// differed (offsets in `held`, and bytes), as [`word_runs`] finds them
+/// between what [`crate::host::copy_mapped`] reads there and what `held`
+/// held; `held` then holds what was read, zeros where title memory is not
+/// there, as the copy of what differed left it before. From a page of title
+/// memory that cannot be read on, and behind the last whole 32 bytes, it is
+/// done as before: read into `scratch`, compared, copied.
+///
+/// [`one_pass_for`] said yes; `scratch` holds as many bytes as `held`, which
+/// nothing else reads or writes meanwhile.
+fn take_once(at: usize, held: &mut [u8], scratch: &mut [u8]) -> Vec<(usize, usize)> {
+    thread_local! {
+        /// A byte for each 32 bytes taken: the dwords of them that differed.
+        static MASKS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let n = held.len();
+    let records = n / 32;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, l)) if *a + *l == from => *l += len,
+        _ => runs.push((from, len)),
+    };
+    // (Lazily mapped title memory made real first, as before its read.)
+    crate::watch::materialize(at, n);
+    let done = MASKS.with_borrow_mut(|masks| {
+        masks.clear();
+        masks.resize(records, 0);
+        // SAFETY: `held` is ours and holds `records * 32` bytes, `masks` a
+        // byte for each record; title memory that is not there stops the
+        // call; `one_pass_for` asked `safecopy::on`.
+        let left = unsafe { crate::safecopy::take(at as *const u8, held.as_mut_ptr(), records, masks) };
+        for (record, &mask) in masks[..records - left].iter().enumerate() {
+            let mut mask = u32::from(mask);
+            while mask != 0 {
+                let first = mask.trailing_zeros();
+                let count = (mask >> first).trailing_ones();
+                push(record * 32 + 4 * first as usize, 4 * count as usize);
+                mask &= !(((1 << count) - 1) << first);
+            }
+        }
+        (records - left) * 32
+    });
+    if done < n {
+        let title = &mut scratch[..n - done];
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(title.as_mut_ptr(), (at + done) as *const u8, n - done, false);
+        let rest = &mut held[done..];
+        for (a, len) in word_runs(at + done, rest, title) {
+            rest[a..a + len].copy_from_slice(&title[a..a + len]);
+            push(done + a, len);
+        }
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -4041,6 +4159,196 @@ mod memo_tests {
         assert_eq!(right.ranged_parts(100, 200), (0, 0));
         assert_ne!(leaky.ranged_parts(100, 200), right.ranged_parts(100, 200));
         RANGE_MEMO_IN_TEST.set(false);
+    }
+}
+
+#[cfg(test)]
+mod one_pass_tests {
+    use super::{KERNEL_PAGE, ONE_PASS_IN_TEST, PAGE, Shadow, take_once, word_runs};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    /// Numbers of a fixed sequence.
+    fn random(seed: u32) -> impl FnMut() -> u32 {
+        let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        }
+    }
+
+    /// Title memory of ours: `pages` of 4 KiB with bytes of `seed`, and the
+    /// pages `missing` not there.
+    struct Title {
+        at: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Title {
+        fn new(pages: usize, missing: &[usize], seed: u32) -> Title {
+            let len = pages * KERNEL_PAGE;
+            // SAFETY: an allocation of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            let mut next = random(seed);
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // SAFETY: inside the allocation.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, len) };
+            for &page in missing {
+                // SAFETY: a page of the allocation.
+                unsafe { VirtualFree((at + page * KERNEL_PAGE) as _, KERNEL_PAGE, MEM_DECOMMIT) };
+                bytes[page * KERNEL_PAGE..(page + 1) * KERNEL_PAGE].fill(0);
+            }
+            Title { at, bytes }
+        }
+
+        /// What a copy of it held, taken before and changed since: here and
+        /// there a dword, a byte, a run; a page wholly other.
+        fn held_before(&self, seed: u32) -> Vec<u8> {
+            let mut next = random(seed);
+            let mut held = self.bytes.clone();
+            let len = held.len();
+            for _ in 0..len / 256 {
+                let at = next() as usize % len;
+                match next() % 4 {
+                    0 => held[at] ^= 1 + next() as u8 % 255,
+                    1 => {
+                        let at = at & !3;
+                        held[at..at + 4].copy_from_slice(&next().to_le_bytes());
+                    }
+                    2 => {
+                        let end = (at + next() as usize % 300).min(len);
+                        held[at..end].iter_mut().for_each(|b| *b = b.wrapping_add(1));
+                    }
+                    _ => {}
+                }
+            }
+            let page = next() as usize % (len / KERNEL_PAGE);
+            held[page * KERNEL_PAGE..(page + 1) * KERNEL_PAGE].fill(0x77);
+            held
+        }
+    }
+
+    impl Drop for Title {
+        fn drop(&mut self) {
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.at as _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Pieces of title memory to take: (offset, bytes), whole dwords, at
+    /// every kind of start and end, across pages there and not.
+    fn pieces(len: usize) -> Vec<(usize, usize)> {
+        let mut pieces = vec![(0, len), (0, 0), (0, 4), (4, 28), (4, 32), (36, 4096), (4092, 8), (4096 - 32, 4096 + 64)];
+        let mut next = random(5);
+        for _ in 0..60 {
+            let at = 4 * (next() as usize % (len / 4));
+            let n = 4 * (next() as usize % ((len - at) / 4 + 1));
+            pieces.push((at, n));
+        }
+        pieces
+    }
+
+    /// One pass takes what the three passes of before took: the same bytes
+    /// in the copy and the same runs, where title memory is there and where
+    /// it is not, whatever the start and length.
+    #[test]
+    fn one_pass_takes_what_three_took() {
+        assert!(crate::safecopy::on());
+        for missing in [&[][..], &[3], &[0, 5, 6], &[20]] {
+            let title = Title::new(21, missing, 1);
+            let before = title.held_before(2);
+            for (at, n) in pieces(title.bytes.len()) {
+                let address = title.at + at;
+                // Before: read, compared, copied.
+                let mut three = before[at..at + n].to_vec();
+                let mut read = vec![0u8; n];
+                crate::host::copy_mapped(read.as_mut_ptr(), address as *const u8, n, false);
+                let runs = word_runs(address, &three, &read);
+                for &(a, len) in &runs {
+                    three[a..a + len].copy_from_slice(&read[a..a + len]);
+                }
+                // In one pass.
+                let mut one = before[at..at + n].to_vec();
+                let mut scratch = vec![0u8; n];
+                assert_eq!(take_once(address, &mut one, &mut scratch), runs, "{missing:?}: {at} {n}");
+                assert!(one == three, "{missing:?}: {at} {n}");
+                assert!(one == title.bytes[at..at + n], "{missing:?}: {at} {n}");
+            }
+        }
+    }
+
+    /// Two copies of the same title memory, of what they held the same.
+    fn twins(title: &Title, held: &[u8]) -> [(std::sync::Arc<Shadow>, Vec<u8>); 2] {
+        [0, 1].map(|_| {
+            let mut side = held.to_vec();
+            let copy = Shadow::unbacked(title.at as u64, side.as_mut_ptr(), side.len() as u64, true);
+            (copy, side)
+        })
+    }
+
+    /// [`Shadow::take`] of a copy that sends only what changed, in one pass
+    /// and not: the same bytes on its CPU side, the same ranges to go up.
+    #[test]
+    fn a_refresh_in_one_pass_sends_what_three_passes_sent() {
+        assert!(crate::safecopy::on());
+        for missing in [&[][..], &[1], &[16, 17]] {
+            let title = Title::new(2 * PAGE / KERNEL_PAGE + 3, missing, 3);
+            let before = title.held_before(4);
+            for (at, n) in pieces(title.bytes.len()).into_iter().chain([(1, 100), (2, 4097)]) {
+                for known in [true, false] {
+                    let [(a, side_a), (b, side_b)] = twins(&title, &before);
+                    for copy in [&a, &b] {
+                        copy.keep_stores();
+                    }
+                    let (from, to) = (title.at + at, title.at + at + n);
+                    ONE_PASS_IN_TEST.set(Some(false));
+                    a.take(from, to, known);
+                    ONE_PASS_IN_TEST.set(Some(true));
+                    b.take(from, to, known);
+                    ONE_PASS_IN_TEST.set(None);
+                    assert!(side_a == side_b, "{missing:?}: {at} {n} {known}");
+                    assert_eq!(a.take_dirty(), b.take_dirty(), "{missing:?}: {at} {n} {known}");
+                }
+            }
+        }
+    }
+
+    /// [`Shadow::take_landed`] in one pass and not: the same bytes, the same
+    /// pages to go up, of those a landing was noted in and of all.
+    #[test]
+    fn landed_pages_in_one_pass_are_those_of_three_passes() {
+        assert!(crate::safecopy::on());
+        for missing in [&[][..], &[2], &[9, 10]] {
+            let title = Title::new(12, missing, 5);
+            let before = title.held_before(6);
+            // Copies of a landing: the title's own bytes, but on some pages.
+            let mut landed = title.bytes.clone();
+            for page in [1, 4, 6] {
+                landed[page * KERNEL_PAGE + 100] ^= 0x10;
+            }
+            for held in [&before, &landed] {
+                for (at, n) in pieces(title.bytes.len()) {
+                    for all in [false, true] {
+                        let [(a, side_a), (b, side_b)] = twins(&title, held);
+                        for copy in [&a, &b] {
+                            copy.note_landing(0, 6 * KERNEL_PAGE);
+                        }
+                        let (from, to) = (title.at + at, title.at + at + n);
+                        ONE_PASS_IN_TEST.set(Some(false));
+                        a.take_landed(from, to, all);
+                        ONE_PASS_IN_TEST.set(Some(true));
+                        b.take_landed(from, to, all);
+                        ONE_PASS_IN_TEST.set(None);
+                        assert!(side_a == side_b, "{missing:?}: {at} {n} {all}");
+                        assert_eq!(a.take_dirty(), b.take_dirty(), "{missing:?}: {at} {n} {all}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5800,8 +6108,18 @@ impl Shadow {
                     continue;
                 }
                 title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // In one pass where it is the same ([`one_pass`]): the runs of
+                // dwords that differed, and the bytes in.
+                let once = one_pass_for(from, to - from).then(|| {
+                    // SAFETY: as below, all of the run.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), to - from) };
+                    take_once(from, held, title)
+                });
+                if once.is_none() {
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                }
+                let mut differed = once.as_deref().unwrap_or_default().iter().peekable();
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -5810,11 +6128,21 @@ impl Shadow {
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
+                    let same = if once.is_some() {
+                        // The runs that end before this page are behind; the
+                        // next one begins in it, or it is the same.
+                        while differed.next_if(|r| from + r.0 + r.1 <= at).is_some() {}
+                        differed.peek().is_none_or(|r| from + r.0 >= next)
+                    } else {
+                        title == held
+                    };
+                    if same {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
+                        if once.is_none() {
+                            held.copy_from_slice(title);
+                        }
                         self.changed(at - start, next - start);
                         self.card_changed(at - start, next - start);
                     }
@@ -5849,17 +6177,32 @@ impl Shadow {
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // In one pass where it is the same ([`one_pass`]).
+                let once = one_pass_for(at, n);
+                if !once {
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                }
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
+                let runs = match (once, whole) {
+                    (true, true) => {
+                        // (Pages that are not there read as zeros.)
+                        crate::host::copy_mapped(held.as_mut_ptr(), at as *const u8, n, false);
+                        vec![(0, n)]
+                    }
+                    (true, false) => take_once(at, held, title),
+                    (false, true) => vec![(0, n)],
+                    (false, false) => word_runs(at, held, title),
+                };
                 for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    if !once {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    }
                     self.changed(at - start + a, at - start + a + len);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
