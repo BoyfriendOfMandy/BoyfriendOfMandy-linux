@@ -8,8 +8,8 @@ use super::history::{self, History};
 use super::menu_look;
 use super::typeface::{Letters, Weight};
 
-/// The colours, sRGB: a deep indigo box with violet for this project (its name, the headings,
-/// the line picked, the stripe along each box's top), unlike the old look's white dots on black
+/// The colours, sRGB: a deep indigo box with violet as this overlay's own colour (the header's
+/// name, the headings, the line picked, the stripe along each box's top), unlike the old look's white dots on black
 /// and the other fork's amber on slate; green, amber and red say how a number fares and appear
 /// nowhere else.
 pub(crate) mod palette {
@@ -20,12 +20,11 @@ pub(crate) mod palette {
     pub(crate) const RAISED: Colour = Colour(34, 29, 54);
     pub(crate) const PICKED: Colour = Colour(53, 42, 92);
     pub(crate) const EDGE: Colour = Colour(66, 56, 106);
-    /// Text: numbers and what matters, labels, and the author's line.
+    /// Text: numbers and what matters, and labels.
     pub(crate) const TEXT: Colour = Colour(240, 238, 248);
     pub(crate) const LABEL: Colour = Colour(163, 156, 190);
-    pub(crate) const FAINT: Colour = Colour(116, 108, 148);
-    /// This project's own colour, violet: its name, the headings, a setting's value, the line
-    /// picked and each box's top.
+    /// The overlay's own colour, violet: the header's name, the headings, a setting's value, the
+    /// line picked and each box's top.
     pub(crate) const ACCENT: Colour = Colour(167, 139, 250);
     /// How a number fares: well, so-so, badly.
     pub(crate) const GOOD: Colour = Colour(74, 222, 128);
@@ -340,7 +339,7 @@ pub(crate) fn compact(t: &Type, c: &Compact, history: &History, now: f64) -> Can
     canvas
 }
 
-/// The box's edge, this project's violet stripe along its top, and a bar down its left side in
+/// The box's edge, the violet stripe along its top, and a bar down its left side in
 /// `accent` if given.
 fn frame(canvas: &mut Canvas, t: &Type, accent: Option<Colour>) {
     let r = canvas.rect();
@@ -448,7 +447,7 @@ const MEMORY_LINES: usize = 4;
 struct DetailedParts {
     size: (u32, u32),
     pad: i32,
-    /// The header's height (this project's name on a band).
+    /// The header's height (the owner's name on a band).
     header: i32,
     right_x: i32,
     /// The headings' baselines: performance, the card and the picture, memory and the build.
@@ -557,7 +556,7 @@ pub(crate) fn detailed(t: &Type, d: &Detailed, history: &History, now: f64) -> C
     let left = Rect::new(p.pad, 0, LEFT_COLUMNS as u32 * t.body.advance, p.size.1);
     let right = Rect::new(p.right_x, 0, RIGHT_COLUMNS as u32 * t.body.advance, p.size.1);
     let whole = Rect::new(p.pad, 0, p.size.0 - 2 * p.pad as u32, p.size.1);
-    // The header: this project's name, and what this is.
+    // The header: the owner's name, and what this is.
     let one = t.px(1.0);
     canvas.fill(Rect::new(one as i32, stripe(t) as i32, p.size.0 - 2 * one, p.header as u32 - stripe(t)), palette::RAISED);
     let baseline = (p.header + stripe(t) as i32 + t.body.capitals() as i32) / 2;
@@ -653,14 +652,12 @@ fn pair(canvas: &mut Canvas, t: &Type, x: i32, baseline: i32, (label, value): (&
 /// How a line of the menu, the advisor or the notice is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tone {
-    /// The menu's first line: this project's name in violet on a band, the rest after it.
+    /// The menu's first line: the owner's name in violet on a band, the rest after it.
     Header,
     /// The box's title, in bold on a band.
     Title,
     /// A section's heading, in violet, with a hairline after it.
     Section,
-    /// The author's line, small and faint.
-    Credit,
     /// Plain text.
     Plain,
     /// How to use the box, and what is there for reference: dimmer.
@@ -708,9 +705,6 @@ pub(crate) fn lines_box(t: &Type, lines: &[(String, Tone)], columns: u32, rows: 
                 let y = baseline - body.capitals() as i32 / 2;
                 let gap = body.advance as i32;
                 canvas.fill(Rect::new(end + gap, y, (inner.right() - end - gap).max(0) as u32, t.px(1.0)), palette::EDGE);
-            }
-            Tone::Credit => {
-                canvas.text(&t.small, pad, baseline, &text, palette::FAINT, Some(inner));
             }
             Tone::Picked => {
                 canvas.fill(band, palette::PICKED);
@@ -1006,7 +1000,7 @@ mod tests {
             }
             // The menu's longest lines, the advisor's.
             let long = "X".repeat(200);
-            let lines: Vec<(String, Tone)> = [Tone::Header, Tone::Title, Tone::Section, Tone::Credit, Tone::Plain, Tone::Quiet, Tone::Picked, Tone::About, Tone::Note]
+            let lines: Vec<(String, Tone)> = [Tone::Header, Tone::Title, Tone::Section, Tone::Plain, Tone::Quiet, Tone::Picked, Tone::About, Tone::Note]
                 .into_iter()
                 .map(|tone| (format!("\u{2022} {long} \u{2039} {long} \u{203a} live"), tone))
                 .chain([("  TRY: ".to_owned() + &long, Tone::Plain), ("LIMIT: ".to_owned() + &long, Tone::Plain)])

@@ -20,7 +20,7 @@
 //! In every build, as the stats panel is. Drawn as
 //! that panel is, in the overlay's look (`overlay`; white dots on a black box in the classic
 //! style), copied onto the swap chain's buffer, in the middle of the picture. In the new look it
-//! carries this project's name and is laid out in sections in our own words
+//! carries the owner's name and is laid out in sections in our own words
 //! (`overlay::menu_look`): the same settings, values and keys, stepped through in the order its
 //! sections show them; the classic style keeps the old words and order.
 
@@ -727,14 +727,13 @@ impl Menu {
         }
     }
 
-    /// The menu in the new look: our name, its sections, our name, build and author.
+    /// The menu in the new look: the owner's name over its sections.
     fn view(&self) -> View {
-        let build = env!("VICTORY_BUILD").to_owned();
         if self.picking {
-            return self.pick_view(build);
+            return self.pick_view();
         }
         if let Some(b) = &self.binds {
-            return self.bind_view(b, build);
+            return self.bind_view(b);
         }
         let mut entries = Vec::new();
         let row = |r: usize| -> Entry {
@@ -769,12 +768,11 @@ impl Menu {
             about: self.about().new_look(),
             note: (!self.note.is_empty()).then(|| self.note.clone()),
             legend: menu_look::LEGEND.to_owned(),
-            build,
         }
     }
 
     /// The list IMPORT SAVE opens, in the new look.
-    fn pick_view(&self, build: String) -> View {
+    fn pick_view(&self) -> View {
         let mut entries = Vec::new();
         let plain = |label: String, picked: bool| Entry::Row { label, value: None, arrows: false, changed: false, live: false, picked };
         if self.imports.is_empty() {
@@ -795,12 +793,11 @@ impl Menu {
             about: menu_look::ABOUT_PICK,
             note: (!self.note.is_empty()).then(|| self.note.clone()),
             legend: saves,
-            build,
         }
     }
 
     /// The list KEY BINDINGS opens, in the new look.
-    fn bind_view(&self, b: &binds::Binds, build: String) -> View {
+    fn bind_view(&self, b: &binds::Binds) -> View {
         let mut entries: Vec<Entry> = binds::ROWS
             .iter()
             .zip(menu_look::BIND_LABELS)
@@ -820,7 +817,6 @@ impl Menu {
             about: menu_look::ABOUT_BINDS,
             note: (!self.note.is_empty()).then(|| self.note.clone()),
             legend: String::new(),
-            build,
         }
     }
 
@@ -1891,8 +1887,9 @@ mod tests {
         }
     }
 
-    /// The new look shows this project's name, build and author, and nothing of the repository
-    /// the old menu's footer named; the classic style keeps the old words, footer and all.
+    /// The new look's header gives the owner's name; no line credits anyone or gives the build,
+    /// and nothing names the repository the old menu's footer named; the classic style keeps
+    /// the old words, footer and all.
     #[test]
     fn the_new_menu_is_ours_and_the_classic_one_is_as_it_was() {
         let mut menu = menu_in(Style::New);
@@ -1911,13 +1908,13 @@ mod tests {
         for view in &views {
             let lines = menu_look::lines(view);
             assert_eq!(lines.len(), menu_look::LINES as usize);
-            assert!(lines[0].0.starts_with(menu_look::NAME), "{:?}", lines[0]);
-            assert_eq!(lines.last().map(|l| l.0.as_str()), Some(menu_look::BY));
-            let footer = &lines[lines.len() - 2].0;
-            assert!(footer.starts_with(menu_look::NAME) && footer.contains(env!("VICTORY_BUILD")), "{footer}");
+            assert_eq!(menu_look::NAME, "BoyfriendOfMandy");
+            assert!(lines[0].0.starts_with(menu_look::NAME) && lines[0].0.ends_with(view.title), "{:?}", lines[0]);
+            assert_eq!(lines.iter().filter(|l| l.0.contains(menu_look::NAME)).count(), 1, "{lines:?}");
             for (line, _) in &lines {
                 let small = line.to_ascii_lowercase();
-                assert!(!small.contains("trustno1") && !small.contains("github.com/"), "{line}");
+                assert!(!small.contains("trustno1") && !small.contains("github.com/") && !small.contains("victory"), "{line}");
+                assert!(!small.starts_with("by ") && !line.contains(env!("VICTORY_BUILD")), "{line}");
                 assert!(line.chars().count() <= menu_look::COLUMNS as usize, "{line}");
                 assert!(line.chars().all(|c| overlay::typeface::index(c).is_some()), "{line}");
             }

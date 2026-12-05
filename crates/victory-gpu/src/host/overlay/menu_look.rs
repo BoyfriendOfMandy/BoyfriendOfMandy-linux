@@ -1,21 +1,19 @@
-//! The settings menu (F1) in the new look: this project's name over it, its settings in short
-//! sections in our own words, and our name, build and author under it. Pure: `menu.rs` keeps
+//! The settings menu (F1) in the new look: the owner's name over it, and its settings in short
+//! sections in our own words. Pure: `menu.rs` keeps
 //! the settings themselves (`ITEMS`: their variables, values and which apply at once) and the
 //! keys, and builds a [`View`] of its state for [`lines`]; the classic style keeps the old menu.
 
 use super::look::{Tone, fit};
 
-/// This project's name, as the menu's and the detailed layout's headers give it.
-pub(crate) const NAME: &str = "VIctory Linux \u{b7} NVIDIA";
-/// Its author, under the menu's footer.
-pub(crate) const BY: &str = "by BoyfriendOfMandy";
+/// The name that heads the menu and the detailed layout.
+pub(crate) const NAME: &str = "BoyfriendOfMandy";
 
 /// Characters in a line of the menu's box, and the lines of it: the header, the hint, a blank,
-/// [`ROWS`] lines of the list, a blank, three lines on the line picked, the note, the footer and
-/// the author.
+/// [`ROWS`] lines of the list, a blank, three lines on the line picked, and the note (or the
+/// legend) last.
 pub(crate) const COLUMNS: u32 = 64;
 pub(crate) const ROWS: usize = 20;
-pub(crate) const LINES: u32 = ROWS as u32 + 10;
+pub(crate) const LINES: u32 = ROWS as u32 + 8;
 /// The widest setting's name and value, in characters.
 pub(crate) const LABEL_COLUMNS: usize = 30;
 pub(crate) const VALUE_COLUMNS: usize = 20;
@@ -209,8 +207,7 @@ pub(crate) enum Entry {
 }
 
 /// What the menu shows now: the header's title, the hint, the list, what is said of the line
-/// picked, the note (what just happened, as the menu keeps it, in capitals; none: `legend`),
-/// and the build.
+/// picked, and the note (what just happened, as the menu keeps it, in capitals; none: `legend`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct View {
     pub(crate) title: &'static str,
@@ -219,7 +216,6 @@ pub(crate) struct View {
     pub(crate) about: [&'static str; 3],
     pub(crate) note: Option<String>,
     pub(crate) legend: String,
-    pub(crate) build: String,
 }
 
 /// A line of the list as text: the change mark, the name, the value, and LIVE's place at the end.
@@ -267,8 +263,6 @@ pub(crate) fn lines(view: &View) -> Vec<(String, Tone)> {
         Some(note) => (fit(&super::words::sentence_case(note), width), Tone::Note),
         None => (fit(&view.legend, width), Tone::Quiet),
     });
-    out.push((fit(&format!("{NAME} \u{b7} build {}", view.build), width), Tone::Quiet));
-    out.push((BY.to_owned(), Tone::Credit));
     out
 }
 
@@ -285,7 +279,6 @@ mod tests {
             about: ABOUT_PRELOAD,
             note: note.map(str::to_owned),
             legend: LEGEND.to_owned(),
-            build: "v2026.12.05-12".to_owned(),
         }
     }
 
@@ -312,7 +305,7 @@ mod tests {
     #[test]
     fn the_words_fit_and_read_as_sentences() {
         let abbreviations = ["DLSS", "DLAA", "MFG", "RTX", "FSR", "KB", "FG"];
-        let mut texts: Vec<&str> = vec![NAME, BY, SETTINGS, HINT, LEGEND, ACTIONS_HEADING, PICK_TITLE, PICK_HELP, PICK_NONE, BACK, BINDS_TITLE, BINDS_HELP];
+        let mut texts: Vec<&str> = vec![NAME, SETTINGS, HINT, LEGEND, ACTIONS_HEADING, PICK_TITLE, PICK_HELP, PICK_NONE, BACK, BINDS_TITLE, BINDS_HELP];
         for section in SECTIONS {
             texts.push(section.heading);
             for s in section.settings {
@@ -336,15 +329,14 @@ mod tests {
                 let capitals = word.len() >= 3 && word.chars().all(|c| c.is_ascii_uppercase());
                 assert!(!capitals || abbreviations.contains(&word) || word == "NVIDIA", "{word} in {text}");
             }
-        }
-        // Nothing names another project's repository.
-        for text in [NAME, BY] {
-            assert!(!text.to_ascii_lowercase().contains("github"), "{text}");
+            // No other name, no credit line, no other repository.
+            let small = text.to_ascii_lowercase();
+            assert!(!small.contains("victory") && !small.contains("github.com") && !small.starts_with("by "), "{text}");
         }
     }
 
-    /// The box has its lines whatever is picked: the header with our name, the list with the
-    /// line picked in it, our name and build, and the author last.
+    /// The box has its lines whatever is picked: the header with the owner's name, the list with
+    /// the line picked in it, and the legend last: no credits, no build.
     #[test]
     fn the_menu_has_its_lines_wherever_the_pick_is() {
         let rows = SECTIONS.iter().map(|s| s.settings.len()).sum::<usize>() + ACTIONS.len();
@@ -355,10 +347,10 @@ mod tests {
             assert_eq!(lines[0].1, Tone::Header);
             assert_eq!(lines.iter().filter(|l| l.1 == Tone::Picked).count(), 1, "{picked}");
             let n = lines.len();
-            assert_eq!(lines[n - 1], (BY.to_owned(), Tone::Credit));
-            assert!(lines[n - 2].0.starts_with(NAME) && lines[n - 2].0.ends_with("v2026.12.05-12"), "{:?}", lines[n - 2]);
-            assert_eq!(lines[n - 3], (LEGEND.to_owned(), Tone::Quiet));
-            assert_eq!(&lines[n - 6..n - 3].iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), &ABOUT_PRELOAD);
+            assert_eq!(lines[n - 1], (LEGEND.to_owned(), Tone::Quiet));
+            assert_eq!(&lines[n - 4..n - 1].iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), &ABOUT_PRELOAD);
+            assert_eq!(lines.iter().filter(|l| l.0.contains(NAME)).count(), 1, "the header alone names it");
+            assert!(!lines.iter().any(|l| l.0.contains("VIctory") || l.0.starts_with("by ") || l.0.contains("build v")), "{lines:?}");
             for (line, _) in &lines {
                 assert!(line.chars().count() <= COLUMNS as usize, "{line}");
                 assert!(line.chars().all(|c| index(c).is_some()), "{line}");
@@ -366,7 +358,7 @@ mod tests {
         }
         // A note says what just happened, in sentences.
         let lines = lines(&view(all_rows(0), Some("SAVED. ON NOW")));
-        assert_eq!(lines[LINES as usize - 3], ("Saved. On now".to_owned(), Tone::Note));
+        assert_eq!(lines[LINES as usize - 1], ("Saved. On now".to_owned(), Tone::Note));
     }
 
     #[test]

@@ -7,13 +7,14 @@
 //!   the last seconds; with frame generation, the frames shown too.
 //! - The detailed layout (F3's second step, `VICTORY_PANEL=1`): the stats panel's numbers in
 //!   sections, with a frame-time graph, the 1 % low and a bar of video memory.
-//! - The settings menu (F1): this project's name over it, its settings in sections in our own
-//!   words ([`menu_look`]), our name, build and author under it.
+//! - The settings menu (F1): the owner's name over it, its settings in sections in our own
+//!   words ([`menu_look`]).
 //! - The advisor (F2) and the start's notice: their lines in sentences ([`words`]), in the same
 //!   letters and colours.
 //!
-//! Its colours are its own: a deep indigo box, violet for this project (names, headings, the
-//! line picked, a stripe along each box's top), green, amber and red for how a number fares.
+//! Its colours are its own: a deep indigo box, violet as its signature (the header's name, the
+//! headings, the line picked, a stripe along each box's top), green, amber and red for how a
+//! number fares.
 //!
 //! The letters are JetBrains Mono's (SIL Open Font License 1.1, `OFL.txt`), kept as outlines in
 //! `outlines.rs` and filled at the picture's size: smooth from 720 lines to 2160 and over. Every
