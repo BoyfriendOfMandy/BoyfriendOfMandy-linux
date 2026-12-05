@@ -7,8 +7,14 @@
 //!   the last seconds; with frame generation, the frames shown too.
 //! - The detailed layout (F3's second step, `VICTORY_PANEL=1`): the stats panel's numbers in
 //!   sections, with a frame-time graph, the 1 % low and a bar of video memory.
-//! - The settings menu (F1), the advisor (F2) and the start's notice: their lines, in the same
+//! - The settings menu (F1): the owner's name over it, its settings in sections in our own
+//!   words ([`menu_look`]).
+//! - The advisor (F2) and the start's notice: their lines in sentences ([`words`]), in the same
 //!   letters and colours.
+//!
+//! Its colours are its own: a deep indigo box, violet as its signature (the header's name, the
+//! headings, the line picked, a stripe along each box's top), green, amber and red for how a
+//! number fares.
 //!
 //! The letters are JetBrains Mono's (SIL Open Font License 1.1, `OFL.txt`), kept as outlines in
 //! `outlines.rs` and filled at the picture's size: smooth from 720 lines to 2160 and over. Every
@@ -22,9 +28,11 @@ pub(crate) mod canvas;
 pub(crate) mod classic;
 pub(crate) mod history;
 pub(crate) mod look;
+pub(crate) mod menu_look;
 #[rustfmt::skip]
 mod outlines;
 pub(crate) mod typeface;
+pub(crate) mod words;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -46,10 +54,15 @@ pub(crate) fn style_of(value: Option<&str>) -> Style {
     }
 }
 
-/// Whether the old look was asked for (`VICTORY_OVERLAY_STYLE=classic`), read once.
-pub(crate) fn classic() -> bool {
+/// The look `VICTORY_OVERLAY_STYLE` asks for, read once.
+pub(crate) fn style() -> Style {
     static STYLE: OnceLock<Style> = OnceLock::new();
-    *STYLE.get_or_init(|| style_of(std::env::var("VICTORY_OVERLAY_STYLE").ok().as_deref())) == Style::Classic
+    *STYLE.get_or_init(|| style_of(std::env::var("VICTORY_OVERLAY_STYLE").ok().as_deref()))
+}
+
+/// Whether the old look was asked for (`VICTORY_OVERLAY_STYLE=classic`).
+pub(crate) fn classic() -> bool {
+    style() == Style::Classic
 }
 
 /// What F3 shows in the new look: the compact box, the detailed layout, or nothing.
