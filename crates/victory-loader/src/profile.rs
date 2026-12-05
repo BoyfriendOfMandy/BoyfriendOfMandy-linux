@@ -208,6 +208,16 @@ fn profile(asked: Asked, start: Instant, phase: fn() -> u32) {
     }
 }
 
+/// A thread's processor time read again: what it ran since it was last
+/// chosen. A reading below the one before is passed over (Wine reads 0 for
+/// a thread that has ended), so its time never goes down.
+fn read_again(t: &mut Thread, reading: u64) -> u64 {
+    t.now = t.now.max(reading);
+    let ran = t.now - t.last;
+    t.last = t.now;
+    ran
+}
+
 /// Opens the threads that are new, and chooses the ones to sample.
 fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     for id in other_threads() {
@@ -232,9 +242,8 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
-        t.now = cpu(t.handle);
-        ran.push((t.now - t.last, id));
-        t.last = t.now;
+        let reading = cpu(t.handle);
+        ran.push((read_again(t, reading), id));
     }
     ran.sort_unstable_by(|a, b| b.cmp(a));
     *chosen = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
@@ -344,6 +353,27 @@ mod tests {
         assert_eq!(go_file("D:\\p\\profile.txt"), PathBuf::from("D:\\p\\profile.txt.go"));
     }
 
+    /// At its first choice a thread counts its whole time so far; then what
+    /// it ran since; a reading that went down (an ended thread under Wine)
+    /// counts nothing and leaves its time as it was.
+    #[test]
+    fn a_threads_time_never_goes_down() {
+        let mut t = Thread {
+            handle: std::ptr::null_mut(),
+            start: String::new(),
+            name: String::new(),
+            first: 500,
+            last: 0,
+            now: 500,
+            samples: 0,
+        };
+        assert_eq!(read_again(&mut t, 520), 520);
+        assert_eq!(read_again(&mut t, 600), 80);
+        assert_eq!(read_again(&mut t, 0), 0);
+        assert_eq!((t.first, t.last, t.now), (500, 600, 600));
+        assert_eq!(read_again(&mut t, 650), 50);
+    }
+
     fn phase() -> u32 {
         3
     }
@@ -351,9 +381,23 @@ mod tests {
     /// A `go` window waits for its file, then samples for its length and
     /// writes the file `victory re profile` reads: a busy thread of this
     /// process is in it with its samples, and each module the stacks name
-    /// with its size.
+    /// with its size. In a process of its own: the sampler suspends every
+    /// other thread of its process, and a test running beside it in the same
+    /// process (a file published at the same moment) failed under Wine.
     #[test]
     fn a_go_window_waits_for_its_file_then_samples() {
+        const ALONE: &str = "VICTORY_PROFILE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "profile::tests::a_go_window_waits_for_its_file_then_samples";
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads", "1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&done.stdout) + String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("profile.txt").to_str().unwrap().to_owned();
         let stop = Arc::new(AtomicBool::new(false));
