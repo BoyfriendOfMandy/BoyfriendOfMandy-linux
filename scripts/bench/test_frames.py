@@ -956,6 +956,21 @@ class Playtest(unittest.TestCase):
             self.assertIn(f'"{key}"', sources, key)
             self.assertNotIn(key, linux, "off unless a run asks for it")
             self.assertNotIn(key, defaults, "not in the launcher's settings")
+        # The independent audit's measurements of the launcher's own defaults: each run hands play.sh one switch
+        # against its default, and none is in the default or second lists.
+        audit = {"texcap50": ["VICTORY_TEXTURE_ROOM_PERCENT=50"], "texcap70": ["VICTORY_TEXTURE_ROOM_PERCENT=70"],
+                 "poolsmall": ["VICTORY_POOL_SMALL=1"], "abpoolsmall": ["VICTORY_AB=10,VICTORY_POOL_SMALL"],
+                 "softviews0": ["VICTORY_SOFT_VIEWS=0"], "titlecommitted": ["VICTORY_TITLE_COMMITTED=1"],
+                 "mapthreads0": ["VICTORY_MAP_THREADS=0"], "mapruns": ["VICTORY_MAP_RUNS=1"],
+                 "ambient0": ["VICTORY_AMBIENT="], "relaycopy0": ["VICTORY_RELAY_COPY=0"]}
+        for name, switches in audit.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        for key in ("VICTORY_TEXTURE_ROOM_PERCENT", "VICTORY_POOL_SMALL", "VICTORY_SOFT_VIEWS",
+                    "VICTORY_TITLE_COMMITTED", "VICTORY_MAP_THREADS", "VICTORY_MAP_RUNS", "VICTORY_AMBIENT",
+                    "VICTORY_RELAY_COPY"):
+            self.assertIn(f'"{key}"', sources, key)
         # The title told as soon as the flights ahead of its signal landed (row 17): off in the code and play.sh,
         # a run of its own and an in-run A/B.
         self.assertEqual(runs["relayeach"], ["VICTORY_RELAY_EACH=1"])

@@ -100,6 +100,11 @@
 #             build, not timed: per area, the bytes the write tracking found
 #             changed that no flush covered (the report's last window; the log has
 #             every window)
+#   texcap50, texcap70, poolsmall, abpoolsmall, softviews0, titlecommitted,
+#   mapthreads0, mapruns, ambient0, relaycopy0: the independent audit's
+#             measurements of play.sh's own defaults (card memory as a fill line,
+#             64 KiB small textures, soft views, what the title is told of its
+#             memory, the mapping pool, the ambient stand-in, the relay's copy queue)
 #   relayeach, abrelayeach: the title told of its frame as soon as the flights
 #             ahead of its signal have landed (row 17 of the tracker), as a run of
 #             its own and as an in-run A/B
@@ -238,6 +243,16 @@ lazynarrow|VICTORY_LAZY_COMPARE_MB=64 VICTORY_LAZY_NARROW=1|no|with lazycompare,
 pagesbeside|VICTORY_PAGES_BESIDE=1|no|a DirectStorage write into physical pages leaves the guards of the blocks under it and tells them as written by a bit (watch.rs pages_beside; not from another tree): protect, faults and the guards lock wait in the report, the frame line writes behind the guards (blocks told with their guards left); textures or models that stay stale after streaming in would be its fault
 relayeach|VICTORY_RELAY_EACH=1|no|the relay lands only up to and with the first signal or fence write that tells the title, so the title learns its frame is done before the flights behind it land (ImTaneax bd79bb1 via mandy; the busiest title thread waits for such a fence most of each frame): fps and frame times against base, and the report relay line (flights a landing); nothing to win where the card is the wall
 abrelayeach|VICTORY_AB=10,VICTORY_RELAY_EACH|no|inside one run, relayeach on and off every 10 s: stay 5 minutes in the world, at the boat or the street; the A/B turns lines of the report (the adoption test for a small effect)
+texcap50|VICTORY_TEXTURE_ROOM_PERCENT=50|no|host texture copies made only up to half the card budget, not up to the line near the whole of it (the independent audit: card memory is a fill line set by policy, not need): card memory in the report and the frame log, stand-ins by cause, late textures, fps; what the title needs against what the layer keeps
+texcap70|VICTORY_TEXTURE_ROOM_PERCENT=70|no|as texcap50, with the line at 70 percent of the budget|texcap50
+poolsmall|VICTORY_POOL_SMALL=1|no|small textures placed in 4 KiB pieces of their block, not 64 KiB each (play.sh sets 0, a workaround for another vendor; a sibling fork measured 4 KiB at 3.4 GB less card memory and 3.2 GB less PC memory): card and PC memory, picture, fps
+abpoolsmall|VICTORY_AB=10,VICTORY_POOL_SMALL|no|inside one run, poolsmall on and off every 10 s: stay 5 minutes in the world, streaming; the A/B turns lines of the report
+softviews0|VICTORY_SOFT_VIEWS=0|no|title views no longer kept in the books of the runtime alone (play.sh sets copies): with the host mmap and the kernel scan on, the costliest tracked area is asked by the scan, not guarded (the independent audit); guards lock waits, protect, faults, fps, and freezes at scene cuts (the reason soft views were added)
+titlecommitted|VICTORY_TITLE_COMMITTED=1|no|the title told its own committed memory when it asks how much it uses, not that of the whole process (about twice its limit; the independent audit): views shown a second, late textures, card memory, fps; the log line the title asks how much memory it uses says whether it asks at all
+mapthreads0|VICTORY_MAP_THREADS=0|no|title views mapped by the calling thread, not by the pool of mapping threads (play.sh sets 1; the pool was tuned for another path): the view lines of the log, title threads kernel time, fps
+mapruns|VICTORY_MAP_RUNS=1|no|a run of pages mapped as one view, not one view a page: the view lines of the log, kernel time, fps
+ambient0|VICTORY_AMBIENT=|no|the ambient light stand-in off (play.sh sets 0.8; its gather pass is fixed card work every frame): fps, the card stamps if on, and where the picture loses light
+relaycopy0|VICTORY_RELAY_COPY=0|no|the relay fetches over the drawing queue again, not a copy queue (play.sh sets 1; the session record has its reverse at -24 percent here, a collaborator measured it slower): fps and the relay line
 abbeside|VICTORY_AB=10,VICTORY_PAGES_BESIDE|no|inside one run, pagesbeside on and off every 10 s: stay 5 minutes in the world, streaming (drive or fly); the A/B turns lines of the report
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
