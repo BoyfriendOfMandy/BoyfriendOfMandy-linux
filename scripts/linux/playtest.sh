@@ -108,7 +108,7 @@
 #   relayeach, abrelayeach: the title told of its frame as soon as the flights
 #             ahead of its signal have landed (row 17 of the tracker), as a run of
 #             its own and as an in-run A/B
-#   clamponce to auditcounts (the rows after abbeside): the independent
+#   clamponce to rootreach (the rows after abbeside): the independent
 #             audit's fixes (notes/NEXT-SESSIONS-AND-BATCH.md), each behind a
 #             switch that is off unless a run asks for it. An ab row turns its
 #             switch inside one run, every 10 s (the adoption test for a small
@@ -116,7 +116,8 @@
 #             is the run to judge; eventcheck, eventcheckall and askgroupcheck
 #             count on a diagnostics build and are not timed (auditcounts runs the
 #             first and last together); smallbatch runs the fixes each under a
-#             millisecond together
+#             millisecond together; rootreach records how far each program reads
+#             each root view, and translates every shader again
 #   gpurocheck, gpuroskip, lazycompare, lazynarrow, pagesbeside, abbeside: the
 #             memory-tracking switches of notes/TRACKING-COSTS.md, all off unless
 #             asked for. gpurocheck first: gpuroskip is only safe where it finds
@@ -305,6 +306,7 @@ abrelaywalk|VICTORY_AB=10,VICTORY_RELAY_WALK|no|inside one run, relaywalk on and
 askgroupcheck|VICTORY_ASK_GROUP=check|no|stage 4a of the submit restructure: one write-watch asking for the submissions queued together checked against each one own asking, nothing changed: the report line on that asking must show 0 ranges written in between since the start over a long run at the boat and the street before stage 4b is built; the maybe count says how much the watch cannot tell; not timed|-
 smallbatch|VICTORY_HOST_QUERIES_KEPT=1 VICTORY_TARGET_VIEWS_KEPT=1 VICTORY_STAGING_IN_RECORD=1 VICTORY_ASK_INDEX=1 VICTORY_SCAN_BUFFER=1 VICTORY_RELAY_WALK=1 VICTORY_FENCE_WAITERS=1|no|the audit fixes each under a millisecond by its own pull request, all at once (a single run cannot show one of them against the swing between bases): the list threads ms and the submitting thread time in the report against base, then fps; any that loses goes to its own A/B row
 auditcounts|VICTORY_EVENT_CHECK=1 VICTORY_ASK_GROUP=check|no|eventcheck and askgroupcheck in one long run on a diagnostics build: several minutes at the boat, then driving on the street; their census lines; not timed|-
+rootreach|VICTORY_ROOT_REACH=1|no|on a diagnostics build every load through a root view records how far it reads (tracker row 63, audit 4.2 and open question 9): the root-view reach line once a second names the heaviest program and root parameter pairs with their reach, the windows the layer refreshes, reads past a view (a correctness finding, also warned once a pair) and how much of the windows was never read; its first start translates every shader again (a preload with the same switch first, PRELOAD=1); one long run at the boat, then driving on the street; not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)

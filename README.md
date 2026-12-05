@@ -162,6 +162,7 @@ can change while the title runs, an `ab…` row turns it inside one run.
 | `VICTORY_DSP_WORKER` | Reverb and in-world speakers are computed on a thread of ours, not the title's audio thread | #119 |
 | `VICTORY_KEYBOARD_SNAPSHOT` | The keyboard is read in one call a poll instead of about 244 | #124 |
 | `VICTORY_EVENT_CHECK` | Diagnostics: what the write tracking finds against what the layer's own events name | #126 |
+| `VICTORY_ROOT_REACH` | Diagnostics: how far each program reads each root view, against what the layer refreshes (translates every shader again) | #140 |
 
 Diagnostics builds also log the cost of each change of the title's views, by kind of call and by lock (#133).
 
