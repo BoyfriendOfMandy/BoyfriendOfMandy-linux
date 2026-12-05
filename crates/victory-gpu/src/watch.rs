@@ -3912,6 +3912,76 @@ pub(crate) fn page_writes() -> u8 {
     })
 }
 
+/// Whether a DirectStorage write into physical pages leaves the guards of
+/// the blocks it landed under as they are, and tells the blocks as written
+/// by their [`BESIDE`] bits (`VICTORY_PAGES_BESIDE=1`; off by default: the
+/// blocks are opened, as before).
+///
+/// Such a write goes through a view of the runtime's own, so no guard was
+/// in its way, and none has to go for it. Opened ([`open`]), each block
+/// under it costs a change of protection now and another when the next
+/// refresh guards it again, each with the guards' lock held, and under Wine
+/// each a system call that the host answers by taking the pages' entries
+/// from every processor running the title's threads. The streaming the
+/// title does all the time lands this way in the memory its pages are
+/// mapped into, the area the ledger of `notes/TRACKING-COSTS.md` has
+/// guarding at 31 ms a frame.
+///
+/// Told by the bit, a block is what bytes put in beside a guard make it
+/// ([`put_beside`]): read-only and clean still, told as written by the
+/// next asking, which takes the bit and reads the bytes after. The bit is
+/// set at every view of the block's page that is guarded with it, and
+/// [`PUBLISHED`]'s cleared after, in `put_beside`'s order and under the
+/// guards' lock; the bytes are in memory before the runtime tells of them.
+///
+/// What it changes besides: a block the title's own code writes after the
+/// write landed (a fix-up of what was read) faults for it, where an opened
+/// block took the store as it came; and `written_since_taken`
+/// (`VICTORY_FILL_TITLE`) no longer counts such a block as written by the
+/// title, which it was not. Whether the faults it adds outweigh the changes
+/// of protection it saves is for a run to say (the frame line's count of
+/// blocks left guarded, and protect and faults in the report).
+fn pages_beside() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PAGES_BESIDE_IN_TEST.get() {
+        return on;
+    }
+    light() && view_guard() && crate::asked_for!("VICTORY_PAGES_BESIDE")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`pages_beside`], for this thread's calls.
+    static PAGES_BESIDE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the start: guarded blocks under DirectStorage's page writes that
+/// were told as written with their guards left ([`pages_beside`]).
+pub(crate) static LEFT_GUARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`open`]'s part for [`pages_beside`]: the guarded blocks of
+/// `[start, end)`, and the other views of their pages that are guarded with
+/// them, are told as written by the next asking of each, and stay guarded.
+/// How many of the range there were.
+fn tell_beside(g: &mut Guards, start: usize, end: usize) -> usize {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
+    let here = blocks.len();
+    for block in g.aliased.range(first..last).collect::<Vec<_>>() {
+        blocks.extend(crate::inplace::pages_of(block * BLOCK).into_iter().map(|other| other / BLOCK));
+    }
+    // (In this order: an asking that is publishing a block finds the one bit
+    // set, or its own cleared after: [`published`].)
+    for &block in &blocks {
+        BESIDE.set(block);
+    }
+    for &block in &blocks {
+        PUBLISHED.clear(block);
+    }
+    LEFT_GUARDED.fetch_add(here as u64, std::sync::atomic::Ordering::Relaxed);
+    here
+}
+
 /// Since the start: writes into physical pages through the runtime's own
 /// views that landed at addresses the title has mapped (one for each run
 /// of addresses); their bytes; guarded blocks that lay under them (host
@@ -3965,7 +4035,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
         if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+            if pages && pages_beside() {
+                tell_beside(&mut g, at, end);
+            } else {
+                open(&mut g, at, end);
+            }
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -5230,6 +5304,153 @@ mod guard_trim_tests {
             }
             assert_eq!(old.held(), new.held(), "{offset:#x} {len} {pages}");
         }
+    }
+
+    /// A section of three blocks at two views: the title's, and one of our
+    /// own, as the runtime has for what DirectStorage reads into physical
+    /// pages. Told unmapped and unmapped when dropped.
+    struct Paged {
+        title: MEMORY_MAPPED_VIEW_ADDRESS,
+        ours: MEMORY_MAPPED_VIEW_ADDRESS,
+    }
+
+    impl Paged {
+        fn new() -> Paged {
+            // SAFETY: a new pagefile section; the views hold their own
+            // references after the handle is closed.
+            unsafe {
+                let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let (title, ours) = (MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE), MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE));
+                CloseHandle(section);
+                assert!(!title.Value.is_null() && !ours.Value.is_null());
+                Paged { title, ours }
+            }
+        }
+
+        fn at(&self) -> usize {
+            self.title.Value as usize
+        }
+
+        /// The title's own store (into a guarded block: by way of the fault).
+        fn store(&self, offset: usize, value: u8) {
+            // SAFETY: a byte of the view.
+            unsafe { ((self.at() + offset) as *mut u8).write_volatile(value) };
+        }
+
+        /// DirectStorage's: the bytes go in through our view, then the GPU
+        /// side is told where the title has them (`pages`), the blocks under
+        /// them told beside their guards or opened as `beside` says.
+        fn page_write(&self, offset: usize, len: usize, value: u8, beside: bool) {
+            // SAFETY: bytes of our view of the same pages.
+            unsafe { std::ptr::write_bytes((self.ours.Value as usize + offset) as *mut u8, value, len) };
+            PAGES_BESIDE_IN_TEST.set(Some(beside));
+            title_memory_written(self.at() + offset, len, true);
+            PAGES_BESIDE_IN_TEST.set(None);
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            // SAFETY: the view, read through ours (no guard there).
+            unsafe { std::slice::from_raw_parts(self.ours.Value as *const u8, SIZE) }.to_vec()
+        }
+
+        /// Guarded and clean, block by block.
+        fn held(&self) -> Vec<(bool, bool)> {
+            let first = self.at() / BLOCK;
+            let g = guards();
+            (first..first + 3).map(|b| (g.protected.contains(b), g.clean.contains(b))).collect()
+        }
+    }
+
+    impl Drop for Paged {
+        fn drop(&mut self) {
+            title_memory_unmapping(self.at(), SIZE);
+            // SAFETY: our views, still mapped.
+            unsafe {
+                UnmapViewOfFile(self.title);
+                UnmapViewOfFile(self.ours);
+            }
+        }
+    }
+
+    /// `VICTORY_PAGES_BESIDE`: a block under a DirectStorage page write keeps
+    /// its guard and is told as written once, by the next asking; off, it is
+    /// opened, as before.
+    #[test]
+    fn a_page_write_told_beside_leaves_the_guard_and_is_told_once() {
+        let _memory = memory_alone();
+        assert!(!pages_beside(), "off unless asked for");
+        let (opened, beside) = (Paged::new(), Paged::new());
+        let none = Some(Vec::new());
+        for (view, on) in [(&opened, false), (&beside, true)] {
+            let at = view.at();
+            assert_eq!(guard(at, at + SIZE).map(|pages| pages.len()), Some(3));
+            assert_eq!(guard(at, at + SIZE), none);
+            let left = LEFT_GUARDED.load(std::sync::atomic::Ordering::Relaxed);
+            view.page_write(BLOCK + 100, 64, 7, on);
+            assert_eq!(LEFT_GUARDED.load(std::sync::atomic::Ordering::Relaxed) - left, u64::from(on));
+            assert_eq!(view.held(), [(true, true), (on, on), (true, true)]);
+            // Not known by its bits any more: an asking finds it.
+            assert!(!published(at, at + SIZE));
+            assert_eq!(guard(at, at + SIZE), Some(vec![at / BLOCK + 1]));
+            assert_eq!(guard(at, at + SIZE), none);
+            assert_eq!(view.held(), [(true, true); 3]);
+            // The title's store after it faults and opens the block, either way.
+            view.store(BLOCK + 5, 9);
+            assert_eq!(guard(at, at + SIZE), Some(vec![at / BLOCK + 1]));
+        }
+    }
+
+    /// The same stores of the title, the same DirectStorage page writes and
+    /// the same refreshes of a host copy, the page writes told the one way
+    /// for one view and the other for its twin: after every refresh the two
+    /// copies hold the same bytes of the range, title memory's.
+    #[test]
+    fn page_writes_told_beside_the_guards_bring_the_same_bytes() {
+        use crate::shadow::Shadow;
+        let _memory = memory_alone();
+        let views = [Paged::new(), Paged::new()];
+        let mut sides = [vec![0u8; SIZE], vec![0u8; SIZE]];
+        let copies = [0, 1].map(|i| Shadow::unbacked(views[i].at() as u64, sides[i].as_mut_ptr(), SIZE as u64, false));
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % below
+        };
+        let left = LEFT_GUARDED.load(std::sync::atomic::Ordering::Relaxed);
+        for round in 0..400usize {
+            let value = round as u8 | 1;
+            match next(5) {
+                0 => {
+                    let offset = next(SIZE);
+                    views.iter().for_each(|view| view.store(offset, value));
+                }
+                1 | 2 => {
+                    let offset = next(SIZE);
+                    let len = 1 + next((SIZE - offset).min(BLOCK + 4096));
+                    views.iter().zip([false, true]).for_each(|(view, on)| view.page_write(offset, len, value, on));
+                }
+                _ => {
+                    let from = next(SIZE - 1);
+                    let to = from + 1 + next(SIZE - from - 1);
+                    for (view, copy) in views.iter().zip(&copies) {
+                        copy.update(view.at() + from, to - from);
+                    }
+                    let title = views[0].bytes();
+                    assert_eq!(title, views[1].bytes(), "round {round}: the twins' memory");
+                    assert_eq!(sides[0][from..to], title[from..to], "round {round}: opened, {from:#x}..{to:#x}");
+                    assert_eq!(sides[1][from..to], title[from..to], "round {round}: told beside, {from:#x}..{to:#x}");
+                }
+            }
+        }
+        for (view, copy) in views.iter().zip(&copies) {
+            copy.update(view.at(), SIZE);
+        }
+        assert_eq!(sides[0], sides[1]);
+        assert_eq!(sides[1], views[1].bytes());
+        assert!(LEFT_GUARDED.load(std::sync::atomic::Ordering::Relaxed) > left, "some writes landed under guards");
     }
 
     /// The first block of the range a hole (reserved, not committed): known

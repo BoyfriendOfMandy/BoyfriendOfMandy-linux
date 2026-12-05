@@ -13277,7 +13277,14 @@ impl Meter {
                 tracing::info!(
                     "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
                     bytes >> 20,
-                    if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
+                    if mode & 1 == 0 {
+                        "left as they were".to_string()
+                    } else {
+                        match crate::watch::LEFT_GUARDED.load(Ordering::Relaxed) {
+                            0 => "opened, taken again".to_string(),
+                            left => format!("{left} of them told as written with their guards left, VICTORY_PAGES_BESIDE=1; the others opened, taken again"),
+                        }
+                    },
                     if mode & 4 != 0 { "told as well" } else { "counted only" },
                     if mode & 2 != 0 { "made due again" } else { "left as they were" }
                 );
