@@ -1,4 +1,8 @@
-# Status: start here (updated 2026-11-30)
+# Status: start here (updated 2026-11-30; superseded)
+
+**Out of date since 2026-12-01.** What the measurements say now and what comes next is at the top of
+`NEXT-SESSIONS-AND-BATCH.md`, newest first. In particular, the card-then-link-then-card readings below predate the
+alias-copy fix and the 2026-12-05 finding that the title's busiest thread waits on our fence.
 
 A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
 per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`** (all of them in one
