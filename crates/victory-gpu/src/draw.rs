@@ -2501,7 +2501,7 @@ impl State {
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(texture) = crate::resource::host_copy_borrowed(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2521,14 +2521,14 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
-            keys.push((texture.as_raw() as usize, record.key()));
+            keys.push((texture.texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let texture = crate::resource::host_copy_borrowed(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&texture.texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -2538,20 +2538,21 @@ impl State {
         });
         let depth_key = dsv
             .as_ref()
-            .map(|(texture, record)| (texture.as_raw() as usize, record.key()));
+            .map(|(texture, record)| (texture.texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cache =
             *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"));
         if host_has_targets(&mut self.host_targets, &keys, depth_key, cache) {
             return;
         }
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let dsv = dsv.map(|(texture, record)| host.target_dsv(texture, record.depth_desc().as_ref()));
         if views.len() <= 8 {
             let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
             for (dst, &(texture, ref desc)) in rtvs.iter_mut().zip(views.iter()) {
-                *dst = host.rtv(texture, desc.as_ref());
+                *dst = host.target_rtv(texture, desc.as_ref());
             }
-            // SAFETY: an open list; the views were just made.
+            // SAFETY: an open list; the views were just made (or are kept beside
+            // their live textures).
             unsafe {
                 list.list.OMSetRenderTargets(
                     views.len() as u32,
@@ -2561,8 +2562,9 @@ impl State {
                 )
             };
         } else {
-            let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-            // SAFETY: an open list; the views were just made.
+            let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.target_rtv(*texture, desc.as_ref())).collect();
+            // SAFETY: an open list; the views were just made (or are kept beside
+            // their live textures).
             unsafe {
                 list.list.OMSetRenderTargets(
                     rtvs.len() as u32,
