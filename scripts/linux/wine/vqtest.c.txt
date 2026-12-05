@@ -1,0 +1,354 @@
+/* vqtest: compare NtQueryVirtualMemory results between two ntdll builds.
+ *
+ * vqtest check SEED STEPS DUMPFILE  -- randomized reserve/commit/protect/decommit/placeholder/
+ *                                      section-view/write-watch ops; after every step walks all test
+ *                                      regions with VirtualQuery and queries random addresses; writes
+ *                                      every result (addresses relative to the region bases) to DUMPFILE
+ *                                      and prints a running FNV hash.
+ * vqtest bench                      -- times VirtualQuery on sparse multi-GB reservations.
+ */
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#define MEM_COALESCE_PLACEHOLDERS 0x00000001
+#endif
+
+typedef PVOID (WINAPI *VirtualAlloc2_t)( HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG );
+typedef PVOID (WINAPI *MapViewOfFile3_t)( HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG );
+typedef BOOL (WINAPI *UnmapViewOfFile2_t)( HANDLE, PVOID, ULONG );
+static VirtualAlloc2_t pVirtualAlloc2;
+static MapViewOfFile3_t pMapViewOfFile3;
+static UnmapViewOfFile2_t pUnmapViewOfFile2;
+
+static uint64_t rs;
+static uint64_t rnd( void ) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
+static size_t rr( size_t n ) { return n ? rnd() % n : 0; }
+
+#define PAGE 4096
+static uint64_t hash = 1469598103934665603ull;
+static FILE *dump;
+static void hadd( const void *p, size_t n )
+{
+    const unsigned char *c = p;
+    while (n--) { hash ^= *c++; hash *= 1099511628211ull; }
+}
+
+struct region { char *base; SIZE_T size; const char *name; };
+static struct region regions[4];
+static int nregions;
+
+static const DWORD prots[] = { PAGE_READWRITE, PAGE_READONLY, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+                               PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD, PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY,
+                               PAGE_READONLY | PAGE_GUARD };
+
+static long long rel( const struct region *r, const void *p )
+{
+    return p ? (long long)((const char *)p - r->base) : -1;
+}
+
+static void record( const struct region *r, const void *addr, SIZE_T ret, const MEMORY_BASIC_INFORMATION *mbi, DWORD err )
+{
+    long long v[8];
+    v[0] = rel( r, addr ); v[1] = ret; v[2] = ret ? rel( r, mbi->BaseAddress ) : 0;
+    v[3] = ret ? rel( r, mbi->AllocationBase ) : 0; v[4] = ret ? (long long)mbi->RegionSize : 0;
+    v[5] = ret ? mbi->State : err; v[6] = ret ? mbi->Protect : 0;
+    v[7] = ret ? ((long long)mbi->Type << 32 | mbi->AllocationProtect) : 0;
+    hadd( v, sizeof(v) );
+    if (dump) fprintf( dump, "%s %llx %lld %llx %llx %llx %llx %llx %llx\n", r->name, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] );
+}
+
+static void query_all( int step )
+{
+    int i, q;
+    if (dump) fprintf( dump, "step %d\n", step );
+    for (i = 0; i < nregions; i++)
+    {
+        struct region *r = &regions[i];
+        char *p = r->base;
+        MEMORY_BASIC_INFORMATION mbi;
+        int n = 0;
+        while (p < r->base + r->size && n++ < 100000)
+        {
+            SIZE_T ret = VirtualQuery( p, &mbi, sizeof(mbi) );
+            record( r, p, ret, &mbi, GetLastError() );
+            if (!ret || !mbi.RegionSize) break;
+            p = (char *)mbi.BaseAddress + mbi.RegionSize;
+        }
+        for (q = 0; q < 40; q++)
+        {
+            char *a = r->base + rr( r->size ) + (rnd() & 1 ? 0 : rr( PAGE ));
+            SIZE_T ret = VirtualQuery( a, &mbi, sizeof(mbi) );
+            record( r, a, ret, &mbi, GetLastError() );
+        }
+    }
+}
+
+static void log_op( const char *what, long long a, long long b, long long c, BOOL ok )
+{
+    long long v[4] = { a, b, c, ok ? 0 : GetLastError() };
+    hadd( what, strlen( what ) );
+    hadd( v, sizeof(v) );
+    if (dump) fprintf( dump, "op %s %llx %llx %llx -> %lld\n", what, a, b, c, v[3] );
+}
+
+/* placeholder region: 64 slots of 64 MB */
+#define SLOT (64ull << 20)
+#define NSLOTS 64
+enum slot_state { PH, PRIV, VIEW };
+static int slot_state[NSLOTS];
+static HANDLE section;
+
+/* a random page-aligned range inside [base, base+size) */
+static void rrange( char *base, SIZE_T size, char **start, SIZE_T *len )
+{
+    static const SIZE_T lens[] = { 1, 2, 8, 63, 64, 65, 4096, 4097, 262144 };
+    SIZE_T pages = size / PAGE, off, n;
+    if (rnd() & 1) off = rr( pages ) & ~(SIZE_T)((1 << rr( 13 )) - 1);
+    else off = rr( pages );
+    switch (rnd() % 3)
+    {
+    case 0: n = lens[rr( 9 )]; break;
+    case 1: n = 1 + rr( 300 ); break;
+    default: n = 1 + rr( pages - off ); break;
+    }
+    if (n > pages - off) n = pages - off;
+    *start = base + off * PAGE;
+    *len = n * PAGE;
+}
+
+static void step_private( struct region *r )
+{
+    char *a; SIZE_T l; DWORD old; BOOL ok;
+    rrange( r->base, r->size, &a, &l );
+    switch (rnd() % 6)
+    {
+    case 0: case 1:
+        ok = VirtualAlloc( a, l, MEM_COMMIT, prots[rr( 6 )] ) != NULL;
+        log_op( "commit", rel( r, a ), l, 0, ok );
+        break;
+    case 2: case 3:
+        ok = VirtualProtect( a, l, prots[rr( 6 )], &old );
+        log_op( "protect", rel( r, a ), l, ok ? old : 0, ok );
+        break;
+    case 4:
+        ok = VirtualFree( a, l, MEM_DECOMMIT );
+        log_op( "decommit", rel( r, a ), l, 0, ok );
+        break;
+    default:
+    {   /* touch a few committed writable pages */
+        MEMORY_BASIC_INFORMATION mbi;
+        int i;
+        for (i = 0; i < 4; i++)
+        {
+            char *p = r->base + rr( r->size / PAGE ) * PAGE;
+            if (VirtualQuery( p, &mbi, sizeof(mbi) ) && mbi.State == MEM_COMMIT &&
+                (mbi.Protect == PAGE_READWRITE || mbi.Protect == PAGE_EXECUTE_READWRITE))
+                *(volatile char *)p = 1;
+        }
+        log_op( "touch", 0, 0, 0, TRUE );
+    }
+    }
+}
+
+static void step_placeholder( struct region *r )
+{
+    int s = rr( NSLOTS );
+    char *slot = r->base + s * SLOT;
+    BOOL ok;
+
+    switch (slot_state[s])
+    {
+    case PH:
+        if (rnd() & 1)
+        {
+            ok = pVirtualAlloc2( GetCurrentProcess(), slot, SLOT, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                                 PAGE_NOACCESS, NULL, 0 ) != NULL;
+            log_op( "ph->priv", s, 0, 0, ok );
+            if (ok) slot_state[s] = PRIV;
+        }
+        else
+        {
+            ok = pMapViewOfFile3( section, GetCurrentProcess(), slot, 0, SLOT, MEM_REPLACE_PLACEHOLDER,
+                                  PAGE_READWRITE, NULL, 0 ) != NULL;
+            log_op( "ph->view", s, 0, 0, ok );
+            if (ok) slot_state[s] = VIEW;
+        }
+        break;
+    case PRIV:
+        if (rnd() % 4 == 0)
+        {
+            ok = VirtualFree( slot, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER );
+            log_op( "priv->ph", s, 0, 0, ok );
+            if (ok) slot_state[s] = PH;
+        }
+        else
+        {
+            struct region sub = { slot, SLOT, "ps" };
+            step_private( &sub );
+        }
+        break;
+    case VIEW:
+        if (rnd() % 3 == 0)
+        {
+            ok = pUnmapViewOfFile2( GetCurrentProcess(), slot, MEM_PRESERVE_PLACEHOLDER );
+            log_op( "view->ph", s, 0, 0, ok );
+            if (ok) slot_state[s] = PH;
+        }
+        else
+        {
+            char *a; SIZE_T l; DWORD old;
+            static const DWORD vprots[] = { PAGE_READWRITE, PAGE_READONLY, PAGE_NOACCESS, PAGE_WRITECOPY };
+            rrange( slot, SLOT, &a, &l );
+            ok = VirtualProtect( a, l, vprots[rr( 4 )], &old );
+            log_op( "vprotect", rel( r, a ), l, ok ? old : 0, ok );
+        }
+        break;
+    }
+}
+
+static void step_writewatch( struct region *r )
+{
+    char *a; SIZE_T l; BOOL ok;
+    rrange( r->base, r->size, &a, &l );
+    switch (rnd() % 4)
+    {
+    case 0:
+        ok = VirtualAlloc( a, l, MEM_COMMIT, PAGE_READWRITE ) != NULL;
+        log_op( "wwcommit", rel( r, a ), l, 0, ok );
+        break;
+    case 1:
+    {
+        int i;
+        for (i = 0; i < 16; i++)
+        {
+            MEMORY_BASIC_INFORMATION mbi;
+            char *p = r->base + rr( r->size / PAGE ) * PAGE;
+            if (VirtualQuery( p, &mbi, sizeof(mbi) ) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE)
+                *(volatile char *)p = 1;
+        }
+        log_op( "wwtouch", 0, 0, 0, TRUE );
+        break;
+    }
+    case 2:
+        ok = !ResetWriteWatch( a, l );
+        log_op( "wwreset", rel( r, a ), l, 0, ok );
+        break;
+    default:
+    {
+        static void *addrs[4096];
+        ULONG_PTR count = 4096; ULONG gran;
+        UINT ret = GetWriteWatch( 0, a, l, addrs, &count, &gran );
+        ULONG_PTR i;
+        log_op( "wwget", rel( r, a ), l, ret ? -1 : (long long)count, TRUE );
+        if (!ret) for (i = 0; i < count; i++) { long long o = rel( r, addrs[i] ); hadd( &o, sizeof(o) ); }
+        break;
+    }
+    }
+}
+
+static int check( unsigned long long seed, int steps, const char *dumpname )
+{
+    int i;
+    char *ph;
+    rs = seed * 2654435761ull + 88172645463325252ull;
+    dump = dumpname ? fopen( dumpname, "w" ) : NULL;
+
+    regions[0].name = "priv"; regions[0].size = 8ull << 30;
+    regions[0].base = VirtualAlloc( NULL, regions[0].size, MEM_RESERVE, PAGE_NOACCESS );
+    regions[1].name = "ph"; regions[1].size = NSLOTS * SLOT;
+    regions[1].base = pVirtualAlloc2( GetCurrentProcess(), NULL, regions[1].size,
+                                      MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0 );
+    regions[2].name = "ww"; regions[2].size = 256ull << 20;
+    regions[2].base = VirtualAlloc( NULL, regions[2].size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE );
+    nregions = 3;
+    if (!regions[0].base || !regions[1].base || !regions[2].base) { printf( "alloc failed %lu\n", GetLastError() ); return 1; }
+    section = CreateFileMappingW( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, SLOT, NULL );
+    if (!section) { printf( "section failed\n" ); return 1; }
+
+    /* split the placeholder into slots */
+    ph = regions[1].base;
+    for (i = 0; i < NSLOTS - 1; i++)
+        if (!VirtualFree( ph + i * SLOT, SLOT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER ))
+        { printf( "split %d failed %lu\n", i, GetLastError() ); return 1; }
+
+    query_all( -1 );
+    for (i = 0; i < steps; i++)
+    {
+        int k = rr( 10 );
+        if (k < 5) step_private( &regions[0] );
+        else if (k < 8) step_placeholder( &regions[1] );
+        else step_writewatch( &regions[2] );
+        if (i % 4 == 0 || i == steps - 1) query_all( i );
+        if (i % 500 == 0) printf( "step %d hash %016llx\n", i, (unsigned long long)hash );
+    }
+    printf( "FINAL seed %llu steps %d hash %016llx\n", seed, steps, (unsigned long long)hash );
+    if (dump) fclose( dump );
+    return 0;
+}
+
+static double now_us( void )
+{
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter( &c ); QueryPerformanceFrequency( &f );
+    return (double)c.QuadPart * 1e6 / f.QuadPart;
+}
+
+static void bench_one( const char *name, char *base, SIZE_T size, int calls )
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    double t0, t1;
+    int i;
+    SIZE_T total = 0;
+    t0 = now_us();
+    for (i = 0; i < calls; i++)
+    {
+        char *a = base + rr( size / PAGE ) * PAGE;
+        if (VirtualQuery( a, &mbi, sizeof(mbi) )) total += mbi.RegionSize;
+    }
+    t1 = now_us();
+    printf( "%-34s %8.2f us/call  (avg region %.1f MB)\n", name, (t1 - t0) / calls, (double)total / calls / 1048576 );
+}
+
+static int bench( void )
+{
+    SIZE_T big = 24ull << 30, i;
+    char *r1, *r2, *r3;
+    rs = 12345;
+
+    /* 24 GB reservation, untouched */
+    r1 = VirtualAlloc( NULL, big, MEM_RESERVE, PAGE_NOACCESS );
+    /* 24 GB reservation with one committed page every 64 MB */
+    r2 = VirtualAlloc( NULL, big, MEM_RESERVE, PAGE_NOACCESS );
+    for (i = 0; i < big; i += 64 << 20) VirtualAlloc( r2 + i + rr( 64 << 20 ) / PAGE * PAGE, PAGE, MEM_COMMIT, PAGE_READWRITE );
+    /* 24 GB placeholder, query whole */
+    r3 = pVirtualAlloc2( GetCurrentProcess(), NULL, big, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0 );
+    if (!r1 || !r2 || !r3) { printf( "bench alloc failed\n" ); return 1; }
+
+    bench_one( "24GB reserved, untouched", r1, big, 2000 );
+    bench_one( "24GB reserved, 1 page / 64MB", r2, big, 2000 );
+    bench_one( "24GB placeholder", r3, big, 2000 );
+    bench_one( "24GB reserved, base address only", r1, PAGE, 2000 );
+    return 0;
+}
+
+int main( int argc, char **argv )
+{
+    HMODULE kb = GetModuleHandleA( "kernelbase.dll" );
+    pVirtualAlloc2 = (VirtualAlloc2_t)GetProcAddress( kb, "VirtualAlloc2" );
+    pMapViewOfFile3 = (MapViewOfFile3_t)GetProcAddress( kb, "MapViewOfFile3" );
+    pUnmapViewOfFile2 = (UnmapViewOfFile2_t)GetProcAddress( kb, "UnmapViewOfFile2" );
+    if (!pVirtualAlloc2 || !pMapViewOfFile3 || !pUnmapViewOfFile2) { printf( "missing exports\n" ); return 1; }
+    setvbuf( stdout, NULL, _IONBF, 0 );
+    if (argc >= 2 && !strcmp( argv[1], "bench" )) return bench();
+    if (argc >= 4 && !strcmp( argv[1], "check" ))
+        return check( strtoull( argv[2], NULL, 0 ), atoi( argv[3] ), argc > 4 ? argv[4] : NULL );
+    printf( "usage: vqtest check SEED STEPS [DUMP] | vqtest bench\n" );
+    return 2;
+}
