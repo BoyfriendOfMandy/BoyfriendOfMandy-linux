@@ -116,6 +116,9 @@ frame generation and HDR (`docs/dlss.md`).
 
   It also counts how many frames ahead the title runs.
 - **`docs/replay.md`** records one frame's D3D12 work and runs it again.
+- **`scripts/bench/census_join.py`** joins each program's card time from a `gputiming` run with the form the
+  translator gave it, from `victory translate`'s census (`VICTORY_SHADER_CENSUS`). The census also counts each
+  program's stores by kind.
 
 ## Switches, and how one is adopted
 Every change that could alter speed or the picture goes behind a `VICTORY_*` switch, off by default. Each switch's

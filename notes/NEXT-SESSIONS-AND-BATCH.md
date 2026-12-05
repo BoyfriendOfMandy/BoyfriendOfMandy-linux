@@ -12,10 +12,13 @@ where the switch can turn while the title runs). The README lists them with thei
   (#126) and the view-change counters (#133), diagnostics only.
 - **Elsewhere:** `VICTORY_XOR_DETILE_TABLES` (#121, 10-22 times as fast, M on one core), `VICTORY_BOUNDED_WAITS`
   (#122), `VICTORY_FREE_CONTAINERS` (#131), `VICTORY_DSP_WORKER` (#119), `VICTORY_KEYBOARD_SNAPSHOT` (#124).
+- **Tools, no switch:** the census join, each program's card time against the form the translator gave it (#135,
+  `scripts/bench/census_join.py`); the store census, each program's stores by kind (#136, design 3 stage 0's
+  offline half).
 
 Sizes are D or A unless the pull request says M; the harness rows measure them, by the adoption rule below.
 
-**The next build needs a preload.** #122 changed the translator's source, so the first start after it translates
+**The next build needs a preload.** #122, #135 and #136 changed the translator's source, so the first start after it translates
 every shader again, with the same output. `boundwaits` translates again with its switch on: `boundwaits2`, its
 second start, is the run to judge.
 
