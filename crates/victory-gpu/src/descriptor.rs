@@ -12,6 +12,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+pub(crate) mod blocks;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod census;

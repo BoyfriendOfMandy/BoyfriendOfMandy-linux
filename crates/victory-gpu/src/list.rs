@@ -794,6 +794,15 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // What the recording's block of dynamic slots did not hand out goes
+    // back (`VICTORY_SLOT_BLOCKS=1`; nothing is locked until a block was
+    // ever taken).
+    #[cfg(windows)]
+    if crate::descriptor::blocks::any_taken() && !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).closed();
+    }
     // What this thread's recording retired, under one lock
     // (`crate::host::flush_retired`).
     #[cfg(windows)]
