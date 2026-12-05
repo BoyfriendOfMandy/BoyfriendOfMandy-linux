@@ -4822,6 +4822,37 @@ pub(crate) fn relay() -> bool {
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
 }
 
+/// Whether the relay lands at a time only up to and with the first thing of
+/// the flights the card has run that tells the title (a queue's signal, or a
+/// list's write into a fence's value): the title learns of it before the
+/// flights behind it land (`VICTORY_RELAY_EACH=1`; off by default;
+/// `VICTORY_AB` can name it).
+///
+/// The title's busiest thread waits for a fence's value in a loop of its own
+/// (19-21 ms a frame in the kernel against 5-6 ms of its own code, owner's PC,
+/// 2026-12-05), and that value is only written when its flight has landed.
+/// After ImTaneax's VIctory-RTX3050-4gb bd79bb1 (`VICTORY_RELAY_EACH`, GPL-3.0),
+/// as mandy's tree has it: on a 4 GB laptop card where the title polled 32 to
+/// 81 ms a frame, 5 of 6 comparable A/B pairs were faster, -8 ms on average; on
+/// an RTX 4060 Ti whose card was the wall, nothing (+0.73 +-0.46 ms). Fewer
+/// flights a landing also join fewer ranges, so a byte two flights declared
+/// may be merged twice: the A/B decides.
+fn relay_each() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RELAY_EACH") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RELAY_EACH"))
+}
+
+/// Of the first `n` things of the line, how many a landing takes with
+/// [`relay_each`]: up to and with the first that `tells` (the title), else all
+/// `n`.
+fn landing_take<T>(line: &[T], n: usize, tells: impl Fn(&T) -> bool) -> usize {
+    line.iter().take(n).position(tells).map_or(n, |at| at + 1)
+}
+
 /// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
 /// title memory a flight's shaders may write (a title buffer copy, a fill
 /// of upload memory, a texture) waits only until the flights that declared
@@ -4910,7 +4941,7 @@ fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(u
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, join_joined, join_ranges, joined, landable, touches};
+    use super::{flagged_pieces, join_joined, join_ranges, joined, landable, landing_take, touches};
 
     /// A seeded xorshift.
     struct Rng(u64);
@@ -5058,6 +5089,21 @@ mod relay_tests {
         // After the first three landed, the rest when its turn comes.
         assert_eq!(landable(&line[3..], 5), 0);
         assert_eq!(landable(&line[3..], 6), 2);
+    }
+
+    /// With `VICTORY_RELAY_EACH` a landing stops at the first thing that
+    /// tells the title, with it; without one it takes all it may.
+    #[test]
+    fn a_landing_each_stops_at_what_tells_the_title() {
+        // Flight, a timestamp write, a signal, flight, a fence write, flight.
+        let line = ["run", "stamp", "signal", "run", "fence", "run"];
+        let tells = |l: &&str| matches!(*l, "signal" | "fence");
+        assert_eq!(landing_take(&line, 6, tells), 3);
+        assert_eq!(landing_take(&line[3..], 3, tells), 2);
+        assert_eq!(landing_take(&line[5..], 1, tells), 1);
+        // Only what the card has run counts: a signal behind it waits.
+        assert_eq!(landing_take(&line, 2, tells), 2);
+        assert_eq!(landing_take(&line, 0, tells), 0);
     }
 
     /// A piece flagged under one range of a plan is fetched under every
@@ -6345,10 +6391,17 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let mut n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
+                }
+                if relay_each() {
+                    n = landing_take(&line.line, n, |l| match l {
+                        Late::Signal(..) => true,
+                        Late::Write(at, _, bytes) => crate::fence::holds_value(*at, *bytes),
+                        Late::Run(_) => false,
+                    });
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();

@@ -202,6 +202,16 @@ pub(crate) fn set(this: This, value: u64) {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
     }
 }
+/// Whether `bytes` at `at` reach into a live fence's value: a list's
+/// bottom-of-pipe write there tells the title what the fence holds, as a
+/// signal does (the relay's `VICTORY_RELAY_EACH` lands up to the first such).
+pub(crate) fn holds_value(at: usize, bytes: usize) -> bool {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.range(..at + bytes)
+        .next_back()
+        .is_some_and(|(&start, _)| at < start + size_of::<u64>())
+}
+
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
 /// (`crate::queue::Written::write`). If it went into a fence's value (the
 /// console hands out its address), the events waiting for what the fence
@@ -263,6 +273,23 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Only writes that reach into a live fence's value tell the title;
+    /// a released fence's address is no fence's any more.
+    #[test]
+    fn writes_into_a_fence_value_are_known() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+        assert!(holds_value(at, 8));
+        assert!(holds_value(at, 4));
+        assert!(holds_value(at + 4, 4), "the value's high half");
+        assert!(holds_value(at - 4, 8), "a write reaching into it");
+        assert!(!holds_value(at + 8, 4), "just past it");
+        assert!(!holds_value(at - 4, 4), "just before it");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        assert!(!holds_value(at, 8), "released");
+    }
 
     #[cfg(windows)]
     #[test]
