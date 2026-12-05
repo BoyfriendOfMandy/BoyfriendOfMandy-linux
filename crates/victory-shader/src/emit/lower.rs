@@ -55,6 +55,11 @@ pub(super) use float_rewrites::TEST_FLOAT_REWRITES;
 /// Loops whose trip count the program fixes run it past the stage's cap (`VICTORY_LOOP_TRIPS`),
 /// a child module so it shares the emitter's state.
 mod trips;
+/// Bounds on the wait loops the translation adds (`VICTORY_BOUNDED_WAITS`), a child module so it
+/// shares the emitter's state.
+mod waits;
+#[cfg(test)]
+mod waits_tests;
 
 type Why = &'static str;
 
@@ -6544,7 +6549,9 @@ impl<'a> Lower<'a> {
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
         let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
         let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
-        self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
+        // (with `VICTORY_BOUNDED_WAITS`, also after `waits::WAIT_BOUND` polls)
+        let leave = self.wait_leaves(ljoin, ready, polled);
+        self.s.m.terminate(ljoin, Term::CondBr(leave, done, wait));
         let start = self.s.m.i32(0);
         self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
         self.cur = done;
@@ -8164,30 +8171,17 @@ impl<'a> Lower<'a> {
     }
 
     /// `ds_sub_u32` on the LDS dword at `p` with `data`, as a compare-exchange loop
-    /// ([`Lower::lds_subtrahend`]): the dword less `data`, wrapping, and the old value back,
-    /// as the atomic gives them.
+    /// ([`Lower::lds_subtrahend`], [`Lower::cas_loop`]): the dword less `data`, wrapping, and the
+    /// old value back, as the atomic gives them.
     pub(super) fn lds_int_sub(&mut self, p: V, data: V) -> V {
-        let pre = self.cur;
-        let init = self.s.m.load(pre, p);
-        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(pre, Term::Br(lp));
-        let i32t = self.s.t.i32;
-        let old = self.s.m.phi(lp, i32t);
-        self.cur = lp;
-        let new = self.s.m.bin(lp, Bin::Sub, old, data);
-        let prev = self.s.m.cmpxchg(lp, p, old, new);
-        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
-        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
-        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
-        self.cur = exit;
-        old
+        self.cas_loop(p, |l, old| l.s.m.bin(l.cur, Bin::Sub, old, data))
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
     /// the float bits `data`; the old bits return.
     ///
     /// DXIL has no float atomics on group-shared memory, so this is a
-    /// compare-exchange loop around [`Lower::lds_float_pick`], which gives
+    /// compare-exchange loop ([`Lower::cas_loop`]) around [`Lower::lds_float_pick`], which gives
     /// what RDNA2 writes (measured on gfx1036, reported on the pull
     /// request): an sNaN, data first, then memory, is written quieted;
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
@@ -8195,20 +8189,7 @@ impl<'a> Lower<'a> {
     // shortcut: f32 denormals compare as kept; with the console's MODE
     // flushing them they would order as ±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
-        let pre = self.cur;
-        let init = self.s.m.load(pre, p);
-        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(pre, Term::Br(lp));
-        let i32t = self.s.t.i32;
-        let old = self.s.m.phi(lp, i32t);
-        self.cur = lp;
-        let new = self.lds_float_pick(old, data, max);
-        let prev = self.s.m.cmpxchg(lp, p, old, new);
-        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
-        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
-        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
-        self.cur = exit;
-        old
+        self.cas_loop(p, |l, old| l.lds_float_pick(old, data, max))
     }
 
     /// What `ds_max_f32` (`max`) or `ds_min_f32` writes over the dword
