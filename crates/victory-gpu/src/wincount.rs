@@ -52,6 +52,27 @@ const FAULTS: usize = 5;
 const WAKE: usize = GROUPS.len();
 const RESET: usize = GROUPS.len() + 1;
 const WAIT: usize = GROUPS.len() + 2;
+/// The title's own yields and sleeps (`Sleep`, `SleepEx`, `SwitchToThread`, `NtYieldExecution`,
+/// `NtDelayExecution`): its busiest thread waits for a fence in a loop, and how often it gives up the processor
+/// there is what Wine turns into system calls. Only the title's imports are wrapped for them ([`import`]), not
+/// ours ([`wrap_imports`]), so the count is the title's alone. Counted, not timed, in counters a cache line
+/// apart by thread ([`YIELDS`]): a shared counter and two clock reads in that loop would add to the cost it
+/// measures.
+const YIELD: usize = GROUPS.len() + 3;
+
+/// [`YIELD`]'s calls, in stripes a cache line apart chosen by thread.
+static YIELDS: [Apart<AtomicU64>; 16] = [const { Apart(AtomicU64::new(0)) }; 16];
+
+/// The calling thread's stripe of [`YIELDS`].
+fn yield_stripe() -> &'static AtomicU64 {
+    thread_local! {
+        static STRIPE: usize = {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed) % 16
+        };
+    }
+    &YIELDS[STRIPE.with(|s| *s)].0
+}
 
 /// The write trackers' own locks whose waits are counted, as the frame log
 /// names them and as `watch::waited` numbers them: the page ranges held for
@@ -68,7 +89,7 @@ static ON: Apart<AtomicBool> = Apart(AtomicBool::new(false));
 
 /// Per group, then for [`WAKE`], [`RESET`] and [`WAIT`]: calls, and their
 /// time in clock ticks.
-static CALLS: [[AtomicU64; 2]; GROUPS.len() + 3] = [const { [const { AtomicU64::new(0) }; 2] }; GROUPS.len() + 3];
+static CALLS: [[AtomicU64; 2]; GROUPS.len() + 4] = [const { [const { AtomicU64::new(0) }; 2] }; GROUPS.len() + 4];
 
 /// Calls of the process's allocator: allocations, releases.
 static HEAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -106,6 +127,11 @@ fn counted<T>(group: usize, call: impl FnOnce() -> T) -> T {
         // to wait. (Nothing here asks the system anything, so the thread's
         // last error is the call's.)
         CALLS[WAIT][0].fetch_add(1, Ordering::Relaxed);
+        return call();
+    }
+    if group == YIELD {
+        // Counted, not timed, on the thread's own stripe: see [`YIELD`].
+        yield_stripe().fetch_add(1, Ordering::Relaxed);
         return call();
     }
     let t0 = ticks();
@@ -186,6 +212,11 @@ wrapped! {
     19 WaitForSingleObjectEx [WAIT] (object: Handle, ms: u32, alertable: i32) -> u32;
     20 WaitForMultipleObjects [WAIT] (count: u32, objects: *const Handle, all: i32, ms: u32) -> u32;
     21 WaitForMultipleObjectsEx [WAIT] (count: u32, objects: *const Handle, all: i32, ms: u32, alertable: i32) -> u32;
+    22 Sleep [YIELD] (ms: u32) -> ();
+    23 SleepEx [YIELD] (ms: u32, alertable: i32) -> u32;
+    24 SwitchToThread [YIELD] () -> i32;
+    25 NtYieldExecution [YIELD] () -> i32;
+    26 NtDelayExecution [YIELD] (alertable: u8, interval: *const i64) -> i32;
 }
 
 /// Whether the counts were asked for (`VICTORY_WINE_COUNT=1`) and may be
@@ -379,6 +410,25 @@ pub(crate) fn counted_line(counted: &crate::framelog::Counted, frames: f64) {
     tracing::info!("counted beside them per frame (VICTORY_WINE_COUNT=1): {}", counted_text(counted, frames));
 }
 
+/// The title's yields and sleeps since the last take (counted, not timed).
+pub(crate) fn take_yields() -> u64 {
+    YIELDS.iter().map(|s| s.0.swap(0, Ordering::Relaxed)).sum()
+}
+
+/// [`yields_line`]'s text.
+fn yields_text(calls: u64, frames: f64) -> String {
+    format!("{:.0} calls (not timed)", calls as f64 / frames)
+}
+
+/// The log line of the title's yields and sleeps in a window of `frames` frames, from [`take_yields`].
+pub(crate) fn yields_line(yields: u64, frames: f64) {
+    tracing::info!(
+        "the title's yields and sleeps per frame (Sleep, SleepEx, SwitchToThread, NtYieldExecution, \
+         NtDelayExecution; VICTORY_WINE_COUNT=1): {}",
+        yields_text(yields, frames)
+    );
+}
+
 /// Points the entries of our own import table that are in [`TABLE`] at the
 /// wrappers, each function's real one being what its first entry held:
 /// how many entries.
@@ -424,6 +474,11 @@ unsafe fn wrap_imports() -> usize {
                     let Some(index) = TABLE.iter().position(|t| t.0.as_bytes() == name.to_bytes()) else {
                         continue;
                     };
+                    // Our own sleeps and yields are not the title's: those are wrapped only where the title's
+                    // imports are bound ([`import`]).
+                    if TABLE[index].2 == YIELD {
+                        continue;
+                    }
                     let slot = (at(first) as *mut usize).add(i);
                     let bound = (*slot.cast::<AtomicUsize>()).load(Ordering::SeqCst);
                     if bound == 0 || bound == wrapper(index) {
@@ -489,6 +544,44 @@ mod tests {
         for (name, _, group) in &TABLE {
             assert_eq!(name.starts_with("WaitFor"), *group == WAIT, "{name}");
         }
+        // The yields and sleeps are a group of their own.
+        let yields: Vec<&str> = TABLE.iter().filter(|t| t.2 == YIELD).map(|t| t.0).collect();
+        assert_eq!(yields, ["Sleep", "SleepEx", "SwitchToThread", "NtYieldExecution", "NtDelayExecution"]);
+    }
+
+    /// Our own sleeps are not wrapped (the count is the title's); a title import of one is, and its calls are
+    /// counted and timed.
+    #[test]
+    fn the_titles_yields_are_counted_and_ours_are_not() {
+        let _one = armed();
+        let at = TABLE.iter().position(|t| t.0 == "SwitchToThread").unwrap();
+        // The test binary's own import of SwitchToThread (the standard library's yield) was left as it was.
+        let count = || YIELDS.iter().map(|s| s.0.load(Ordering::SeqCst)).sum::<u64>();
+        let before = count();
+        std::thread::yield_now();
+        assert_eq!(count(), before, "our own yield is not the title's");
+        // As the loader binds a title's import of it.
+        // SAFETY: kernel32's SwitchToThread, by name.
+        let real = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"kernel32.dll".as_ptr().cast()),
+                c"SwitchToThread".as_ptr().cast(),
+            )
+        }
+        .expect("kernel32 exports SwitchToThread") as usize;
+        let bound = import("SwitchToThread", real);
+        assert_eq!(bound, wrapper(at));
+        // SAFETY: the wrapper has SwitchToThread's signature.
+        let call: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(bound) };
+        // SAFETY: a plain yield.
+        let _ = unsafe { call() };
+        assert!(count() > before);
+        assert!(take_yields() >= 1);
+        assert_eq!(count(), 0, "taken");
+        // Never timed: the shared group counters stay untouched.
+        assert_eq!(CALLS[YIELD][0].load(Ordering::SeqCst), 0);
+        assert_eq!(CALLS[YIELD][1].load(Ordering::SeqCst), 0);
+        assert_eq!(yields_text(2_000, 2.0), "1000 calls (not timed)");
     }
 
     /// Calls counted into `group` while `f` runs (other threads' calls can

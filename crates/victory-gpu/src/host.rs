@@ -13018,6 +13018,7 @@ impl Meter {
         if crate::wincount::on() {
             crate::wincount::line(&wine, frames);
             crate::wincount::counted_line(&counted, frames);
+            crate::wincount::yields_line(crate::wincount::take_yields(), frames);
         }
         crate::watch::gpu_only_check_line();
         if crate::framelog::windows_on() {
