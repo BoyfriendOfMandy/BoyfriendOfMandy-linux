@@ -138,6 +138,9 @@ pub(crate) enum C {
     /// those of them left as they were (`VICTORY_TABLE_SAME=1`).
     TableEntries,
     TableEntriesSame,
+    /// Dispatches that store to no buffer and left a batch of clamped
+    /// arguments open (`VICTORY_CLAMP_ONCE`, `draw.rs`, `clamp_once`).
+    IndirectKept,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1417,6 +1420,13 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    if c[C::IndirectKept as usize] > 0.0 {
+        tracing::info!(
+            "  dispatches that store to no buffer and left a batch of clamped arguments open, per frame: {:.0} \
+             (VICTORY_CLAMP_ONCE=1)",
+            c[C::IndirectKept as usize]
+        );
+    }
     tracing::info!(
         "  the title's barrier group calls, per frame: {:.0} end an unordered access, {:.0} only begin one, \
          {:.0} name none",
