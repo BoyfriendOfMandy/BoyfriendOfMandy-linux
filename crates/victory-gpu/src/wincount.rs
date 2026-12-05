@@ -569,8 +569,13 @@ mod tests {
             )
         }
         .expect("kernel32 exports SwitchToThread") as usize;
-        let bound = import("SwitchToThread", real);
-        assert_eq!(bound, wrapper(at));
+        // Without VICTORY_WINE_COUNT=1 (as in this test run) the import is bound as it is.
+        if !asked() {
+            assert_eq!(import("SwitchToThread", real), real, "not asked: left alone");
+        }
+        // What `import` does once asked: the real function kept, the wrapper bound.
+        let _ = TABLE[at].1.compare_exchange(0, real, Ordering::AcqRel, Ordering::Acquire);
+        let bound = wrapper(at);
         // SAFETY: the wrapper has SwitchToThread's signature.
         let call: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(bound) };
         // SAFETY: a plain yield.
