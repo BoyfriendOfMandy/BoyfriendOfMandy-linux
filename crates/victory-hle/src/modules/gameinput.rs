@@ -201,6 +201,23 @@ fn apply_mouse_sample(
     *mouse
 }
 
+/// The keys held, of those the keyboard is read for, as `held` says of each:
+/// from Backspace (0x08; the mouse's buttons are below) to 0xFE, without the
+/// three modifiers that do not say which side (Shift, Ctrl, Alt, 0x10-0x12:
+/// a device reports the left or the right one) and without those `down`
+/// holds already; in that order.
+#[cfg(any(windows, test))]
+fn held_keys(down: &[u8], held: impl Fn(u8) -> bool) -> Vec<u8> {
+    (0x08..=0xFE_u8).filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk)).filter(|&vk| held(vk)).collect()
+}
+
+thread_local! {
+    /// Set on the thread that polls the host ([`Hub::start`]): a thread of
+    /// ours with no window, whose own key state the keyboard may be read
+    /// through (`host::keyboard_snapshot`).
+    static POLL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState> { None }
@@ -532,6 +549,7 @@ impl Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
         std::thread::spawn(move || {
+            POLL_THREAD.set(true);
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -1248,7 +1266,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyState, GetKeyboardState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SetKeyboardState,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1266,6 +1284,84 @@ mod host {
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+
+    /// Whether the poll thread reads the whole keyboard in one call
+    /// (`VICTORY_KEYBOARD_SNAPSHOT=1`; off by default: one `GetAsyncKeyState`
+    /// a key, as before).
+    ///
+    /// Why: the audit's section 5 item 22 (slice 06, section 3.8):
+    /// `gameinput.rs:531-541` at the audit's commit (`Host::keys` here) asks
+    /// for about 244 keys one at a time every 8 ms while the title has focus,
+    /// some 30,500 calls into Wine a second (D). Each is a call into Wine's
+    /// Unix side; Wine 9 also asks its server for a key that is down, and for
+    /// any key every 50 ms; Wine 10 and later read a page the server shares.
+    /// Here it is one `GetKeyState` and one `GetKeyboardState` a poll: in
+    /// Wine 11 a server request only when a key changed, in Wine 10 one a
+    /// poll, in Wine 9 two (D, from Wine's sources). What that is worth in
+    /// Wine's and the server's time: nothing to a few milliseconds a frame,
+    /// on a thread outside the frame's path (A, the audit's).
+    ///
+    /// Why it gives what `GetAsyncKeyState` gives: `GetKeyboardState` hands
+    /// back the thread's own key state, which the thread's keyboard messages
+    /// change. The poll thread has no window, so it gets none; and
+    /// `GetKeyState` brings that state up to the keyboard's for every key
+    /// the keyboard changed since it last did (Wine's server,
+    /// `sync_input_keystate`, in Wine 9 to 11; on Windows assumed, A). A key
+    /// held since before the thread's state was made would never change: the
+    /// first snapshot of the thread is seeded with what `GetAsyncKeyState`
+    /// says of every key ([`seed`]). Under Wine 9.0, with keys pressed and
+    /// let go by `keybd_event` between polls: a thread not seeded missed a
+    /// key held before it began; a seeded one agreed with the key-by-key
+    /// path, key for key, in all of 208 polls (M, 2026-12-05). Read on other
+    /// threads (the first poll is on the title's), the keyboard is asked key
+    /// by key, as before.
+    fn keyboard_snapshot() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_KEYBOARD_SNAPSHOT").is_some_and(|v| v == "1"))
+    }
+
+    /// Whether key `vk` is down now, as `GetAsyncKeyState` says.
+    fn down_now(vk: u8) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    }
+
+    /// The whole keyboard in one call, on the poll thread
+    /// ([`keyboard_snapshot`]): a byte a virtual key, 0x80 when it is down.
+    /// `None` if it could not be read.
+    fn snapshot() -> Option<[u8; 256]> {
+        thread_local! {
+            static SEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !SEEDED.replace(true) {
+            seed();
+        }
+        let mut state = [0u8; 256];
+        // SAFETY: plain queries; room for every key. The first (of any key:
+        // Shift) brings the thread's key state up to the keyboard's.
+        unsafe {
+            GetKeyState(0x10);
+            (GetKeyboardState(state.as_mut_ptr()) != 0).then_some(state)
+        }
+    }
+
+    /// Sets this thread's own key state to the keyboard's as
+    /// `GetAsyncKeyState` says it is, key by key, until two readings agree
+    /// (a few tries): from then on only keys the keyboard changes change in
+    /// it, and `GetKeyState` brings those over.
+    fn seed() {
+        let read = || -> [u8; 256] { std::array::from_fn(|vk| if down_now(vk as u8) { 0x80 } else { 0 }) };
+        let mut state = read();
+        for _ in 0..4 {
+            // SAFETY: a key state for every key.
+            unsafe { SetKeyboardState(state.as_ptr()) };
+            let again = read();
+            if again == state {
+                return;
+            }
+            state = again;
+        }
+    }
 
     type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
     type SetState = unsafe extern "system" fn(u32, *const XINPUT_VIBRATION) -> u32;
@@ -1445,11 +1541,11 @@ mod host {
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
+                let snapshot = (super::POLL_THREAD.get() && keyboard_snapshot()).then(snapshot).flatten();
+                let held = match snapshot {
+                    Some(state) => super::held_keys(&down, |vk| state[usize::from(vk)] & 0x80 != 0),
+                    None => super::held_keys(&down, down_now),
+                };
                 down.extend(held);
             }
             down.into_iter()
@@ -1707,6 +1803,51 @@ mod tests {
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
+    }
+
+    /// One snapshot of the keyboard finds the keys the key-by-key path finds,
+    /// in the same order: the keyboard as Wine keeps it (a byte a key: 0x80
+    /// down, 0x40 pressed since asked, 0x01 toggled), `GetAsyncKeyState` as
+    /// it answers from it (the top bit when down, the bottom one when pressed
+    /// since asked) and `GetKeyboardState` as it does (each byte's 0x81).
+    #[test]
+    fn one_snapshot_finds_the_keys_found_key_by_key() {
+        let mut random = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for round in 0..400 {
+            let keyboard: [u8; 256] = std::array::from_fn(|_| {
+                let r = next();
+                // Most keys up; a few down, pressed or toggled.
+                if r % 7 == 0 { [0x80, 0xC0, 0x81, 0xC1][(r >> 8) as usize % 4] } else { [0, 0x01, 0x40, 0x41][(r >> 8) as usize % 4] }
+            });
+            let asked = std::cell::Cell::new(0);
+            let get_async_key_state = |vk: u8| -> i16 {
+                asked.set(asked.get() + 1);
+                let byte = keyboard[usize::from(vk)];
+                (if byte & 0x80 != 0 { i16::MIN } else { 0 }) | i16::from(byte & 0x40 != 0)
+            };
+            let snapshot: [u8; 256] = keyboard.map(|byte| byte & 0x81);
+            for down in [vec![], vec![b'W', 0x0D], vec![0x10, 0xA0, b'Z', 0xFE, 0x08]] {
+                asked.set(0);
+                let key_by_key = held_keys(&down, |vk| get_async_key_state(vk) < 0);
+                let calls = asked.get();
+                let from_snapshot = held_keys(&down, |vk| snapshot[usize::from(vk)] & 0x80 != 0);
+                assert_eq!(from_snapshot, key_by_key, "round {round}, scripted {down:?}");
+                let excluded = down.iter().filter(|vk| (0x08..=0xFE).contains(*vk) && !(0x10..=0x12).contains(*vk)).count();
+                assert_eq!(calls, 0xFE - 0x08 + 1 - 3 - excluded);
+            }
+        }
+        // Every key down: the order, and the keys left out.
+        let keys = held_keys(b"W", |_| true);
+        assert_eq!(keys.len(), 0xFE - 0x08 + 1 - 3 - 1);
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!([0x07, 0x10, 0x11, 0x12, b'W', 0xFF].iter().all(|vk| !keys.contains(vk)));
+        assert_eq!((keys[0], keys[keys.len() - 1]), (0x08, 0xFE));
     }
 
     fn key(virtual_key: u8) -> KeyState {
