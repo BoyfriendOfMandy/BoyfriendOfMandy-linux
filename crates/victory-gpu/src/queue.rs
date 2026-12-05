@@ -8,6 +8,8 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+mod ask_group;
+#[cfg(windows)]
 mod behind;
 
 const QUEUE_IIDS: [Iid; 4] = [
@@ -490,6 +492,7 @@ pub(crate) fn behind_line(frames: f64) -> crate::framelog::Line {
     }
     let (thin_calls, thin_ms) = crate::list::thin::line(frames);
     let ([busy_ms, unfold_ms, wait_lists_ms, title_room_ms, title_present_ms], busy_by_kind) = behind::line(frames);
+    ask_group::line(frames);
     crate::framelog::Line { busy_ms, unfold_ms, wait_lists_ms, title_room_ms, title_present_ms, thin_calls, thin_ms, busy_by_kind }
 }
 
