@@ -1035,6 +1035,78 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
+/// What the write watch says of a range without resetting anything
+/// ([`peek`]), for `VICTORY_ASK_GROUP=check` (`crate::queue::ask_group`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Peeked {
+    /// The pages ([`PAGE`]) the kernel says were written since they were
+    /// last asked about, in order.
+    pub(crate) written: Vec<usize>,
+    /// The pages of the range that an asking numbered after the one [`peek`]
+    /// is given found written, by the journal, in order.
+    pub(crate) found_since: Vec<usize>,
+}
+
+/// For `VICTORY_ASK_GROUP=check` (`crate::queue::ask_group`): of each of
+/// `ranges` (`(start, end)`, bytes), what the kernel's write watch says
+/// without resetting it (`GetWriteWatch` with no flags) and, given `since`,
+/// the pages an asking numbered after `since` found written. `None` for a
+/// range a submission's asking does not ask the kernel about
+/// ([`ask_ahead`]: view memory known by its bits, memory only the GPU uses,
+/// memory whose owner tells its writes; and view memory the host's scan
+/// answers for, [`scanned`]), or that the kernel refuses. With them, the
+/// number of the latest asking.
+///
+/// The ranges are held as an asking holds them ([`Askings`]), and the
+/// journal read before they are let go: an asking that resets any of their
+/// pages has its answer in the journal, under a number after the one this
+/// gives, or has not begun.
+pub(crate) fn peek(ranges: &[(usize, usize)], since: Option<u64>) -> (u64, Vec<Option<Peeked>>) {
+    let pieces: Vec<Option<(usize, usize)>> = ranges
+        .iter()
+        .map(|&(start, end)| {
+            (start < end && !published(start, end) && !gpu_only(start, end))
+                .then(|| (start / PAGE, end.div_ceil(PAGE)))
+                .filter(|&(first, last)| !owned(first, last) && !scan_tracks(first, last))
+        })
+        .collect();
+    let _held = Askings::hold_or_all(merged(pieces.iter().flatten().copied().collect()));
+    let written: Vec<Option<Vec<usize>>> = pieces.iter().map(|p| p.and_then(|(first, last)| kernel_peek(first, last))).collect();
+    let j = journal();
+    let latest = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+    let peeked = pieces
+        .iter()
+        .zip(written)
+        .map(|(piece, written)| {
+            let (first, last) = (*piece)?;
+            let found_since =
+                since.map_or_else(Vec::new, |since| j.written.range(first, last).filter(|w| w.1 > since).map(|w| w.0).collect());
+            Some(Peeked { written: written?, found_since })
+        })
+        .collect();
+    (latest, peeked)
+}
+
+/// [`kernel_written`] that resets nothing, asks no scan of the host's and
+/// keeps no refusal: the pages ([`PAGE`]) of `[first, last)` written since
+/// they were last asked about, in order; `None` if the kernel refuses.
+fn kernel_peek(first: usize, last: usize) -> Option<Vec<usize>> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let mut count = (last - first) * PAGE / KERNEL_PAGE;
+    let mut found: Vec<usize> = vec![0; count];
+    let mut granularity = 0;
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(0, (first * PAGE) as *const _, (last - first) * PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+    } != 0;
+    if failed {
+        return None;
+    }
+    let mut pages: Vec<usize> = found[..count].iter().map(|&at| at / PAGE).collect();
+    pages.dedup();
+    Some(pages)
+}
+
 /// Ranges of one submission closer than [`ahead_gap`] are asked about
 /// together: walking the pages between them costs less than another kernel
 /// call (on Windows a call that resets written pages costs 30-70
@@ -6432,6 +6504,39 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// `VICTORY_ASK_GROUP=check`'s look ([`peek`]) at write-watched memory:
+    /// it says which pages were written and resets none of them, so a second
+    /// look and then an asking find the same pages; after that asking it
+    /// finds none written, and both found since the number it gave before.
+    #[test]
+    fn a_peek_resets_nothing() {
+        let _memory = memory_alone();
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end, first) = (p, p + 4 * PAGE, p / PAGE);
+        writes(start, end, false).expect("watched");
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((p + PAGE + 8) as *mut u8).write_volatile(1);
+            ((p + 3 * PAGE) as *mut u8).write_volatile(1);
+        }
+        let (since, seen) = peek(&[(start, end), (p + 2 * PAGE, p + 3 * PAGE)], None);
+        let both = vec![first + 1, first + 3];
+        assert_eq!(seen, [Some(Peeked { written: both.clone(), found_since: Vec::new() }), Some(Peeked::default())]);
+        let (_, again) = peek(&[(start, end)], None);
+        assert_eq!(again, [Some(Peeked { written: both.clone(), found_since: Vec::new() })], "nothing was reset");
+        let (_, found) = writes(start, end, false).expect("watched");
+        let found: Vec<usize> = found.into_iter().filter(|w| w.1 > since).map(|w| w.0).collect();
+        assert_eq!(found, both, "the asking after the looks finds what they saw");
+        let (_, after) = peek(&[(start, end)], Some(since));
+        assert_eq!(after, [Some(Peeked { written: Vec::new(), found_since: both })]);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     /// A write between another thread's asking about a range and the second

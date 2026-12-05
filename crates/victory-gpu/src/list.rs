@@ -258,10 +258,11 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 
 /// As [`host_list`], not counted as a title call and recording nothing:
 /// for an indirect execution, which may join the one held back
-/// ([`crate::indirect::merge`]), and for calls that only change the binding
-/// ([`with_binding`]).
+/// ([`crate::indirect::merge`]), for calls that only change the binding
+/// ([`with_binding`]), and for a look at translated lists still in the line
+/// (`crate::queue::ask_group`).
 #[cfg(windows)]
-fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
+pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }

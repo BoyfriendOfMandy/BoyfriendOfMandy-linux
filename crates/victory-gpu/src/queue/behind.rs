@@ -106,6 +106,33 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// `VICTORY_ASK_GROUP=check` ([`super::ask_group`]): the ranges its
+    /// submission's one asking will ask about, if it is a submission whose
+    /// lists are known and stand at nothing; else `None`.
+    fn asked(&self) -> Option<Vec<(usize, usize)>> {
+        None
+    }
+}
+
+/// `VICTORY_ASK_GROUP=check` ([`super::ask_group`]): of `items` in order, the
+/// submissions that one asking would serve with the one being taken, and the
+/// ranges each asks about ([`Work::asked`]): up to the first thing that
+/// stands at something (a wait, a memory value, lists being translated or
+/// cut at their waits) or shows a frame; signals are passed over. Under the
+/// line's lock: their lists' steps are walked here.
+fn group_behind<W: Work>(items: &VecDeque<Entry<W>>) -> super::ask_group::Behind {
+    let mut group = Vec::new();
+    for e in items {
+        if e.what.runs() {
+            match e.what.asked() {
+                Some(ranges) => group.push((e.number, ranges)),
+                None => break,
+            }
+        } else if e.what.shows() || e.what.ask().is_some() {
+            break;
+        }
+    }
+    group
 }
 
 struct Entry<W> {
@@ -533,6 +560,13 @@ impl<W: Work> Lane<W> {
             self.moved.notify_all();
             return true;
         }
+        // `VICTORY_ASK_GROUP=check`: the numbers of the submissions it is
+        // made of.
+        let checking = runs > 0 && super::ask_group::check();
+        let mut taken: Vec<u64> = Vec::new();
+        if checking {
+            taken.push(entry.number);
+        }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
         while runs > 0 && !forced {
@@ -560,6 +594,9 @@ impl<W: Work> Lane<W> {
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
+                    if checking && run {
+                        taken.push(number);
+                    }
                     mark = mark.max(theirs);
                     if waits {
                         let later = W::mark_later();
@@ -575,6 +612,9 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
+        }
+        if checking {
+            super::ask_group::taken(&taken, || group_behind(&self.lock().items));
         }
         entry.what.go(forced);
         {
@@ -858,6 +898,25 @@ impl Work for Job {
 
     fn marked(&mut self, mark: u64) {
         crate::heap_marks::set_mark(mark);
+    }
+
+    fn asked(&self) -> Option<Vec<(usize, usize)>> {
+        let runs: Vec<&crate::host::HostList> = match self {
+            Job::Run(_, lists, order) => order.iter().map(|&i| lists[i].host()).collect(),
+            // Translated, and in one piece (as `jobs_of` will take it).
+            Job::Lists(_, recordings) => {
+                if !recordings.iter().all(|r| r.done()) {
+                    return None;
+                }
+                let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+                if lists.iter().any(|&l| crate::list::cut_list(l)) {
+                    return None;
+                }
+                lists.iter().filter_map(|&l| crate::list::host_list_held(l)).collect()
+            }
+            _ => return None,
+        };
+        Some(crate::host::asked_spans(&runs))
     }
 
     fn met(ask: &Ask) -> bool {

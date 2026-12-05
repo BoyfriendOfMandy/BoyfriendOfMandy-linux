@@ -9028,7 +9028,7 @@ impl Host {
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
-            let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+            let ranges: Vec<(usize, usize)> = batch.asked().collect();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(ranges);
             ahead.part(0);
@@ -9151,7 +9151,7 @@ impl Host {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            ranges.extend(Batch::asked_of(spans));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             match asked_first {
@@ -12152,6 +12152,16 @@ thread_local! {
     static SPARE_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
 }
 
+/// The ranges the one asking of a submission of `runs` asks about
+/// ([`Batch::asked`]), for `VICTORY_ASK_GROUP=check`
+/// (`crate::queue::ask_group`): of submissions still in the line. A batch of
+/// its own: the thread's spare is the next submission's.
+pub(crate) fn asked_spans(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut batch = Batch::default();
+    batch.copy_spans(runs);
+    batch.asked().collect()
+}
+
 /// Whether the copies that a submission's shaders write are brought up to
 /// date together, on several threads, ahead of its steps
 /// (`VICTORY_REFRESH_AHEAD=0`: each before the step that gives it to them).
@@ -12430,6 +12440,17 @@ impl Batch {
                 (span.1, span.2) = (span.1.min(from), span.2.max(to));
             }
         }
+    }
+
+    /// What the submission's one asking asks about, of [`Batch::copy_spans`]:
+    /// the spans of the copies asked about ahead.
+    fn asked(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        Batch::asked_of(&self.spans)
+    }
+
+    /// [`Batch::asked`] of `spans`.
+    fn asked_of(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> impl Iterator<Item = (usize, usize)> + '_ {
+        spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2))
     }
 
     /// [`stale_under_flights`] of the submission's refreshes, from
