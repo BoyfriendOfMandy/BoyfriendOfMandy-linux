@@ -137,17 +137,27 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
+    // View memory: known from the runtime without asking Windows. One run
+    // of a committed section can go in place through the section's heap
+    // (`VICTORY_INPLACE_VIEWS`); the rest is turned down.
+    let run = match cover(start as usize, len as usize) {
+        Cover::None => None,
+        Cover::Run(section, offset) if views_on() => Some((section, offset)),
+        _ => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    let placed = match run {
+        Some((section, offset)) => place_in_section(&host.device, section, offset, len),
+        None => place_part(&host.device, start, len),
+    };
+    match placed {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
@@ -165,6 +175,53 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             None
         }
     }
+}
+
+/// `VICTORY_INPLACE_VIEWS=1` (with `VICTORY_INPLACE` 1 or more): a window or
+/// title buffer over view memory that is one run of a section made
+/// committed (as the runtime makes the page pool under Wine) is a buffer
+/// placed in a heap opened on the section itself, at the run's offset.
+/// The heap is the section: opening it locks nothing, and the title may
+/// map, unmap or protect views with it standing (the probe checks all of
+/// that). When the title maps something else at the address the window is
+/// let go as for private memory (`title_memory_freeing`).
+///
+/// ponytail: GPU writes through such a buffer pass the write guards of
+/// the title's views, as with private memory in place; one heap per
+/// section, kept until the section goes.
+fn views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// Heaps opened on sections, by the section's handle.
+static SECTION_HEAPS: std::sync::Mutex<Vec<(usize, ID3D12Heap)>> = std::sync::Mutex::new(Vec::new());
+
+/// `len` bytes from byte `offset` of `section` as one placed buffer in the
+/// section's heap (opened at first ask). `Err(None)` if the section is not
+/// known committed, as [`place_part`].
+pub(crate) fn place_in_section(device: &ID3D12Device, section: usize, offset: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let committed = views().sections.iter().any(|s| s.0 == section && s.2);
+    if !committed {
+        return Err(None);
+    }
+    let heap = {
+        let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        match heaps.iter().find(|h| h.0 == section) {
+            Some(h) => h.1.clone(),
+            None => {
+                let heap = open(device, From::Section(section)).map_err(Some)?;
+                heaps.push((section, heap.clone()));
+                heap
+            }
+        }
+    };
+    let at = offset & !(K64 as u64 - 1);
+    let bytes = (offset + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let buffer = place(device, &heap, at, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (offset - at);
+    Ok(Placed { buffer, heap, gpu, bias: offset - at })
 }
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
@@ -323,6 +380,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
+    // Buffers placed in its heap hold the heap; new asks open it anew.
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
