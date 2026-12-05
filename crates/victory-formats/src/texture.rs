@@ -205,6 +205,9 @@ pub struct Layout {
     pattern: &'static SwizzlePattern,
     /// The XOR mode's address bits, set by [`Layout::configure_xor`].
     xor: Option<&'static XorPattern>,
+    /// Where the XOR mode's per-axis tables are kept, made on first use
+    /// ([`xor_detile_tables`]), set by [`Layout::configure_xor`].
+    xor_tables: Option<&'static OnceLock<XorTables>>,
 }
 
 /// GFX10.3 pipe and packer configurations of the two Series consoles:
@@ -464,6 +467,70 @@ fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
         .sum()
 }
 
+/// For each axis (x, y, z), what [`xor_offset`] gives for that coordinate
+/// alone, the other two being 0, for every value of the coordinate's bits
+/// the pattern reads. Each address bit is a parity, so the offset of
+/// (x, y, z) is the XOR of the three entries. A table's length is a power
+/// of two past the highest bit the pattern reads on that axis: a
+/// coordinate indexes it masked to that length.
+type XorTables = [Vec<u32>; 3];
+
+/// The tables of each pattern of [`XOR_PATTERNS`], same indices, made on
+/// first use.
+static XOR_TABLES: [[[OnceLock<XorTables>; 5]; 12]; 2] =
+    [const { [const { [const { OnceLock::new() }; 5] }; 12] }; 2];
+
+/// [`XorTables`] of the low `bits` address bits of `pattern`.
+fn xor_tables(pattern: &XorPattern, bits: u32) -> XorTables {
+    std::array::from_fn(|axis| {
+        let read = pattern[..bits as usize]
+            .iter()
+            .fold(0, |read, entry| read | entry[axis]);
+        let length = 1u32 << (u16::BITS - read.leading_zeros());
+        (0..length)
+            .map(|value| {
+                let mut at = [0; 3];
+                at[axis] = value;
+                xor_offset(pattern, bits, at[0], at[1], at[2]) as u32
+            })
+            .collect()
+    })
+}
+
+/// `VICTORY_XOR_DETILE_TABLES=1` (off by default; set and not `0` turns
+/// it on; read once): copies of the XOR modes ([`Layout::detile`],
+/// [`Layout::tile`]) take each element's address from three per-axis
+/// tables ([`XorTables`]: a column's part looked up once per mip, a row's
+/// once per row) instead of working out sixteen parities for every run of
+/// elements. The same runs go to the same addresses: the bytes are the
+/// same (the tests compare both paths over every XOR mode, both consoles,
+/// every element size and dimension).
+///
+/// Why: the audit's section 4.10 and slice 07's 3.2. The console's usual
+/// texture layouts, the `_X` and `_T` modes, took a slow per-run path
+/// (`crates/victory-formats/src/texture.rs:1144-1190` before this change,
+/// now [`Layout::walk_xor`]) wherever a title texture is detiled on the PC
+/// (`victory-gpu`'s texture staging and the threads that detile ahead),
+/// and the card's detiling cannot take them (`texture.rs:930-961`).
+///
+/// Size: M on the Linux build machine, one core, mip 0 of typical
+/// textures on Series X (`xor_detile_throughput`): by parities 76 (R8
+/// `64KB_Z_X`) to 858 (BC7 `64KB_D_X`) MB/s; by tables 1,678 to 10,904
+/// MB/s, 10 to 22 times as fast. What share of the translating threads'
+/// texture time XOR layouts take in play is not measured (A: most, as the
+/// usual layouts).
+///
+/// The same tables would let the card's detile shader
+/// (`victory-gpu/src/gpudetile.rs`) take these modes, with three changes
+/// there: combine the three entries by XOR, index each table by its
+/// coordinate masked to the table's length (not the block's width, height
+/// and depth), and index the z table by the whole slice; and
+/// [`Layout::detile_params`] would give parameters for them.
+fn xor_detile_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XOR_DETILE_TABLES").is_some_and(|v| v != "0"))
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -628,6 +695,7 @@ impl Layout {
             mips,
             pattern: &EMPTY_PATTERN,
             xor: None,
+            xor_tables: None,
         }
     }
 
@@ -811,6 +879,7 @@ impl Layout {
             mips,
             pattern,
             xor: None,
+            xor_tables: None,
         }
     }
 
@@ -832,6 +901,7 @@ impl Layout {
         };
         let element_log2 = d.element_bytes.trailing_zeros() as usize;
         self.xor = Some(&XOR_PATTERNS[console][family][element_log2]);
+        self.xor_tables = Some(&XOR_TABLES[console][family][element_log2]);
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
@@ -1012,7 +1082,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true>(xor_detile_tables(), tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -1025,13 +1095,15 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(xor_detile_tables(), linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
-    /// Copies contiguous runs in one direction between the two layouts.
+    /// Copies contiguous runs in one direction between the two layouts;
+    /// an XOR mode by its tables when `tables` ([`xor_detile_tables`]).
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
         &self,
+        tables: bool,
         src: &[u8],
         dst: &mut [u8],
         mip: u32,
@@ -1081,7 +1153,15 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if let Some(pattern) = self.xor {
-            self.walk_xor::<DETILE>(pattern, src, dst, m, first, row_pitch, depth_pitch);
+            match self.xor_tables {
+                Some(kept) if tables => {
+                    let bits = self.alignment.trailing_zeros();
+                    let made = kept.get_or_init(|| xor_tables(pattern, bits));
+                    let (pitch, depth) = (row_pitch, depth_pitch);
+                    self.walk_xor_tables::<DETILE>(pattern, made, src, dst, m, first, pitch, depth)
+                }
+                _ => self.walk_xor::<DETILE>(pattern, src, dst, m, first, row_pitch, depth_pitch),
+            }
             return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -1152,23 +1232,7 @@ impl Layout {
         depth_pitch: usize,
     ) {
         let n = self.desc.element_bytes as usize;
-        let element_log2 = n.trailing_zeros();
-        let bits = self.alignment.trailing_zeros() as usize;
-        // x bit i is plain when it alone gives address bit element_log2 + i
-        // and appears in no other address bit.
-        let plain = |i: u32| {
-            let at = (element_log2 + i) as usize;
-            at < bits
-                && pattern[..bits].iter().enumerate().all(|(b, &[px, py, pz])| {
-                    let mine = (px >> i) & 1 != 0;
-                    if b == at {
-                        mine && px == 1 << i && py == 0 && pz == 0
-                    } else {
-                        !mine
-                    }
-                })
-        };
-        let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
+        let run = self.xor_run(pattern);
         let tail_x = m.tail.map_or(0, |t| t.x);
         for z in 0..m.depth {
             for y in 0..m.height {
@@ -1186,6 +1250,130 @@ impl Layout {
                     x += len;
                 }
             }
+        }
+    }
+
+    /// The elements of an XOR mode's runs: a power of two of them, whose
+    /// x bits are plain, lie side by side in tiled memory wherever the row
+    /// and the depth put them.
+    fn xor_run(&self, pattern: &XorPattern) -> u32 {
+        let element_log2 = self.desc.element_bytes.trailing_zeros();
+        let bits = self.alignment.trailing_zeros() as usize;
+        // x bit i is plain when it alone gives address bit element_log2 + i
+        // and appears in no other address bit.
+        let plain = |i: u32| {
+            let at = (element_log2 + i) as usize;
+            at < bits
+                && pattern[..bits].iter().enumerate().all(|(b, &[px, py, pz])| {
+                    let mine = (px >> i) & 1 != 0;
+                    if b == at {
+                        mine && px == 1 << i && py == 0 && pz == 0
+                    } else {
+                        !mine
+                    }
+                })
+        };
+        1u32 << (0..16).take_while(|&i| plain(i)).count()
+    }
+
+    /// [`Layout::walk_xor`] by the pattern's per-axis tables
+    /// ([`xor_detile_tables`]): the same runs to the same addresses. A
+    /// column's part of the address (its block along the row, and the x
+    /// table's bits) is looked up once per mip; a row's part (the block
+    /// row, the slice and the mip's start, and the y and z tables' bits)
+    /// once per row; the two meet by one XOR, since the tables' bits all
+    /// lie inside the block. The whole runs of a row sit side by side in
+    /// linear memory and copy as fixed-size pieces.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_xor_tables<const DETILE: bool>(
+        &self,
+        pattern: &XorPattern,
+        tables: &XorTables,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) {
+        let [by_x, by_y, by_z] = tables;
+        let n = self.desc.element_bytes as usize;
+        let run = self.xor_run(pattern);
+        let log2 = self.alignment.trailing_zeros();
+        let [block_width, block_height, _] = self.block;
+        let (tail_x, tail_y) = (m.tail.map_or(0, |t| t.x), m.tail.map_or(0, |t| t.y));
+        let column = |x: u32| {
+            let x = x + tail_x;
+            (u64::from(x / block_width) << log2) | u64::from(by_x[x as usize & (by_x.len() - 1)])
+        };
+        // As in walk_xor: single elements up to the first whole run that
+        // starts on a multiple of `run` (tail position included), whole
+        // runs, then single elements to the end of the row.
+        let lead = ((run - tail_x % run) % run).min(m.width);
+        let whole = (m.width - lead) / run;
+        let rest = lead + whole * run;
+        let singles: Vec<(u64, usize)> = (0..lead)
+            .chain(rest..m.width)
+            .map(|x| (column(x), x as usize * n))
+            .collect();
+        let starts: Vec<u64> = (0..whole).map(|i| column(lead + i * run)).collect();
+        let size = run as usize * n;
+        let blocks_per_row = u64::from(m.pitch / block_width);
+        for z in 0..m.depth {
+            let z_all = first + z;
+            let (slice, _) = self.split(z_all);
+            let slice_start = u64::from(slice) * self.slice_size + m.offset;
+            let z_bits = by_z[z_all as usize & (by_z.len() - 1)];
+            for y in 0..m.height {
+                let y_all = y + tail_y;
+                let block_row = u64::from(y_all / block_height) * blocks_per_row;
+                let base = slice_start + (block_row << log2);
+                let flip = u64::from(by_y[y_all as usize & (by_y.len() - 1)] ^ z_bits);
+                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                for &(column, at) in &singles {
+                    let tiled = (base + (column ^ flip)) as usize;
+                    copy_run::<DETILE>(src, dst, tiled, linear_row + at, n);
+                }
+                let linear = linear_row + lead as usize * n;
+                let runs = (&starts[..], base, flip, linear);
+                match size {
+                    1 => copy_xor_runs::<1, DETILE>(src, dst, runs),
+                    2 => copy_xor_runs::<2, DETILE>(src, dst, runs),
+                    4 => copy_xor_runs::<4, DETILE>(src, dst, runs),
+                    8 => copy_xor_runs::<8, DETILE>(src, dst, runs),
+                    16 => copy_xor_runs::<16, DETILE>(src, dst, runs),
+                    32 => copy_xor_runs::<32, DETILE>(src, dst, runs),
+                    _ => {
+                        for (i, &column) in starts.iter().enumerate() {
+                            let tiled = (base + (column ^ flip)) as usize;
+                            copy_run::<DETILE>(src, dst, tiled, linear + i * size, size);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The whole runs of one row of [`Layout::walk_xor_tables`], `N` bytes
+/// each: `(columns, base, flip, linear)`, run `i` at `base + (columns[i] ^
+/// flip)` in tiled memory and `linear + i * N` in linear memory.
+fn copy_xor_runs<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    (columns, base, flip, linear): (&[u64], u64, u64, usize),
+) {
+    if DETILE {
+        let rows = dst[linear..][..columns.len() * N].as_chunks_mut::<N>().0;
+        for (out, &column) in rows.iter_mut().zip(columns) {
+            let tiled = (base + (column ^ flip)) as usize;
+            out.copy_from_slice(&src[tiled..][..N]);
+        }
+    } else {
+        let rows = src[linear..][..columns.len() * N].as_chunks::<N>().0;
+        for (input, &column) in rows.iter().zip(columns) {
+            let tiled = (base + (column ^ flip)) as usize;
+            dst[tiled..][..N].copy_from_slice(input);
         }
     }
 }
@@ -2393,5 +2581,220 @@ mod tests {
         }
         let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
         assert_eq!(xor.detile_params(0, 0), None);
+    }
+
+    /// A xorshift stream of bytes, the same for the same seed.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut bytes = vec![0; len.next_multiple_of(8)];
+        for word in bytes.as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *word = state.to_le_bytes();
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    /// The per-axis tables of every XOR pattern (both consoles, every mode
+    /// family, every element size) give what `xor_offset` gives, for
+    /// coordinates across the whole range a texture can have, the bits
+    /// past each table included.
+    #[test]
+    fn xor_tables_give_the_offsets_of_their_patterns() {
+        let block_log2 = |family: usize| if matches!(family, 0 | 1 | 8) { 12 } else { 16 };
+        let words = noise(0x5eed, 4096 * 6);
+        let coordinates: Vec<[u32; 3]> = words
+            .chunks_exact(6)
+            .map(|w| {
+                let take = |a: u8, b: u8| u32::from(a) | (u32::from(b) & 0x3f) << 8;
+                [take(w[0], w[1]), take(w[2], w[3]), take(w[4], w[5])]
+            })
+            .collect();
+        for console in &XOR_PATTERNS {
+            for (family, by_element) in console.iter().enumerate() {
+                for pattern in by_element {
+                    let bits = block_log2(family);
+                    let [by_x, by_y, by_z] = xor_tables(pattern, bits);
+                    for table in [&by_x, &by_y, &by_z] {
+                        assert!(table.len().is_power_of_two() && table.len() <= 1 << 16);
+                    }
+                    let small = (0..64).flat_map(|x| (0..64).map(move |y| [x, y, (x ^ y) & 63]));
+                    for [x, y, z] in small.chain(coordinates.iter().copied()) {
+                        let tables = by_x[x as usize & (by_x.len() - 1)]
+                            ^ by_y[y as usize & (by_y.len() - 1)]
+                            ^ by_z[z as usize & (by_z.len() - 1)];
+                        assert_eq!(
+                            u64::from(tables),
+                            xor_offset(pattern, bits, x, y, z),
+                            "family {family} ({x}, {y}, {z})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Detiles and tiles every subresource of `layout` by parities and by
+    /// tables, from the same bytes, with rows and depth slices padded on
+    /// every other one, and checks both give the same bytes (the bytes the
+    /// copies must leave alone included). The subresources compared, or
+    /// `None` where both refuse the layout as unsupported.
+    fn compare_xor_copies(layout: &Layout, seed: u64) -> Option<u32> {
+        let d = layout.desc;
+        let tiled = noise(seed, layout.size as usize);
+        let slices = if d.dimension == Dimension::Tex3d { 1 } else { layout.slices };
+        let n = d.element_bytes as usize;
+        let mut into_parities = tiled.clone();
+        let mut into_tables = tiled.clone();
+        let mut compared = 0;
+        for slice in 0..slices {
+            for mip in 0..d.mips {
+                let m = layout.mips[mip as usize];
+                let pad = (mip + slice) as usize % 2 * 3;
+                let row = m.width as usize * n + pad;
+                let depth = row * m.height as usize + pad * 2;
+                let len = depth * m.depth as usize;
+                let what = format!("{d:?} mip {mip} slice {slice}");
+
+                let mut by_parities = vec![0xa5; len];
+                let mut by_tables = vec![0xa5; len];
+                let parities =
+                    layout.walk::<true>(false, &tiled, &mut by_parities, mip, slice, row, depth);
+                let tables =
+                    layout.walk::<true>(true, &tiled, &mut by_tables, mip, slice, row, depth);
+                assert_eq!(parities, tables, "{what}");
+                if parities == Err(Error::Unsupported) {
+                    return None;
+                }
+                parities.unwrap();
+                assert!(by_parities == by_tables, "detile {what}");
+
+                let linear = noise(u64::from(mip) << 32 | u64::from(slice), len);
+                let into = &mut into_parities;
+                layout.walk::<false>(false, &linear, into, mip, slice, row, depth).unwrap();
+                let into = &mut into_tables;
+                layout.walk::<false>(true, &linear, into, mip, slice, row, depth).unwrap();
+                compared += 1;
+            }
+        }
+        // Each subresource has memory of its own: a byte put in the wrong
+        // place stays wrong.
+        assert!(into_parities == into_tables, "tile {d:?}");
+        Some(compared)
+    }
+
+    /// `VICTORY_XOR_DETILE_TABLES`: the copies by tables give the bytes the
+    /// copies by parities give, both ways, for every XOR mode on both
+    /// consoles, every element size and the block-compressed ones, 1D, 2D,
+    /// arrays and 3D (thick and thin), whole mip chains with their tails,
+    /// sizes from one element to past every bit the patterns read, and
+    /// rows and depth slices padded or not.
+    #[test]
+    fn xor_copies_by_tables_match_the_copies_by_parities() {
+        let modes = [17, 18, 21, 22, 23, 24, 25, 26, 27].map(Swizzle);
+        // Element bytes and texels per element side.
+        let formats = [(1, 1), (2, 1), (4, 1), (8, 1), (16, 1), (8, 4), (16, 4)];
+        // Dimension, width, height, depth (3D) or array size, every mip.
+        let mut shapes = Vec::new();
+        for (w, a) in [(1u32, 1u32), (7, 4), (300, 1), (1500, 2)] {
+            shapes.push((Dimension::Tex1d, w, 1, a, true));
+        }
+        let sizes = [(1, 1), (3, 5), (16, 16), (17, 33), (64, 64), (100, 37), (129, 65), (257, 20)];
+        for (w, h) in sizes {
+            for (a, all) in [(1, true), (3, true), (2, false)] {
+                shapes.push((Dimension::Tex2d, w, h, a, all));
+            }
+        }
+        // Past every x, y and slice bit the patterns read (x 0x200, y 0x100,
+        // z 0x20).
+        shapes.extend([
+            (Dimension::Tex2d, 1100, 3, 1, false),
+            (Dimension::Tex2d, 5, 600, 1, false),
+            (Dimension::Tex2d, 9, 6, 65, false),
+        ]);
+        for (w, h, d) in [(5, 3, 2), (16, 16, 16), (33, 17, 9), (12, 8, 65)] {
+            shapes.push((Dimension::Tex3d, w, h, d, true));
+        }
+        let (mut compared, mut unsupported) = (0, 0);
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for swizzle in modes {
+                for (element_bytes, block) in formats {
+                    for &(dimension, width, height, depth, all) in &shapes {
+                        let deep = if dimension == Dimension::Tex3d { depth } else { 1 };
+                        let chain = 32 - width.max(height).max(deep).leading_zeros();
+                        let mips = if all { chain } else { 1 };
+                        let desc = Desc {
+                            dimension,
+                            width,
+                            height,
+                            depth,
+                            mips,
+                            element_bytes,
+                            block,
+                            samples: 1,
+                            swizzle,
+                        };
+                        let Ok(mut layout) = Layout::new(&desc) else {
+                            // Block compression in 1D, and the modes 3D
+                            // textures cannot use.
+                            let three_d = dimension == Dimension::Tex3d;
+                            let refused = (block == 4 && dimension == Dimension::Tex1d)
+                                || (three_d && matches!(swizzle.0, 18 | 22 | 23));
+                            assert!(refused, "{desc:?}");
+                            continue;
+                        };
+                        layout.configure_xor(config);
+                        let seed = u64::from(width * 31 + height + swizzle.0);
+                        match compare_xor_copies(&layout, seed) {
+                            Some(n) => compared += n,
+                            None => unsupported += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
+        assert!(unsupported > 0);
+    }
+
+    /// Detile throughput of the XOR modes by parities and by tables, mip 0
+    /// of typical textures on Series X (no game data):
+    /// `cargo test --release -p victory-formats xor_detile_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn xor_detile_throughput() {
+        let cases = [
+            ("RGBA8 2048x2048 64KB_R_X", 2048, 4, 1, Swizzle::SW_64KB_R_X),
+            ("RGBA8 2048x2048 64KB_S_X", 2048, 4, 1, Swizzle::SW_64KB_S_X),
+            ("RGBA16F 2048x2048 64KB_D_X", 2048, 8, 1, Swizzle::SW_64KB_D_X),
+            ("R8 2048x2048 64KB_Z_X", 2048, 1, 1, Swizzle::SW_64KB_Z_X),
+            ("BC1 4096x4096 64KB_S_X", 4096, 8, 4, Swizzle::SW_64KB_S_X),
+            ("BC7 4096x4096 64KB_S_X", 4096, 16, 4, Swizzle::SW_64KB_S_X),
+            ("BC7 4096x4096 64KB_D_X", 4096, 16, 4, Swizzle::SW_64KB_D_X),
+            ("RGBA8 512x512 4KB_S_X", 512, 4, 1, Swizzle::SW_4KB_S_X),
+        ];
+        for (name, texels, element_bytes, block, swizzle) in cases {
+            let desc = Desc { block, ..desc(texels, texels, 1, element_bytes, swizzle) };
+            let mut layout = Layout::new(&desc).unwrap();
+            layout.configure_xor(PipeConfig::Pipes32Packers8);
+            let tiled = noise(7, layout.size as usize);
+            let m = layout.mips[0];
+            let row = m.width as usize * element_bytes as usize;
+            let bytes = row * m.height as usize;
+            let mut linear = vec![0u8; bytes];
+            let mut speed = [0.0; 2];
+            for (tables, speed) in [false, true].into_iter().zip(&mut speed) {
+                let runs = 20;
+                let started = std::time::Instant::now();
+                for _ in 0..runs {
+                    let tiled = std::hint::black_box(&tiled);
+                    layout.walk::<true>(tables, tiled, &mut linear, 0, 0, row, bytes).unwrap();
+                }
+                *speed = (bytes * runs) as f64 / started.elapsed().as_secs_f64() / 1e6;
+            }
+            println!("{name}: {:.0} MB/s by parities, {:.0} MB/s by tables", speed[0], speed[1]);
+        }
     }
 }
