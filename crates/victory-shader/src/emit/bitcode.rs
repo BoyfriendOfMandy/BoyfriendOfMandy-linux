@@ -405,6 +405,70 @@ impl Module {
         (ops.collect(), exchanges.count())
     }
 
+    /// Every block whose conditional branch goes on in a loop through it one way and leaves it
+    /// the other (a loop's latch): the block it goes back to, the one it leaves to, and the
+    /// constants its condition compares a value against (through the `and`s, `or`s and `xor`s
+    /// that make it), each with whether that value is a counter: a phi from 0, plus 1 each time
+    /// round.
+    #[cfg(test)]
+    pub(super) fn latches(&self) -> Vec<(usize, usize, Vec<(i64, bool)>)> {
+        // (whether `to` is reached from `from`)
+        let reaches = |from: usize, to: usize| {
+            let mut seen = vec![false; self.blocks.len()];
+            let mut stack = vec![from];
+            while let Some(b) = stack.pop() {
+                if b == to {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[b], true) {
+                    stack.extend(successors(self.blocks[b].term).iter());
+                }
+            }
+            false
+        };
+        let counter = |v: V| {
+            let V::Inst(i) = v else { return false };
+            let Op::Bin(Bin::Add, V::Inst(phi), one) = self.insts[i as usize].op else {
+                return false;
+            };
+            let Op::Phi(incoming) = &self.insts[phi as usize].op else {
+                return false;
+            };
+            self.int_value(one) == Some(1)
+                && incoming.iter().any(|&(x, _)| self.int_value(x) == Some(0))
+                && incoming.iter().any(|&(x, _)| x == v)
+        };
+        let mut out = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            let Some(Term::CondBr(cond, then, other)) = block.term else {
+                continue;
+            };
+            let (back, leave) = match (reaches(then, b), reaches(other, b)) {
+                (false, true) => (other, then),
+                (true, false) => (then, other),
+                _ => continue,
+            };
+            let mut bounds = Vec::new();
+            let mut stack = vec![cond];
+            while let Some(v) = stack.pop() {
+                let V::Inst(i) = v else { continue };
+                match self.insts[i as usize].op {
+                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, x, y) => stack.extend([x, y]),
+                    Op::Cmp(_, x, y) => {
+                        for (value, k) in [(x, y), (y, x)] {
+                            if let Some(k) = self.int_value(k) {
+                                bounds.push((k, counter(value)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push((back, leave, bounds));
+        }
+        out
+    }
+
     #[cfg(test)]
     pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
         self.insts.iter().filter_map(move |inst| match &inst.op {
