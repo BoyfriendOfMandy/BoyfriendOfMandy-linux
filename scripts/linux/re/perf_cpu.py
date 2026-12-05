@@ -14,8 +14,9 @@ between the two snapshots, from /proc: only the split within a thread comes from
 (the summary, as printed), PREFIX.functions.tsv and PREFIX.offsets.txt (the title's top functions, for the
 decompile pass), and refuses a folder inside the checkout.
 
-What it prints names roles, thread groups, offsets and the basenames of modules that are not the title's: the
-title is only ever "title", and no path and no thread name is printed. VL_PROC (VL_PROC_END for snapshot --end):
+What it prints names roles, thread groups, thread ids (the busiest threads), offsets, the basenames of modules that
+are not the title's and the Rust module paths of our layer's functions: the title is only ever "title", and no path
+and no thread name is printed. VL_PROC (VL_PROC_END for snapshot --end):
 where /proc is, for the tests. Standard library only.
 """
 
@@ -554,14 +555,26 @@ class Row:
         self.ns = 0.0
         self.spin = 0.0
         self.ips = {}
+        self.spin_ips = {}  # the spinning part of ips
         self.groups = {}
 
     def hottest(self):
         return max(self.ips, key=lambda ip: (self.ips[ip], -ip)) if self.ips else None
 
 
+class Thread:
+    """One thread's time over the span, by role, with its spinning part. averaged: scaled by the process's
+    average (no processor time of its own over the span)."""
+
+    def __init__(self, group, averaged=False):
+        self.group, self.averaged = group, averaged
+        self.ns = 0.0
+        self.spin = 0.0
+        self.roles = {}
+
+
 class Profile:
-    """The time (ns over the span) by thread group, role, module and row, with its spinning part."""
+    """The time (ns over the span) by thread group, role, module, row and thread, with its spinning part."""
 
     def __init__(self):
         self.total = 0.0
@@ -570,6 +583,7 @@ class Profile:
         self.cells = {}
         self.modules = {}  # key: [module, ns, spin ns]
         self.rows = {}
+        self.threads = {}  # tid: Thread
         self.averaged = []  # tids scaled by the average
         self.averaged_ns = 0.0
         self.unsampled_threads = 0
@@ -589,6 +603,7 @@ def build_profile(by_thread, times, index):
         group = times[tid][0] if tid in times else UNSEEN
         scale = scales[tid]
         p.group_threads.setdefault(group, set()).add(tid)
+        thread = p.threads[tid] = Thread(group, tid in averaged)
         for ip, period in by_thread[tid].items():
             ns = period * scale
             if tid in averaged:
@@ -604,22 +619,25 @@ def build_profile(by_thread, times, index):
                 else:
                     place = places[ip] = (module, (module.key, "module", None), ("module", None, None), None, False)
             module, key, (kind, entry, size), rva, spin = place
-            _account(p, group, module, key, kind, entry, size, rva, ns, spin)
+            _account(p, thread, module, key, kind, entry, size, rva, ns, spin)
     for tid, (group, ns) in times.items():
         if tid not in by_thread and ns:
             p.unsampled_threads += 1
             p.group_threads.setdefault(group, set()).add(tid)
-            _account(p, group, NO_SAMPLE, (NO_SAMPLE.key, "module", None), "module", None, None, None, float(ns),
+            thread = p.threads[tid] = Thread(group)
+            _account(p, thread, NO_SAMPLE, (NO_SAMPLE.key, "module", None), "module", None, None, None, float(ns),
                      False)
     return p
 
 
-def _account(p, group, module, key, kind, entry, size, rva, ns, spin):
-    role = module.role
+def _account(p, thread, module, key, kind, entry, size, rva, ns, spin):
+    role, group = module.role, thread.group
     p.total += ns
     _add(p.groups, group, ns)
     _add(p.roles, role, ns)
     _add(p.cells, (group, role), ns)
+    thread.ns += ns
+    _add(thread.roles, role, ns)
     held = p.modules.setdefault(module.key, [module, 0.0, 0.0])
     held[1] += ns
     row = p.rows.get(key)
@@ -632,13 +650,16 @@ def _account(p, group, module, key, kind, entry, size, rva, ns, spin):
     if spin:
         held[2] += ns
         row.spin += ns
+        thread.spin += ns
+        if rva is not None:
+            _add(row.spin_ips, rva, ns)
         _add(p.group_spin, group, ns)
         _add(p.role_spin, role, ns)
 
 
 # -- names of our layer's functions --------------------------------------------------------------------------------
 
-def layer_names(module, rvas, timeout=60):
+def layer_names(module, rvas, timeout=120):
     """{rva: name} of our layer's functions, by llvm-symbolizer, when it is on PATH and victory.pdb lies beside the
     mapped victory.exe; and why there are none, else None. llvm-symbolizer takes a PE's addresses as its preferred
     image base plus the RVA, and finds the PDB the image names, or one of its name beside the image (both checked
@@ -670,6 +691,158 @@ def layer_names(module, rvas, timeout=60):
         if isinstance(name, str) and name:
             names[rva] = name
     return names, None if names else "llvm-symbolizer named none of them"
+
+
+# -- our layer by module ---------------------------------------------------------------------------------------------
+# The names llvm-symbolizer reads from victory.pdb are rustc's: a path (victory_gpu::descriptor::sync_heaps,
+# victory_gpu::host::impl$41::uav_buffer), a method of a type (<victory_gpu::host::Batch>::refresh_ahead), a
+# trait's (<victory_shader::native::RootParam as core::fmt::Debug>::fmt), with generic arguments (::<..>, <..>)
+# and closures ({closure#0}, closure$0); and the C runtime's and the linker's plain names (memcpy, free, __chkstk).
+
+UNNAMED = "unnamed"
+MEMCPY_LIKE = "memcpy-like"
+ALLOCATOR = "allocator"
+NO_PATH = "no path"
+PRIMITIVE = "core"  # a method of a primitive, a slice, an array or a pointer: the core library's
+_MEMCPY = re.compile(r"_*(memcpy|memmove|memset|memcmp|bcmp|wmemcpy|wmemmove|wmemset)")
+_ALLOCATOR_C = re.compile(r"_?mi_|_*(malloc|calloc|realloc|free|_?aligned_(malloc|realloc|free))(_base)?\Z")
+_ALLOCATOR_PATHS = ("__rustc::__rust_", "__rustc::__rdl_", "__rustc::__rg_", "__rust_", "__rdl_", "__rg_",
+                    "alloc::alloc::", "std::alloc::", "std::sys::alloc::", "mimalloc::", "libmimalloc_sys::")
+_MODULE = re.compile(r"[a-z_][a-z0-9_]*\Z")
+_WRAPPER = re.compile(r"[a-z0-9_]+\$<")  # rustc's C++-like wrappers: enum2$<T>, tuple$<..>, ref$<T>
+
+
+def _closing(text, at):
+    """The index of the '>' that closes the '<' at `at` (an arrow's '>' not counted), or None."""
+    depth = 0
+    for i in range(at, len(text)):
+        c = text[i]
+        if c == "<":
+            depth += 1
+        elif c == ">" and text[i - 1] != "-":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _top_level(text, sep):
+    """`text` split at `sep` outside any <..>, (..) and [..]."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        c = text[i]
+        if c in "<([":
+            depth += 1
+        elif c in ")]" or (c == ">" and text[i - 1] != "-"):
+            depth -= 1
+        elif depth == 0 and text.startswith(sep, i):
+            parts.append(text[start:i])
+            i += len(sep)
+            start = i
+            continue
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _strip_pointers(ty):
+    ty = ty.strip()
+    while True:
+        for lead in ("&mut ", "&", "*const ", "*mut ", "dyn ", "mut "):
+            if ty.startswith(lead):
+                ty = ty[len(lead):].lstrip()
+                break
+        else:
+            return ty
+
+
+def leading_path(name):
+    """The path a function's name starts with: for <T>::f and <T as Trait>::f, T's, or the trait's where T is no
+    path (a primitive, a slice, an array, a pointer to one); "core" for a primitive's own method; a wrapper such as
+    enum2$<T> taken off."""
+    text = name.strip()
+    for _ in range(16):
+        if text.startswith("<"):
+            close = _closing(text, 0)
+            if close is None:
+                return text
+            parts = _top_level(text[1:close], " as ")
+            self_type = _strip_pointers(parts[0])
+            if self_type.startswith("<") or len(_top_level(self_type, "::")) > 1:
+                text = self_type
+            elif len(parts) > 1:
+                text = parts[1].strip()
+            else:
+                return PRIMITIVE
+            continue
+        wrapper = _WRAPPER.match(text)
+        if wrapper:
+            close = _closing(text, wrapper.end() - 1)
+            if close is None:
+                return text
+            text = text[wrapper.end():close].strip()
+            continue
+        return text
+    return text
+
+
+def layer_module(name):
+    """The group of one of our layer's functions by its name: the crate and its top module (victory_gpu::descriptor;
+    the crate alone for a function at its root, or of a type there); memcpy-like for the C runtime's memcpy,
+    memmove, memset and memcmp (the import thunks; the copying itself is vcruntime140.dll's) and
+    compiler_builtins::mem; allocator for the Rust allocator's entry points (__rust_alloc and the like), the
+    standard heap (std::sys::alloc, alloc::alloc) and mimalloc's C functions (mi_*); "no path" for other plain
+    names; unnamed without a name. The standard library and other crates by the same rule (core::ptr: drop glue,
+    std::sync: locks)."""
+    if not name:
+        return UNNAMED
+    path = leading_path(name)
+    if path == PRIMITIVE:
+        return PRIMITIVE
+    segments = [s for s in _top_level(path, "::") if s and not s.startswith("<")]
+    if len(segments) < 2:
+        plain = path.strip()
+        if _MEMCPY.match(plain):
+            return MEMCPY_LIKE
+        if _ALLOCATOR_C.match(plain):
+            return ALLOCATOR
+        return NO_PATH
+    if path.startswith("compiler_builtins::mem::"):
+        return MEMCPY_LIKE
+    if path.startswith(_ALLOCATOR_PATHS):
+        return ALLOCATOR
+    segments = [s.split("<", 1)[0] for s in segments]
+    if len(segments) >= 3 and _MODULE.match(segments[1]):
+        return "%s::%s" % (segments[0], segments[1])
+    return segments[0]
+
+
+def layer_by_module(p, names):
+    """Our layer's time by layer_module: {group: [ns, spin ns, functions]}. A function by its entry's name, a
+    block's time sample by sample (by the name of each sampled offset: a block may hold the end of one function
+    and the start of the next), a whole-module row as unnamed. Functions: the distinct names, and each function
+    or block without one. `names`: {rva: name}."""
+    out, seen = {}, {}
+
+    def put(group, ns, spin, what):
+        held = out.setdefault(group, [0.0, 0.0, 0])
+        held[0] += ns
+        held[1] += spin
+        if what not in seen.setdefault(group, set()):
+            seen[group].add(what)
+            held[2] += 1
+
+    for row in ranked(p, "layer"):
+        if row.kind == "function":
+            name = names.get(row.entry)
+            put(layer_module(name), row.ns, row.spin, name or (row.kind, row.entry))
+        elif row.kind == "block":
+            for rva, ns in sorted(row.ips.items()):
+                name = names.get(rva)
+                put(layer_module(name), ns, row.spin_ips.get(rva, 0.0), name or (row.kind, row.entry))
+        else:
+            put(UNNAMED, row.ns, row.spin, (row.kind, row.module.key))
+    return out
 
 
 # -- the outputs -----------------------------------------------------------------------------------------------------
@@ -714,8 +887,27 @@ def ranked(p, role=None, module_name=None):
     return sorted(rows, key=lambda r: (-r.ns, r.module.name, r.entry if r.entry is not None else -1))
 
 
-def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, name_note):
-    """The summary, short enough to paste into a chat: no path, no thread name, the title only as "title"."""
+BUSIEST = 10  # threads in the summary's busiest-threads table
+LAYER_GROUPS = 20  # rows of the layer by module
+# The busiest threads' columns: these roles, Wine's Unix side with Wine, and every other role as other.
+THREAD_COLUMNS = ("title", "layer", "kernel", "vkd3d-proton", "driver", "wine", "other")
+_COLUMN_OF = {"wine-unix": "wine"}
+OTHER_ROLES = ("dxgi", "nvapi", "dlss", "vulkan", "system", "anonymous", "unsampled")
+
+
+def column_of(role):
+    """The busiest-threads column a role's time is in."""
+    return role if role in THREAD_COLUMNS else _COLUMN_OF.get(role, "other")
+
+
+def busiest_threads(p, count=BUSIEST):
+    """The threads with the most processor time over the span, as (tid, Thread); of two alike, the lower tid."""
+    return sorted(p.threads.items(), key=lambda kv: (-kv[1].ns, kv[0]))[:count]
+
+
+def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, name_note, layer_groups=None):
+    """The summary, short enough to paste into a chat: no path, no thread name, the title only as "title".
+    layer_groups: layer_by_module's, None without names."""
     out = []
     w = out.append
     w("processor profile (perf_cpu.sh)")
@@ -751,6 +943,20 @@ def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, n
     w("%-38s %9s %6s" % ("group x role, the biggest cells", "ms", "share"))
     for (group, role), ns in sorted(p.cells.items(), key=lambda kv: (-kv[1], kv[0]))[:12]:
         w("%-38s %9.2f %5.1f%%" % ("%s x %s" % (group, role), unit.ms(ns), _pct(ns, p.total)))
+    w("")
+    w("busiest threads, top %d: ms %s, split by role; busy: of the span's wall time" % (BUSIEST, unit.words))
+    w(("%-8s %-20s %8s %6s %6s" + " %7s" * len(THREAD_COLUMNS))
+      % (("tid", "group", "ms", "busy", "spin") + tuple(c.split("-")[0] for c in THREAD_COLUMNS)))
+    for tid, thread in busiest_threads(p):
+        columns = {}
+        for role, ns in thread.roles.items():
+            _add(columns, column_of(role), ns)
+        busy = "%5.1f%%" % _pct(thread.ns, span_s * 1e9) if span_s else "?"
+        line = "%-8d %-20s %8.2f %6s %5.1f%%" % (tid, thread.group, unit.ms(thread.ns), busy,
+                                                 _pct(thread.spin, thread.ns))
+        line += "".join(" %7.2f" % unit.ms(columns.get(c, 0.0)) for c in THREAD_COLUMNS)
+        w(line + ("  averaged" if thread.averaged else ""))
+    w("  (wine: Wine's PE and Unix code; other: %s)" % ", ".join(OTHER_ROLES))
 
     def table(title, rows, count, with_module=False, with_names=False):
         w("")
@@ -770,6 +976,23 @@ def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, n
     table("layer functions, top 20", ranked(p, "layer"), 20, with_names=bool(names))
     if name_note:
         w("  (no names: %s)" % name_note)
+    w("")
+    layer_ns = p.roles.get("layer", 0.0)
+    if layer_groups is None:
+        w("layer by module: not known (%s)" % (name_note or ("no sample of our layer" if not layer_ns
+                                                             else "victory.exe was not read: no function to name")))
+    else:
+        w("%-40s %9s %6s %6s %9s" % ("layer by module, top %d" % LAYER_GROUPS, "ms", "layer", "spin", "functions"))
+        groups = sorted(layer_groups.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        for group, (ns, spin, functions) in groups[:LAYER_GROUPS]:
+            w("%-40s %9.2f %5.1f%% %5.1f%% %9d" % (group[:40], unit.ms(ns), _pct(ns, layer_ns), _pct(spin, ns),
+                                                  functions))
+        rest = groups[LAYER_GROUPS:]
+        if rest:
+            ns = sum(g[1][0] for g in rest)
+            w("%-40s %9.2f %5.1f%%" % ("the other %d" % len(rest), unit.ms(ns), _pct(ns, layer_ns)))
+        w("  (memcpy-like: the C runtime's import thunks; the copying runs in vcruntime140.dll and the system heap in"
+          " ntdll.dll, role wine)")
     table("vkd3d-proton, top 10", ranked(p, "vkd3d-proton"), 10, with_module=True)
     w("")
     anonymous = p.roles.get("anonymous", 0.0)
@@ -878,14 +1101,22 @@ def analyse(lines, start, end, maps_texts, out_prefix, top=40, hz=None):
         if long_chains:
             notes.append("%d chained .pdata entries longer than %d steps: the last entry reached is counted"
                          % (long_chains, MAX_CHAIN))
-        # Our layer's top functions by name: a function by its entry, a block by its hottest offset (the block's
-        # start may lie in the function before).
+        # Our layer's functions by name: every function by its entry and every sampled offset of a block, for the
+        # layer by module; in the tables a block by its hottest offset (the block's start may lie in the function
+        # before).
         layer = next((m for m in modules if m.role == "layer" and m.pe is not None), None)
-        asked = [(r.entry, r.entry if r.kind == "function" else r.hottest()) for r in ranked(p, "layer")
-                 if r.kind != "module"][:20]
-        found, name_note = layer_names(layer, [rva for _, rva in asked]) if asked else ({}, None)
-        names = {entry: found[rva] for entry, rva in asked if rva in found}
-        text = summary_text(p, unit, span_s, (start[1], end[1]), hz, counts, events, notes, names, name_note)
+        rows = [r for r in ranked(p, "layer") if r.kind != "module"]
+        asked = sorted(set([r.entry for r in rows if r.kind == "function"]
+                           + [rva for r in rows if r.kind == "block" for rva in r.ips]))
+        found, name_note = layer_names(layer, asked) if asked else ({}, None)
+        names = {}
+        for r in rows:
+            rva = r.entry if r.kind == "function" else r.hottest()
+            if rva in found:
+                names[r.entry] = found[rva]
+        groups = layer_by_module(p, found) if found else None
+        text = summary_text(p, unit, span_s, (start[1], end[1]), hz, counts, events, notes, names, name_note,
+                            groups)
         _write(out_prefix + ".txt", text)
         _write(out_prefix + ".functions.tsv", functions_tsv(p, unit, names))
         offsets = offsets_text(p, unit, top)
