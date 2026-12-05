@@ -315,6 +315,7 @@ if [ "$MAX_MAPS" -ge 262144 ]; then
     default VICTORY_WRITE_TRACK "scan"
 elif [ -z "${VICTORY_WINE_MAP+x}" ]; then
     note "vm.max_map_count is $MAX_MAPS: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off (they need 262144 or more); sudo sysctl -w vm.max_map_count=1048576 turns them on"
+    echo "WARNING  three Linux defaults are off in this run: its numbers do not compare with runs that had them" >&2
 fi
 
 # 5. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.

@@ -557,7 +557,13 @@ def report(path, defaults):
         if defaults.get(m.group(1)) != m.group(2):
             switches.append(f"{m.group(1)}={m.group(2)}")
     out.append("switches beyond the defaults: " + (" ".join(switches) if switches else "none"))
-    # What play.sh said of the run's setup (a default it left off, and why).
+    # What play.sh said of the run's setup (a default it left off, and why). A low vm.max_map_count turns three
+    # of the Linux defaults off at once (the host's mmap, card-only placement, the kernel's write tracking): such
+    # a run does not compare with runs that had them, so the report says so first.
+    for h in head:
+        if h.startswith("note: ") and "vm.max_map_count" in h:
+            out.append("WARNING: three Linux defaults were off in this run (vm.max_map_count too low): its numbers "
+                       "do not compare with runs that had them")
     for h in head:
         if h.startswith("note: "):
             out.append(scrub(h, 300))

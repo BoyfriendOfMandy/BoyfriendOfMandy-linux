@@ -10,8 +10,11 @@ Not affiliated with or endorsed by any game's developer or publisher, or by the 
 **Base imported:** trustno1-coder/VIctory-NVIDIA at `d4b5d51`, with its full history. That tree is
 `MERGE-PLAN.md` §3's choice; collaborator confirmation is pending in `confirmations/`.
 
-**Nothing from the plan is ported yet.** Phase 0 (Linux launch and measurement) and phase 1 (small fixes) come next,
-one commit per change.
+**Where it stands (2026-12-05).** The layer runs on Linux under Proton through `scripts/linux/play.sh`, built on
+Linux with `scripts/linux/build-xwin.sh`, and is measured with `scripts/linux/playtest.sh` (a baseline and one
+switch a run), `scripts/bench/frames.py` (the report), the processor profiler and the reverse-engineering harness
+(`docs/reverse-engineering.md`). What the measurements say and what comes next: `notes/NEXT-SESSIONS-AND-BATCH.md`
+(newest first).
 
 ## Layout
 | Path | What it is |
@@ -24,8 +27,8 @@ one commit per change.
 ## Building
 - **Today:** the base builds for `x86_64-pc-windows-msvc` (`rust-toolchain.toml`). See
   `docs/upstream/VIctory-NVIDIA-README.md` for the Windows build.
-- **Next:** a Linux cross-build with `cargo-xwin` (as VIctory-RDNA4-linux's `scripts/linux/build-xwin.sh` does), and
-  a Linux launcher. These are phase 0 items in `notes/MERGE-PLAN.md`.
+- **On Linux:** `scripts/linux/build-xwin.sh` cross-builds with `cargo-xwin` (`--diag` for the diagnostics build,
+  `--check` for CI's clippy runs), and `scripts/linux/play.sh` launches it under Proton.
 
 ## Running it on Linux (short)
 ```bash

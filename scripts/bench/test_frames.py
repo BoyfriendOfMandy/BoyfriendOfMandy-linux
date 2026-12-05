@@ -1732,6 +1732,18 @@ class ReportNames(unittest.TestCase):
         self.assertIn("whether the checkout's launcher table matches it is not known", unknown)
         self.assertIn("layer: no layer line", self.run_report([head]))
 
+    def test_a_low_map_count_is_warned_of_first(self):
+        note = ("# note: vm.max_map_count is 65530: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay "
+                "off (they need 262144 or more); sudo sysctl -w vm.max_map_count=1048576 turns them on")
+        text = self.run_report(["# 2026-12-05T08:00:00+00:00 victory-linux play.sh, 307c3ac6 x", note])
+        lines = text.split("\n")
+        warned = [i for i, l in enumerate(lines) if l.startswith("WARNING: three Linux defaults were off")]
+        noted = [i for i, l in enumerate(lines) if l.startswith("note: vm.max_map_count is 65530")]
+        self.assertEqual(len(warned), 1, text)
+        self.assertEqual(len(noted), 1, text)
+        self.assertLess(warned[0], noted[0])
+        self.assertNotIn("WARNING", self.run_report(["# note: DLSS is asked for and the prefix has no nvngx"]))
+
     def test_the_titles_build_says_whether_its_patches_apply(self):
         known = frames.TITLE_BUILD.match("build          Xbox Series master (" + "b9" * 32 + ")")
         self.assertIsNotNone(known)

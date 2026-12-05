@@ -174,10 +174,10 @@ the rule broken and the frame, and that area's class is not yet to be trusted.
 The three ledgers (memory, processor, GPU) and sections 2 to 13 are the detail behind those. Every figure says
 whether it was measured or derived, and from how many sessions.
 
-**What has not run yet.** The harness was built and tested without the title: its parts on synthetic records,
-its hooks under Wine on memory of the tests' own, its device tests in CI. The first session on your machine is
-its first run with the title. If a session's `info` shows no Chunk records, or many dropped, stop there and
-keep the log.
+**What has run.** The harness was built and tested without the title (its parts on synthetic records, its hooks
+under Wine on memory of the tests' own, its device tests in CI), and has since run with the title in the owner's
+sessions J to O (four editions of its report). If a session's `info` shows no Chunk records, or many dropped, stop
+there and keep the log.
 
 ## The knowledge base
 
@@ -543,8 +543,9 @@ waits), its spin share, then its ms a frame by role: `title`, `layer`, `kernel`,
 `wine` (Wine's PE files and its Unix side) and `other` (dxgi, nvapi, dlss, vulkan, the system's libraries, anonymous
 code, unsampled time). The roles add up to the thread's ms. `averaged` marks a thread with no processor time of its
 own over the span (it ended during it): its samples are scaled by the process's average. How to read it: when no
-thread is near 100 % busy the frame is held by hand-offs between threads, and which ones is in "Where the frame
-waits" below. Of a title thread's time, `title` is the title's own code; `layer`, `kernel` and `wine` are ours and the
+thread is near 100 % busy, the frame is held either by hand-offs between threads or by the card, and a thread that
+sleeps on helpers it dispatched looks the same; "Where the frame waits" below, the card's own stamps
+(`cardspans`, `ownstamps`) and the fence-path line tell them apart. Of a title thread's time, `title` is the title's own code; `layer`, `kernel` and `wine` are ours and the
 system's running for it (a fault of ours, a wait, a heap call, a system call).
 
 **Our layer by module.** Our layer's ms a frame by the Rust module of each function's name: the crate and its top
@@ -604,9 +605,8 @@ image (sections whose file alignment is not their section alignment, plain, bit-
 seek reader, the module lookup and the function lookup are checked against plain reference forms. The busiest
 threads are checked to split the same time as the group-by-role cells; the layer by module with a stand-in
 `llvm-symbolizer`, and its grouping on names copied from a real `victory.pdb`. The real `perf record` and `perf
-script` (perf 6.8) ran against a Linux process; it has not run against the title under Wine yet. Its first run on
-your machine is its first test there: check that the `title` share is about the processor time the title's threads
-take in `threads.sh`.
+script` (perf 6.8) ran against a Linux process, and against the title under Wine in session P (2026-12-04). Its
+`cycles` event does not sample a core halted in a wait (`mwaitx`, `hlt`); `--event task-clock` does.
 
 ## Where the frame waits
 
@@ -678,7 +678,7 @@ and list threads say what each hand-off of the frame waits on.
 the old form's reading beside it: a window waits for its file, samples a busy thread of the test's own process for
 its length, and writes the file with its window and module lines. One such file was read by the summary by hand.
 The summary and its parts are tested on synthetic profile files, and the thread groups against `threads.py` with one
-shared fixture (`scripts/linux/re/fixtures/thread_groups.txt`). It has not run against the title yet.
+shared fixture (`scripts/linux/re/fixtures/thread_groups.txt`).
 
 ## Reading the reports
 
@@ -1108,9 +1108,9 @@ and a per-area table by build, like the placement table.
 **Status.** Tested without the title: the site check and the jump (a synthetic 30-byte function of our own,
 hooked and called, on Windows and under Wine), the handler (its arguments kept, every register given back),
 the buffers and their drain, the census's arithmetic against a byte-at-a-time form, the check at a real
-refresh of watched memory, `title-hash`, the log lines and the report. **Never run with the title**: that the
-hooked function is reached, what a frame's calls cost, and every number of the census are the owner's first
-run to show.
+refresh of watched memory, `title-hash`, the log lines and the report. The site's hash was confirmed on the owner's
+copy (2026-12-05); that the hooked function is reached in play, what a frame's calls cost, and every number of the
+census are still for its first session (R) to show.
 
 ## An agent and the static view (optional)
 
