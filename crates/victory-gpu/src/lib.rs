@@ -46,6 +46,10 @@ pub mod dxgi;
 #[cfg(windows)]
 mod external;
 pub mod fence;
+/// The fence path the title's busiest thread waits on, timed (diagnostics builds).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod fence_path;
 /// `VICTORY_FLUSH_HOOK=1`: the title's cache-line flushes, drained once a frame and counted; with
 /// `VICTORY_FLUSH_CHECK=1` in a diagnostics build, compared with what the write tracking finds changed.
 #[cfg(windows)]
