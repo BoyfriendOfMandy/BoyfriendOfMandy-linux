@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+mod records;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -251,6 +252,60 @@ unsafe impl Sync for Staging {}
 /// ([`SPARE_LINEAR`]) fills during a sweep, that order decides which of them
 /// it keeps.
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+
+/// Whether a title texture's staging state is kept in the texture's own
+/// record (`VICTORY_STAGING_IN_RECORD=1`; off by default: in [`STAGING`], as
+/// before), under a lock of its own ([`records`]).
+///
+/// What: every question about a texture's staging state (whether it has one,
+/// from which level, where its memory is) and every use or making of one took
+/// the one lock over the map of all of them, and made a new one (a staging
+/// buffer from the pool or a new upload buffer, the footprints asked of the
+/// device, the card's detiling set up) holding it: the recording threads
+/// that asked about any texture meanwhile waited. In the texture's record,
+/// each texture's state has a lock of its own; the map's place is taken by
+/// the addresses of the textures that have one, which only the sweep, the
+/// memory line, a new state and a texture's release take.
+///
+/// The same: every upload uses the same staging state (the same buffer, so
+/// the same bytes go up), every question has the same answer, and the sweep
+/// lets the same states go (in the order of the textures' addresses instead
+/// of the map's random order). Tested against the map over random runs
+/// (`records::tests`).
+///
+/// Why: the independent audit, section 5 item 17 (`g/texture.rs:1468-1490`,
+/// `1062` then): "one global staging mutex over a map, taken several times an
+/// upload and scanned each submission". Taken twice for each texture a list
+/// first uploads ([`staged_from`], [`staging`]) and by the pass over the
+/// textures picked by index ([`is_staged`], [`staged_covers`], [`staged`]):
+/// 20,000 to 57,000 of those in 5 seconds (M tree, [`staged`]). The scan is
+/// not each submission: the sweep that calls [`let_go_idle`] runs once a
+/// second (`crate::host` `sweep`).
+///
+/// Size: not measured. The lock is held for a hash lookup most times (well
+/// under a microsecond, A); what it saves is the waits behind the making of
+/// a new state, which takes a buffer from the pool or the device (tens of
+/// microseconds to milliseconds, A), while textures stream in. Not by
+/// `VICTORY_AB`: states kept one way are not found the other.
+fn in_record() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGING_IN_RECORD"))
+}
+
+/// Where a title texture's record keeps its staging state ([`in_record`]).
+pub(crate) type StagingSlot = records::Slot<Staging>;
+
+/// The title textures' records ([`crate::resource::staging_slot`]).
+struct TextureRecords;
+
+impl records::Records<Staging> for TextureRecords {
+    fn slot<'a>(key: usize) -> Option<&'a StagingSlot> {
+        crate::resource::staging_slot(key as This)
+    }
+}
+
+/// The staging states kept in the textures' records ([`in_record`]).
+static IN_RECORDS: records::InRecords<Staging, TextureRecords> = records::InRecords::new();
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -1029,11 +1084,15 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
+    let kept = if in_record() {
+        IN_RECORDS.count() as u64
+    } else {
+        STAGING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |map| map.len() as u64)
+    };
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -1062,6 +1121,20 @@ pub(crate) fn let_go_idle() {
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    if in_record() {
+        // The same rule, the states let go after the locks.
+        let gone = IN_RECORDS.sweep(|s| {
+            Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+        });
+        let (went, bytes) = (gone.len() as u64, gone.iter().map(|s| s.bytes).sum::<u64>());
+        drop(gone);
+        LET_GO[0].fetch_add(went, Relaxed);
+        LET_GO[1].fetch_add(bytes, Relaxed);
+        if went > 0 {
+            crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+        }
+        return (went, bytes);
+    }
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return (0, 0);
@@ -1184,8 +1257,12 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// The title released a resource; `memory` is where a texture's memory is
 /// (`None` for a buffer).
 pub(crate) fn forget(resource: usize, memory: Option<u64>) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
+    if in_record() {
+        drop(IN_RECORDS.forget(resource));
+    }
+    // (Without the switch, the map's lock is held to the end, as before.)
+    let mut map = (!in_record()).then(|| STAGING.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(map) = map.as_mut().and_then(|map| map.as_mut()) {
         map.remove(&resource);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2808,6 +2885,10 @@ impl Drop for DetileTimed {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
+    if in_record() {
+        drop(IN_RECORDS.take(resource as usize));
+        return;
+    }
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
@@ -2816,6 +2897,10 @@ pub(crate) fn unstage(resource: This) {
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
+    if in_record() {
+        let (at, len) = IN_RECORDS.with(resource as usize, |s| s.map(|s| s.memory()))?;
+        return Some((at as u64, len as u64));
+    }
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
     Some((at as u64, len as u64))
@@ -2859,6 +2944,9 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
+    if in_record() {
+        return IN_RECORDS.with(resource as usize, |s| s.map(|s| (s.uploaded.load(Relaxed), s.dirty.load(Relaxed))));
+    }
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
@@ -2867,6 +2955,9 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
+    if in_record() {
+        return IN_RECORDS.with(resource as usize, |s| s.map_or(u32::MAX, |s| s.first));
+    }
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
@@ -2920,6 +3011,9 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
+    if in_record() {
+        return IN_RECORDS.with(resource as usize, |s| s.is_some());
+    }
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
@@ -2934,6 +3028,11 @@ pub(crate) fn staged_covers(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return false;
     };
+    if in_record() {
+        return IN_RECORDS.with(resource as usize, |s| {
+            s.is_some_and(|s| staging_covers(s.first, s.serial, first, copy.base, copy.serial))
+        });
+    }
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
@@ -2968,7 +3067,9 @@ fn staging_covers(staged_first: u32, staged_serial: u64, first: u32, base: u32, 
 /// texture, as before.
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let s = {
+    let s = if in_record() {
+        IN_RECORDS.with(resource as usize, |s| s.cloned())?
+    } else {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
@@ -3325,18 +3426,31 @@ fn many_placeholders_side_by_side_are_wholly_unmapped() {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
+    // The one there serves if it holds the level and was made for this copy.
+    let fits = |s: &Staging| s.first <= first.max(copy.base) && s.serial == copy.serial;
+    if in_record() {
+        return IN_RECORDS.get_or_make(resource as usize, fits, || made_staging(resource, copy, first, on_demand));
+    }
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
+        && fits(s)
     {
         return Some(s.clone());
     }
+    let s = made_staging(resource, copy, first, on_demand)?;
+    map.insert(resource as usize, s.clone());
+    Some(s)
+}
+
+/// A new staging state for title texture `resource` and its host copy, from
+/// level `first` on ([`staging`]); none if the texture cannot be uploaded so,
+/// or no buffer could be had.
+fn made_staging(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -3430,7 +3544,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
-    let s = Arc::new(Staging {
+    Some(Arc::new(Staging {
         buffer,
         base,
         _piece: piece,
@@ -3460,9 +3574,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         gpu,
-    });
-    map.insert(resource as usize, s.clone());
-    Some(s)
+    }))
 }
 
 #[cfg(test)]
