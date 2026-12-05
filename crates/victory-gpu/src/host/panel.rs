@@ -1,15 +1,22 @@
 //! The run's numbers on the picture, in every build (`VICTORY_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
 //! has the focus; the time spent recording is counted in diagnostics builds
-//! only): white
-//! text on a black box in the upper left corner of what is shown, so that a
+//! only), in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
 //! box out of a buffer in the card's memory. Copied onto the swap chain's
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
+//!
+//! In the new look (`overlay`, the default) F3 goes round three layouts: the compact box (the
+//! frame-rate line's place, `VICTORY_FPS_LINE`), the detailed layout (this panel's numbers in
+//! sections, with a frame-time graph), and nothing. Its numbers are made twice a second as the
+//! panel's always were, its graphs ten (the compact box's) and five (the detailed layout's)
+//! times a second. `VICTORY_OVERLAY_STYLE=classic`: the old look, white dots on a black box,
+//! and F3 shows and hides this panel alone, exactly as before.
 
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +27,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, V
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use super::overlay::canvas::{Canvas, PixelFormat};
+use super::overlay::history::{self, History};
+use super::overlay::look::{self, Tone};
+use super::overlay::{self, Layout, classic};
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
@@ -196,27 +207,10 @@ pub(crate) fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
-/// The frame generation line: `per` frames shown for each one rendered.
-fn generated(fps: f64, per: u32) -> String {
-    match per {
-        0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
-    }
-}
-
-/// The upscaling line: DLSS's mode and preset, or that the title's own
-/// upscaling runs.
-fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
-    match dlss {
-        Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
-        Some((mode, None)) => format!("DLSS {mode}").to_uppercase(),
-        None => "DLSS OFF  THE TITLE UPSCALES".to_owned(),
-    }
-}
-
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `output` the picture's size.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Host) -> Vec<String> {
+/// What the panel reads. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
+/// longest frame's, `output` the picture's size. (Its ten lines, [`classic::lines`], were made
+/// here as they are there.)
+fn reading(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Host) -> classic::Reading {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
@@ -226,26 +220,25 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Hos
         crate::console::Console::SeriesS => "SERIES S",
         crate::console::Console::SeriesX => "SERIES X",
     };
-    let dlss = crate::streamline::upscaled_lately();
-    let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
-    let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
-        None => format!("OUTPUT {}", size([output.0, output.1])),
-    };
-    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
-    vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
-        picture,
-        upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
-        generated(fps, crate::streamline::shown_per_frame()),
-        rays.to_owned(),
-        // (Queued, not busy: with submissions sent ahead the card always has some, whether it computes or not.)
-        format!("GPU QUEUED {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-    ]
+    classic::Reading {
+        fps,
+        ms,
+        worst,
+        console,
+        build: env!("VICTORY_BUILD"),
+        dlss: crate::streamline::upscaled_lately(),
+        output,
+        shown_per_frame: crate::streamline::shown_per_frame(),
+        rays: std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+        queued_ms: ms - idle,
+        waits_ms: c[3] / 1e3,
+        draws: c[10],
+        dropped: c[8],
+        ram: gb(private),
+        budget: gb(budget),
+        vram: gb(used),
+        shared: gb(shared),
+    }
 }
 
 /// The buffers of a box that size and format.
@@ -344,6 +337,258 @@ impl Buffers {
     }
 }
 
+/// The swap chain's format as the new look paints it (none: one it does not paint in; the old
+/// look's [`colours`] has the same four).
+pub(super) fn pixel_format(format: DXGI_FORMAT) -> Option<PixelFormat> {
+    Some(match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => PixelFormat::Rgba8,
+        DXGI_FORMAT_B8G8R8A8_UNORM => PixelFormat::Bgra8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => PixelFormat::Rgb10a2,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => PixelFormat::Rgba16Float,
+        _ => return None,
+    })
+}
+
+/// Where a box is drawn: onto `back`, a buffer of the swap chain of `size` and `format` in the
+/// state to be copied into, by `list`.
+pub(super) struct Target<'a> {
+    pub(super) host: &'a Host,
+    pub(super) list: &'a ID3D12GraphicsCommandList,
+    pub(super) back: &'a ID3D12Resource,
+    pub(super) size: (u32, u32),
+    pub(super) format: DXGI_FORMAT,
+}
+
+/// Upload buffers of a box whose graph is painted up to ten times a second: one is written at most
+/// once a frame and a tenth of a second, so the card read it six frames or more ago.
+const GRAPH_UPLOADS: usize = 6;
+
+/// A box of the new look (`overlay`) in buffers of the card: upload buffers written in turn and
+/// one in the card's memory that each frame copies the box from, as [`Buffers`] holds the old
+/// look's boxes. Its rows can be written alone (the detailed layout's graph).
+pub(super) struct Plate {
+    format: DXGI_FORMAT,
+    pixel: PixelFormat,
+    /// The largest box it holds, and the box's size now (no larger).
+    room: (u32, u32),
+    size: (u32, u32),
+    pitch: u32,
+    uploads: Vec<(ID3D12Resource, *mut u8)>,
+    card: ID3D12Resource,
+    /// The upload written last, and its rows not in the card's buffer yet.
+    turn: usize,
+    fresh: Option<Range<u32>>,
+}
+
+// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
+unsafe impl Send for Plate {}
+
+impl Plate {
+    /// Buffers for boxes up to `room` in `format`, with `uploads` upload buffers.
+    pub(super) fn new(host: &Host, format: DXGI_FORMAT, room: (u32, u32), uploads: usize) -> Option<Plate> {
+        let pixel = pixel_format(format)?;
+        let pitch = (room.0 * pixel.bytes() as u32).next_multiple_of(256);
+        let bytes = u64::from(pitch) * u64::from(room.1);
+        let uploads = (0..uploads.max(2)).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut card: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+                .ok()?;
+        }
+        Some(Plate { format, pixel, room, size: (0, 0), pitch, uploads, card: card?, turn: 0, fresh: None })
+    }
+
+    /// Writes the rows `rows` of `canvas` into the next upload buffer, for the next copy to
+    /// take to the card's buffer. A canvas larger than the room is not written.
+    pub(super) fn write(&mut self, canvas: &Canvas, rows: Range<u32>) {
+        if canvas.width > self.room.0 || canvas.height > self.room.1 {
+            return;
+        }
+        self.size = (canvas.width, canvas.height);
+        self.turn = (self.turn + 1) % self.uploads.len();
+        let bytes = self.pitch as usize * self.room.1 as usize;
+        // SAFETY: a mapped upload buffer of `bytes`, ours alone, which the card read uploads.len()
+        // writes ago (a frame or more each); only written, never read (write-combined memory).
+        let out = unsafe { std::slice::from_raw_parts_mut(self.uploads[self.turn].1, bytes) };
+        canvas.write(self.pixel, self.pitch as usize, rows.clone(), out);
+        self.fresh = Some(rows.start.min(canvas.height)..rows.end.min(canvas.height));
+    }
+
+    /// The box's size now.
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Records the copy of the box onto the target, its upper left corner at `at`; with the
+    /// rows last written first taken to the card's buffer.
+    pub(super) fn copy(&mut self, target: &Target, at: (u32, u32)) {
+        let (width, height) = target.size;
+        let (w, h) = self.size;
+        if at.0 >= width || at.1 >= height || w == 0 || h == 0 {
+            return;
+        }
+        let list = target.list;
+        // SAFETY: an open list and live resources; the box lies within both.
+        unsafe {
+            if let Some(rows) = self.fresh.take().filter(|r| !r.is_empty()) {
+                let (from, to) = (u64::from(rows.start) * u64::from(self.pitch), u64::from(rows.end) * u64::from(self.pitch));
+                list.CopyBufferRegion(&self.card, from, &self.uploads[self.turn].0, from, to - from);
+                list.ResourceBarrier(&[transition(&self.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&self.card),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: self.format,
+                            Width: self.room.0,
+                            Height: self.room.1,
+                            Depth: 1,
+                            RowPitch: self.pitch,
+                        },
+                    },
+                },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(target.back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w.min(width - at.0), bottom: h.min(height - at.1), back: 1 };
+            list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
+        }
+    }
+}
+
+/// A box of lines in the new look ([`look::lines_box`]): the advisor's, the start's notice's and
+/// the settings menu's. Painted again when its lines change; a frame copies it.
+pub(super) struct LinesBox {
+    plate: Option<Plate>,
+    failed: bool,
+}
+
+impl LinesBox {
+    pub(super) fn new() -> LinesBox {
+        LinesBox { plate: None, failed: false }
+    }
+
+    /// Makes the buffers of a box of `columns` x `rows` lines for the target's size and format
+    /// when it has none (or none for these), the old kept (the card may still read them):
+    /// whether it must be painted now (new buffers). None: no buffers.
+    pub(super) fn ready(&mut self, target: &Target, t: &look::Type, (columns, rows): (u32, u32)) -> Option<bool> {
+        if self.failed {
+            return None;
+        }
+        let room = look::lines_box_size(t, columns, rows);
+        if self.plate.as_ref().is_some_and(|p| (p.format, p.room) == (target.format, room)) {
+            return Some(false);
+        }
+        std::mem::forget(self.plate.take());
+        self.plate = Plate::new(target.host, target.format, room, UPLOADS);
+        self.failed = self.plate.is_none();
+        self.plate.as_ref().map(|_| true)
+    }
+
+    /// Paints `lines` into the next upload buffer.
+    pub(super) fn paint(&mut self, t: &look::Type, lines: &[(String, Tone)], (columns, rows): (u32, u32)) {
+        if let Some(plate) = &mut self.plate {
+            let canvas = look::lines_box(t, lines, columns, rows);
+            plate.write(&canvas, 0..canvas.height);
+        }
+    }
+
+    /// Records the copy of the box onto the target at the place `at` gives for its size.
+    pub(super) fn copy(&mut self, target: &Target, at: impl FnOnce((u32, u32)) -> (u32, u32)) {
+        if let Some(plate) = &mut self.plate {
+            let place = at(plate.size());
+            plate.copy(target, place);
+        }
+    }
+}
+
+/// The gap between a box of the new look and the picture's edge, in pixels at 1080 lines.
+const MARGIN: f32 = 12.0;
+/// How often the compact box's sparkline and the detailed layout's graph are painted again (the
+/// numbers change twice a second at most): the sparkline costs a few tens of µs, the graph a
+/// hundred or more at 2160 lines (`overlay::cost`).
+const SPARKLINE_EVERY: Duration = Duration::from_millis(100);
+const GRAPH_EVERY: Duration = Duration::from_millis(200);
+
+/// The new look's part of the panel: the compact box and the detailed layout.
+struct Look {
+    /// The frame times of the last seconds, on a clock from `epoch`, and when the last frame
+    /// counted ended (none: the last frame showed nothing).
+    history: History,
+    epoch: Instant,
+    ended: Option<Instant>,
+    /// The layout of the last frame, and the numbers of each layout.
+    layout: Layout,
+    compact: Option<look::Compact>,
+    detailed: Option<look::Detailed>,
+    /// The numbers changed since they were painted; the graph's last painting.
+    numbers: bool,
+    graphed: Instant,
+    /// Each layout's box as painted last (the detailed layout's graph is painted again in it
+    /// alone), and its buffers.
+    compact_canvas: Option<Canvas>,
+    detailed_canvas: Option<Canvas>,
+    compact_plate: Option<Plate>,
+    detailed_plate: Option<Plate>,
+    failed: bool,
+    /// What the overlay took of the submitting thread since its last numbers, and in how many
+    /// frames.
+    spent: Duration,
+    spent_frames: u32,
+}
+
+impl Look {
+    fn new() -> Look {
+        let now = Instant::now();
+        Look {
+            history: History::default(),
+            epoch: now,
+            ended: None,
+            layout: Layout::Off,
+            compact: None,
+            detailed: None,
+            numbers: false,
+            graphed: now,
+            compact_canvas: None,
+            detailed_canvas: None,
+            compact_plate: None,
+            detailed_plate: None,
+            failed: false,
+            spent: Duration::ZERO,
+            spent_frames: 0,
+        }
+    }
+
+    /// Seconds on the history's clock.
+    fn seconds(&self, at: Instant) -> f64 {
+        (at - self.epoch).as_secs_f64()
+    }
+}
+
+/// The layout shown now in the new look.
+fn layout() -> Layout {
+    Layout::of(shown().load(Ordering::Relaxed), super::menu::fps_line_on().load(Ordering::Relaxed))
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     since: Instant,
@@ -359,6 +604,8 @@ pub(super) struct Panel {
     failed: bool,
     /// The picture's size, as the last draw had it.
     output: (u32, u32),
+    /// The new look's compact box and detailed layout (not in the classic style).
+    look: Look,
 }
 
 impl Panel {
@@ -376,6 +623,7 @@ impl Panel {
             buffers: None,
             failed: false,
             output: (0, 0),
+            look: Look::new(),
         }
     }
 
@@ -385,6 +633,15 @@ impl Panel {
         if let Some(kind) = flush_pressed() {
             crate::resource::ask_flush(kind);
         }
+        if overlay::classic() {
+            self.frame_classic(line);
+        } else {
+            self.frame_look(line);
+        }
+    }
+
+    /// [`Panel::frame`] in the old look: F3 shows and hides the panel.
+    fn frame_classic(&mut self, line: bool) {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
@@ -410,15 +667,113 @@ impl Panel {
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, self.output, host);
+        self.lines = classic::lines(&reading(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, self.output, host));
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
     }
 
+    /// [`Panel::frame`] in the new look: F3 goes round the layouts; each frame's time goes to
+    /// the graphs while one is shown; the detailed layout's numbers are read as the panel's
+    /// always were, the compact box's from the frame-rate meter as the line's were.
+    fn frame_look(&mut self, line: bool) {
+        let began = Instant::now();
+        if pressed() {
+            let (panel, fps_line) = layout().after_f3();
+            shown().store(panel, Ordering::Relaxed);
+            super::menu::fps_line_on().store(fps_line, Ordering::Relaxed);
+        }
+        let layout = layout();
+        let entered = layout != self.look.layout;
+        if entered {
+            self.look.numbers = true;
+        }
+        self.look.layout = layout;
+        if layout == Layout::Off {
+            self.frames = 0;
+            self.look.ended = None;
+            return;
+        }
+        let now = Instant::now();
+        match self.look.ended {
+            Some(ended) => {
+                let at = self.look.seconds(now);
+                self.look.history.push(at, (now - ended).as_secs_f32() * 1e3);
+            }
+            // Shown again: the graphs start afresh.
+            None => self.look.history.clear(),
+        }
+        self.look.ended = Some(now);
+        match layout {
+            Layout::Detailed => self.count_detailed(line, now, entered),
+            Layout::Compact => {
+                self.frames = 0;
+                let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+                let compact = (fps > 0.0).then(|| look::Compact { fps, shown_per_frame: crate::streamline::shown_per_frame() });
+                if compact != self.look.compact {
+                    self.look.compact = compact;
+                    self.look.numbers = true;
+                }
+            }
+            Layout::Off => {}
+        }
+        if layout == Layout::Detailed {
+            self.look.spent += began.elapsed();
+            self.look.spent_frames += 1;
+        }
+    }
+
+    /// The detailed layout's numbers, over the frames since the last (as [`Panel::frame_classic`]
+    /// reads the panel's); `entered`: shown from this frame on.
+    fn count_detailed(&mut self, line: bool, now: Instant, entered: bool) {
+        if entered || (self.frames == 0 && now - self.last > 2 * EVERY) {
+            (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
+            self.frames = 0;
+            (self.look.spent, self.look.spent_frames) = (Duration::ZERO, 0);
+            // (Not the numbers of when it was last shown: none until this window's.)
+            self.look.detailed = None;
+        }
+        self.frames += 1;
+        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
+        self.last = now;
+        let elapsed = now - self.since;
+        if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
+            return;
+        }
+        let Some(host) = super::host() else { return };
+        let frames = f64::from(self.frames);
+        let counters = Counters::now();
+        let c = counters.since(self.before, frames);
+        self.before = counters;
+        let reading = reading(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, self.output, host);
+        let low = self.look.history.one_percent_low(self.look.seconds(now), history::SECONDS);
+        let cost = self.look.spent.as_secs_f64() * 1e6 / f64::from(self.look.spent_frames.max(1));
+        self.look.detailed = Some(look::Detailed::of(&reading, low, cost));
+        self.look.numbers = true;
+        (self.look.spent, self.look.spent_frames) = (Duration::ZERO, 0);
+        (self.since, self.frames, self.worst) = (now, 0, 0.0);
+    }
+
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
     /// that size and format in the state to be copied into.
     pub(super) fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        if overlay::classic() {
+            self.draw_classic(host, list, back, (width, height), format);
+        } else {
+            let target = Target { host, list: &list.list, back, size: (width, height), format };
+            self.draw_look(&target);
+        }
+    }
+
+    /// [`Panel::draw`] in the old look.
+    fn draw_classic(
         &mut self,
         host: &Host,
         list: &HostList,
@@ -449,6 +804,62 @@ impl Panel {
         buffers.copy(&list.list, back, (0, 0), (width, height));
         self.cost += began.elapsed();
     }
+
+    /// [`Panel::draw`] in the new look: the compact box (not while the settings menu is open, as
+    /// the frame-rate line was not) or the detailed layout, in the upper left corner. Its numbers
+    /// are painted when they change, its graph alone ten or five times a second between.
+    fn draw_look(&mut self, target: &Target) {
+        self.output = target.size;
+        let layout = self.look.layout;
+        if layout == Layout::Off || self.look.failed || (layout == Layout::Compact && crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)) {
+            return;
+        }
+        let began = Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let t = overlay::type_for(target.size.1);
+        let compact = layout == Layout::Compact;
+        let room = if compact { look::compact_size(&t, true) } else { look::detailed_size(&t) };
+        let look = &mut self.look;
+        let (plate, canvas) = if compact {
+            (&mut look.compact_plate, &mut look.compact_canvas)
+        } else {
+            (&mut look.detailed_plate, &mut look.detailed_canvas)
+        };
+        if plate.as_ref().is_none_or(|p| (p.format, p.room) != (target.format, room)) {
+            // (What the card may still read stays: a picture's size changes once or twice in a run.)
+            std::mem::forget(plate.take());
+            *plate = Plate::new(target.host, target.format, room, GRAPH_UPLOADS);
+            look.failed = plate.is_none();
+            *canvas = None;
+        }
+        let Some(plate) = plate else { return };
+        let now = Instant::now();
+        let at = (now - look.epoch).as_secs_f64();
+        let graph_due = now - look.graphed >= if compact { SPARKLINE_EVERY } else { GRAPH_EVERY };
+        if look.numbers || canvas.is_none() || (compact && graph_due) {
+            let painted = if compact {
+                look.compact.map(|c| look::compact(&t, &c, &look.history, at))
+            } else {
+                look.detailed.as_ref().map(|d| look::detailed(&t, d, &look.history, at))
+            };
+            // (No numbers yet: nothing is shown.)
+            let Some(painted) = painted else { return };
+            plate.write(&painted, 0..painted.height);
+            *canvas = Some(painted);
+            (look.numbers, look.graphed) = (false, now);
+        } else if graph_due && let Some(canvas) = canvas {
+            look::detailed_graph(canvas, &t, &look.history, at);
+            let graph = look::detailed_graph_rect(&t);
+            plate.write(canvas, graph.y as u32..graph.bottom() as u32);
+            look.graphed = now;
+        }
+        let margin = t.px(MARGIN);
+        plate.copy(target, (margin, margin));
+        if !compact {
+            look.spent += began.elapsed();
+        }
+    }
 }
 
 /// How long the start's notice stays.
@@ -466,6 +877,8 @@ pub(super) struct Notice {
     buffers: Option<Buffers>,
     written: bool,
     done: bool,
+    /// Its box in the new look.
+    lines_box: LinesBox,
 }
 
 impl Notice {
@@ -476,7 +889,7 @@ impl Notice {
             warmup.into_iter().chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
         let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
         let shape = Shape { columns, lines: lines.len() as u32 };
-        Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
+        Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false, lines_box: LinesBox::new() }
     }
 
     /// Records the copy of the notice onto `back` (as [`Panel::draw`]), at
@@ -489,11 +902,28 @@ impl Notice {
         if since.elapsed() > NOTICE_FOR {
             // (Its buffers stay: the card may still read them.)
             std::mem::forget(self.buffers.take());
+            std::mem::forget(self.lines_box.plate.take());
             self.done = true;
             return;
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
+        if !overlay::classic() {
+            let target = Target { host, list: &list.list, back, size: (width, height), format };
+            let t = overlay::type_for(height);
+            let shape = (self.shape.columns, self.shape.lines);
+            let Some(fresh) = self.lines_box.ready(&target, &t, shape) else {
+                self.done = true;
+                return;
+            };
+            if fresh {
+                let lines: Vec<(String, Tone)> = self.lines.iter().cloned().zip(look::notice_tones(&self.lines)).collect();
+                self.lines_box.paint(&t, &lines, shape);
+            }
+            let top = t.px(48.0);
+            self.lines_box.copy(&target, |(w, _)| (width.saturating_sub(w) / 2, top));
+            return;
+        }
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
@@ -666,6 +1096,8 @@ pub(super) struct Advisor {
     /// from when it is first drawn, whether it is asked for.
     first: bool,
     first_since: Option<Instant>,
+    /// Its box in the new look.
+    lines_box: LinesBox,
 }
 
 impl Advisor {
@@ -685,6 +1117,7 @@ impl Advisor {
             failed: false,
             first: first_start_of_build(),
             first_since: None,
+            lines_box: LinesBox::new(),
         }
     }
 
@@ -764,6 +1197,20 @@ impl Advisor {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
+        if !overlay::classic() {
+            let target = Target { host, list: &list.list, back, size: (width, height), format };
+            let t = overlay::type_for(height);
+            let shape = (ADVISOR.columns, ADVISOR.lines);
+            let Some(fresh) = self.lines_box.ready(&target, &t, shape) else { return };
+            if std::mem::take(&mut self.changed) || fresh {
+                let lines = self.shown_lines();
+                let lines: Vec<(String, Tone)> = lines.iter().cloned().zip(look::advisor_tones(&lines, ADVICE_LINES)).collect();
+                self.lines_box.paint(&t, &lines, shape);
+            }
+            let top = t.px(MARGIN);
+            self.lines_box.copy(&target, |(w, _)| (width.saturating_sub(w) / 2, top));
+            return;
+        }
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
@@ -771,18 +1218,28 @@ impl Advisor {
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
+        let lines = self.changed.then(|| self.shown_lines());
         let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            let mut lines = self.lines.clone();
-            lines.resize(ADVICE_LINES, String::new());
-            if self.first && !advisor_shown().load(Ordering::Relaxed) {
-                lines.extend(FIRST_START.map(str::to_owned));
-            }
-            lines.resize(ADVISOR.lines as usize, String::new());
+        if let Some(lines) = lines {
+            self.changed = false;
             buffers.write(&lines);
         }
         let (w, _) = size(ADVISOR, scale);
         buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+    }
+}
+
+impl Advisor {
+    /// The box's lines: the advice, and on the first start of a build not asked for, the
+    /// first start's word under it.
+    fn shown_lines(&self) -> Vec<String> {
+        let mut lines = self.lines.clone();
+        lines.resize(ADVICE_LINES, String::new());
+        if self.first && !advisor_shown().load(Ordering::Relaxed) {
+            lines.extend(FIRST_START.map(str::to_owned));
+        }
+        lines.resize(ADVISOR.lines as usize, String::new());
+        lines
     }
 }
 
@@ -811,21 +1268,83 @@ mod tests {
         }
     }
 
-    /// The frame generation line fits the box and says what is shown.
-    #[test]
-    fn generated_frames_are_told() {
-        assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
-        assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+    /// The panel as it was painted before the new look (the code of `painted` and `lit` at
+    /// that commit, kept here word for word): the classic style must give these bytes.
+    fn painted_before(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+        fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
+            let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
+                return false;
+            };
+            if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
+                return false;
+            }
+            let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+                return false;
+            };
+            (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+        }
+        let (width, height) = size(shape, scale);
+        let bytes = colours[0].len();
+        let mut out = vec![0; pitch * height as usize];
+        for y in 0..height / scale {
+            let top = pitch * (y * scale) as usize;
+            for x in 0..width / scale {
+                let colour = colours[usize::from(lit(lines, shape, x, y))];
+                for i in 0..scale {
+                    let at = top + (x * scale + i) as usize * bytes;
+                    out[at..at + bytes].copy_from_slice(colour);
+                }
+            }
+            for i in 1..scale as usize {
+                out.copy_within(top..top + pitch, top + i * pitch);
+            }
+        }
+        out
     }
 
-    /// The upscaling line names DLSS's mode and preset, and fits the box.
+    /// The classic style (`VICTORY_OVERLAY_STYLE=classic`) paints the panel, the advisor and the
+    /// notice byte for byte as before the new look: the same ten lines from the same reading,
+    /// in every format and at every scale.
     #[test]
-    fn the_upscaler_is_told() {
-        assert_eq!(upscaler(Some(("quality", Some('K')))), "DLSS QUALITY  PRESET K");
-        assert_eq!(upscaler(Some(("ultra performance", None))), "DLSS ULTRA PERFORMANCE");
-        assert_eq!(upscaler(None), "DLSS OFF  THE TITLE UPSCALES");
-        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= COLUMNS as usize);
+    fn the_classic_style_paints_as_before() {
+        let r = classic::Reading {
+            fps: 1e3 / 41.3,
+            ms: 41.3,
+            worst: 131.0,
+            console: "SERIES X",
+            build: "v2026.11.28.03-290",
+            dlss: Some(("balanced", [1707, 960], [2560, 1440], Some('K'))),
+            output: (2560, 1440),
+            shown_per_frame: 1,
+            rays: true,
+            queued_ms: 40.9,
+            waits_ms: 18.2,
+            draws: 6120.0,
+            dropped: 3.0,
+            ram: 12.8,
+            budget: 11.2,
+            vram: 10.9,
+            shared: 1.3,
+        };
+        let lines = classic::lines(&r);
+        assert_eq!(lines[0], "FPS 24.2  FRAME 41.3 MS  LONGEST 131");
+        let advice = advice(&Sample { fps: 24.2, ms: 41.3, wait_ms: 18.2, budget: 11.2, vram: 10.9, rays: true, ..Sample::default() });
+        for (lines, shape) in [(lines, PANEL), (advice, ADVISOR)] {
+            for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+                let colours = colours(format).unwrap();
+                for scale in 1..=4 {
+                    let pitch = (size(shape, scale).0 * colours[0].len() as u32).next_multiple_of(256) as usize;
+                    assert!(painted(&lines, shape, scale, colours, pitch) == painted_before(&lines, shape, scale, colours, pitch), "{format:?} {scale}");
+                }
+            }
+        }
+        // The two looks paint in the same formats.
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB] {
+            assert_eq!(colours(format).is_some(), pixel_format(format).is_some(), "{format:?}");
+            if let (Some(c), Some(p)) = (colours(format), pixel_format(format)) {
+                assert_eq!(c[0].len(), p.bytes());
+            }
+        }
     }
 
     #[test]

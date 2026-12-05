@@ -34,6 +34,18 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+## Free third-party material
+
+Material that is not from any game, under a free licence that allows it here, with that licence
+in the tree beside it. It is not our work and the repository's licence does not cover it; each
+file says so in its header.
+
+* `crates/victory-gpu/src/host/overlay/outlines.rs`: the overlay's letters, the outlines of
+  printable ASCII and five marks in two weights of JetBrains Mono 2.304 (SIL Open Font License
+  1.1, `OFL.txt` beside it), written as Rust source by `scripts/typeface_outlines.py` from the
+  font files a Linux system packages (`fonts-jetbrains-mono`). About 52 KB of decimal numbers:
+  no font file is stored.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

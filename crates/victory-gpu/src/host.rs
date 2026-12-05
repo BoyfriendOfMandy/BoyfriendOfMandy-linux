@@ -7154,6 +7154,7 @@ pub(crate) mod indirects;
 mod font;
 mod lazy;
 mod menu;
+mod overlay;
 mod panel;
 pub(crate) mod place;
 mod send;
@@ -13558,7 +13559,7 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 /// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
-/// line at the top of the picture (`menu.rs`).
+/// line at the top of the picture (`menu.rs`), or in the new look the compact box (`panel.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Logs how even the frames since the last line were: the median, the 95th
