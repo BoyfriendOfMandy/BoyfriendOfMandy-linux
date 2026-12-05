@@ -887,6 +887,8 @@ def ranked(p, role=None, module_name=None):
     return sorted(rows, key=lambda r: (-r.ns, r.module.name, r.entry if r.entry is not None else -1))
 
 
+# perf's software events that sample a thread's time on a processor, whether the core is halted or not.
+WALL_EVENTS = ("task-clock", "cpu-clock")
 BUSIEST = 10  # threads in the summary's busiest-threads table, unless --busiest says another number
 BUSIEST_MAX = 100
 LAYER_GROUPS = 20  # rows of the layer by module
@@ -1019,9 +1021,15 @@ def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, n
       " its hottest offset are approximate")
     if counts.get("malformed"):
         w("note        %d lines of perf's text were no sample" % counts["malformed"])
-    if any(e is None or "cycles" not in e for e in events):
+    if events and all(e in WALL_EVENTS for e in events):
+        w("note        perf sampled %s: a thread's time on a processor, halted or not, so a wait in mwaitx or hlt"
+          " counts in the code that waits; each thread's total is exact" % "/".join(sorted(events)))
+    elif any(e is None or "cycles" not in e for e in events):
         w("note        perf sampled another event than cycles (no hardware counter, as in a VM): the periods are its"
           " own units; each thread's total is still exact")
+    else:
+        w("note        cycles count only while a core runs: a thread halted in mwaitx or hlt gives no sample, though"
+          " its total counts that time, so its split leans to what it does between waits (--event task-clock)")
     for note in notes:
         w("note        " + note)
     return "\n".join(out) + "\n"
