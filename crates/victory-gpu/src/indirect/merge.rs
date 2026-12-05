@@ -42,8 +42,6 @@
 //! executions could have joined the one before them, and what kept the
 //! others apart.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`).
@@ -221,23 +219,26 @@ impl Held {
     }
 }
 
-/// Of indirect executions run, by [`Verdict`], then those joined.
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Of indirect executions run, by [`Verdict`], then those joined: added by
+/// every translating thread at each execution, so striped by thread
+/// (`crate::stripes`).
+static COUNTS: crate::stripes::Striped<12> = crate::stripes::Striped::new();
 const JOINED: usize = 11;
 
 /// An execution ran with `verdict`; `joined` if it was recorded with the
 /// run before it.
 pub(crate) fn count(verdict: Verdict, joined: bool) {
-    COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
+    COUNTS.add(verdict as usize, 1);
     if joined {
-        COUNTS[JOINED].fetch_add(1, Ordering::Relaxed);
+        COUNTS.add(JOINED, 1);
     }
 }
 
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
+    let taken = COUNTS.take();
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
-        std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        std::array::from_fn::<f64, 12, _>(|i| taken[i] as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
     if all == 0.0 {
         return;

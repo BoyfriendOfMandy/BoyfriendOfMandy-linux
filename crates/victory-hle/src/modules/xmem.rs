@@ -1954,17 +1954,43 @@ fn busy_after(was: bool, spent: std::time::Duration, window: std::time::Duration
     spent * if was { 20 } else { 4 } > window
 }
 
+/// When [`BUSY`]'s window ends, in nanoseconds from [`busy_epoch`] (0: not
+/// known yet). Every mapping call ends in [`Busy`]'s drop, hundreds a frame
+/// while views change: until this time has come it adds its time and takes
+/// no lock (independent audit, section 5 item 16).
+static WINDOW_DUE: AtomicU64 = AtomicU64::new(0);
+
+/// The instant [`WINDOW_DUE`] counts from.
+fn busy_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// Whether a call ending `at` (from [`busy_epoch`]) may close the window
+/// due at `due`: the lock is taken only then.
+fn window_may_end(at: u64, due: u64) -> bool {
+    due == 0 || at >= due
+}
+
 impl Drop for Busy {
     fn drop(&mut self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
         let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
+        let at = now.saturating_duration_since(busy_epoch()).as_nanos() as u64;
+        if !window_may_end(at, WINDOW_DUE.load(Ordering::Relaxed)) {
+            return;
+        }
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
-        let window = now - *began.get_or_insert(self.0);
+        let start = *began.get_or_insert(self.0);
+        let window = now - start;
         if window < WINDOW {
+            let due = (start + WINDOW).saturating_duration_since(busy_epoch()).as_nanos() as u64;
+            WINDOW_DUE.store(due.max(1), Ordering::Relaxed);
             return;
         }
         *began = Some(now);
+        WINDOW_DUE.store((at + WINDOW.as_nanos() as u64).max(1), Ordering::Relaxed);
         BUSY.1.store(0, Ordering::Relaxed);
         let was = BUSY.2.load(Ordering::Relaxed);
         let is = busy_after(was, std::time::Duration::from_nanos(all), window);
@@ -4342,6 +4368,14 @@ pub(crate) mod tests {
         assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
         // A window without a call, then one short one.
         assert!(!busy_after(true, ms(5), ms(4000)));
+    }
+
+    /// A mapping call takes the window's lock only once the window may have ended, or before the first.
+    #[test]
+    fn the_busy_window_takes_its_lock_only_when_it_may_end() {
+        assert!(window_may_end(5, 0), "no window yet");
+        assert!(!window_may_end(5, 10), "inside the window: no lock");
+        assert!(window_may_end(10, 10) && window_may_end(11, 10));
     }
 
     #[test]
