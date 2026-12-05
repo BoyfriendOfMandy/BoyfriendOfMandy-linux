@@ -215,6 +215,14 @@ pub fn run(
     // The reverse-engineering harness's file header names the build by the first 16 bytes of this hash.
     #[cfg(feature = "diagnostics")]
     let re_build: [u8; 16] = prepared.original_hash.as_bytes()[..16].try_into().expect("16 of 32 bytes");
+    // Our own build: a run's report compares its commit with the checkout's, whose launcher table set the
+    // switches (play.sh reads it from the source), and says which kind of build the numbers were taken on.
+    println!(
+        "layer          {} (commit {}, {} build)",
+        victory_hle::LAYER_BUILD,
+        victory_hle::LAYER_COMMIT,
+        if victory_hle::LAYER_DIAGNOSTICS { "diagnostics" } else { "release" }
+    );
     let build = victory_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),

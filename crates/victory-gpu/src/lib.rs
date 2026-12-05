@@ -72,6 +72,13 @@ mod heap_marks;
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
+/// The build's name: `VICTORY_BUILD_NAME`, the release tag with the commits since, or the commit (`build.rs`).
+pub const BUILD: &str = env!("VICTORY_BUILD");
+/// The commit this layer was built from (eight hex digits), or `unknown` outside a checkout.
+pub const COMMIT: &str = env!("VICTORY_COMMIT");
+/// Whether this is the diagnostics build: its counters and timers cost frame time, so a run says which it was.
+pub const DIAGNOSTICS: bool = cfg!(feature = "diagnostics");
+
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.

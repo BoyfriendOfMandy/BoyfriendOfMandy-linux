@@ -24,6 +24,8 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// The layer's build name, commit and kind, for the launcher's start-up line.
+pub use victory_gpu::{BUILD as LAYER_BUILD, COMMIT as LAYER_COMMIT, DIAGNOSTICS as LAYER_DIAGNOSTICS};
 /// The title's acceleration-structure builder, watched for sizes answered
 /// at its call (`VICTORY_BVH_SIZE_ANSWER`).
 #[cfg(windows)]
