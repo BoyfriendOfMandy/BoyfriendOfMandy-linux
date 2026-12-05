@@ -1015,6 +1015,7 @@ class Playtest(unittest.TestCase):
                            "VICTORY_ASK_INDEX=1", "VICTORY_SCAN_BUFFER=1", "VICTORY_RELAY_WALK=1",
                            "VICTORY_FENCE_WAITERS=1"],
             "auditcounts": ["VICTORY_EVENT_CHECK=1", "VICTORY_ASK_GROUP=check"],
+            "rootreach": ["VICTORY_ROOT_REACH=1"],
         }
         for name, switches in fixes.items():
             self.assertEqual(runs[name], switches, name)
