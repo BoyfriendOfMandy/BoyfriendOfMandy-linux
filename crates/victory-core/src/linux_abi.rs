@@ -250,6 +250,13 @@ fn parts(block: usize, start: usize, end: usize) -> u16 {
     (((1u32 << (b - a)) - 1) << a) as u16
 }
 
+/// Whether a page the kernel says `is` of was written: written, or not there
+/// with no protection kept (dropped after a write). A page that is protected
+/// and not there (`PAGE_IS_SWAPPED` without `PAGE_IS_WRITTEN`) is clean.
+fn page_was_written(is: u64) -> bool {
+    is & PAGE_IS_WRITTEN != 0 || is & (PAGE_IS_PRESENT | PAGE_IS_SWAPPED) == 0
+}
+
 /// Which pages a scan names.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Named {
@@ -477,7 +484,7 @@ impl Tracker {
             written.resize(run.len(), 0);
             // (Protected and not there is clean: the protection is kept for a page that is dropped.)
             let scanned = self.scan(first, last, false, Named::WrittenOrAway, |start, end, is| {
-                if is & PAGE_IS_WRITTEN != 0 || is & (PAGE_IS_PRESENT | PAGE_IS_SWAPPED) == 0 {
+                if page_was_written(is) {
                     for block in (start.max(first) / BLOCK * BLOCK..end.min(last)).step_by(BLOCK) {
                         written[(block - first) / BLOCK] |= parts(block, start, end);
                     }
@@ -524,7 +531,13 @@ impl Tracker {
         books.addresses_of(first, last, &mut blocks);
         for run in blocks.chunk_by(|a, b| a + BLOCK == *b) {
             found.clear();
-            if let Err(error) = self.scan(run[0], run[run.len() - 1] + BLOCK, true, self.named, |start, end, _| found.push((start, end))) {
+            // (`WrittenOrAway` names pages that are protected and not there too: clean.)
+            let scanned = self.scan(run[0], run[run.len() - 1] + BLOCK, true, self.named, |start, end, is| {
+                if page_was_written(is) {
+                    found.push((start, end));
+                }
+            });
+            if let Err(error) = scanned {
                 self.fail("PAGEMAP_SCAN", error);
                 return None;
             }
@@ -747,6 +760,21 @@ mod tests {
         // A range that begins and ends inside blocks is its blocks.
         write(at + 3 * PAGE);
         assert_eq!(rig.written(at + PAGE, 1), [(0, 1 << 3)]);
+    }
+
+    /// A kernel that forgets "written" when it drops a page (`exact` false):
+    /// a page that is protected and not there, as a page of a file nothing
+    /// touched yet is, is clean; it is not told at every asking.
+    #[test]
+    fn pages_protected_and_not_there_are_not_told_again() {
+        let mut rig = Rig::new(1);
+        rig.tracker.named = Named::WrittenOrAway;
+        let at = rig.show(0, 0, 0, 2);
+        assert_eq!(rig.written(at, 2), [(0, WHOLE), (1, WHOLE)], "new there");
+        assert_eq!(rig.written(at, 2), [], "pages never written are not told");
+        write(at + BLOCK + 3 * PAGE);
+        assert_eq!(rig.written(at, 2), [(1, 1 << 3)]);
+        assert_eq!(rig.written(at, 2), [], "asked and cleared");
     }
 
     #[test]
@@ -980,7 +1008,12 @@ mod tests {
         blocks.dedup();
         for run in blocks.chunk_by(|a, b| a + BLOCK == *b) {
             let mut found: Vec<(usize, usize)> = Vec::new();
-            if let Err(error) = tracker.scan(run[0], run[run.len() - 1] + BLOCK, true, tracker.named, |start, end, _| found.push((start, end))) {
+            let scanned = tracker.scan(run[0], run[run.len() - 1] + BLOCK, true, tracker.named, |start, end, is| {
+                if page_was_written(is) {
+                    found.push((start, end));
+                }
+            });
+            if let Err(error) = scanned {
                 tracker.fail("PAGEMAP_SCAN", error);
                 return None;
             }
@@ -1076,7 +1109,7 @@ mod tests {
             let mut written = 0;
             // (Protected and not there is clean: the protection is kept for a page that is dropped.)
             let scanned = tracker.scan(block, block + BLOCK, false, Named::WrittenOrAway, |start, end, is| {
-                if is & PAGE_IS_WRITTEN != 0 || is & (PAGE_IS_PRESENT | PAGE_IS_SWAPPED) == 0 {
+                if page_was_written(is) {
                     written |= parts(block, start, end);
                 }
             });
