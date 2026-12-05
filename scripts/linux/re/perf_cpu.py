@@ -887,7 +887,8 @@ def ranked(p, role=None, module_name=None):
     return sorted(rows, key=lambda r: (-r.ns, r.module.name, r.entry if r.entry is not None else -1))
 
 
-BUSIEST = 10  # threads in the summary's busiest-threads table
+BUSIEST = 10  # threads in the summary's busiest-threads table, unless --busiest says another number
+BUSIEST_MAX = 100
 LAYER_GROUPS = 20  # rows of the layer by module
 # The busiest threads' columns: these roles, Wine's Unix side with Wine, and every other role as other.
 THREAD_COLUMNS = ("title", "layer", "kernel", "vkd3d-proton", "driver", "wine", "other")
@@ -905,9 +906,10 @@ def busiest_threads(p, count=BUSIEST):
     return sorted(p.threads.items(), key=lambda kv: (-kv[1].ns, kv[0]))[:count]
 
 
-def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, name_note, layer_groups=None):
+def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, name_note, layer_groups=None,
+                 busiest=BUSIEST):
     """The summary, short enough to paste into a chat: no path, no thread name, the title only as "title".
-    layer_groups: layer_by_module's, None without names."""
+    layer_groups: layer_by_module's, None without names. busiest: the rows of the busiest-threads table."""
     out = []
     w = out.append
     w("processor profile (perf_cpu.sh)")
@@ -944,10 +946,10 @@ def summary_text(p, unit, span_s, frames_at, hz, counts, events, notes, names, n
     for (group, role), ns in sorted(p.cells.items(), key=lambda kv: (-kv[1], kv[0]))[:12]:
         w("%-38s %9.2f %5.1f%%" % ("%s x %s" % (group, role), unit.ms(ns), _pct(ns, p.total)))
     w("")
-    w("busiest threads, top %d: ms %s, split by role; busy: of the span's wall time" % (BUSIEST, unit.words))
+    w("busiest threads, top %d: ms %s, split by role; busy: of the span's wall time" % (busiest, unit.words))
     w(("%-8s %-20s %8s %6s %6s" + " %7s" * len(THREAD_COLUMNS))
       % (("tid", "group", "ms", "busy", "spin") + tuple(c.split("-")[0] for c in THREAD_COLUMNS)))
-    for tid, thread in busiest_threads(p):
+    for tid, thread in busiest_threads(p, busiest):
         columns = {}
         for role, ns in thread.roles.items():
             _add(columns, column_of(role), ns)
@@ -1081,8 +1083,10 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
-def analyse(lines, start, end, maps_texts, out_prefix, top=40, hz=None):
-    """The whole analysis, written beside out_prefix; returns the summary text."""
+def analyse(lines, start, end, maps_texts, out_prefix, top=40, hz=None, busiest=BUSIEST):
+    """The whole analysis, written beside out_prefix; returns the summary text. busiest: the rows of the
+    busiest-threads table (more than the default shows the threads behind our own, e.g. the title's other
+    workers)."""
     by_thread, events, counts = read_samples(lines)
     if not counts["samples"]:
         raise ValueError("no sample in perf's text: perf recorded nothing of the process")
@@ -1116,7 +1120,7 @@ def analyse(lines, start, end, maps_texts, out_prefix, top=40, hz=None):
                 names[r.entry] = found[rva]
         groups = layer_by_module(p, found) if found else None
         text = summary_text(p, unit, span_s, (start[1], end[1]), hz, counts, events, notes, names, name_note,
-                            groups)
+                            groups, busiest)
         _write(out_prefix + ".txt", text)
         _write(out_prefix + ".functions.tsv", functions_tsv(p, unit, names))
         offsets = offsets_text(p, unit, top)
@@ -1145,6 +1149,7 @@ def main(argv=None):
     a.add_argument("--maps", action="append", required=True)
     a.add_argument("--out-prefix", required=True)
     a.add_argument("--top", type=int, default=40)
+    a.add_argument("--busiest", type=int, default=BUSIEST)
     a.add_argument("--hz")
     a.add_argument("--perf", help="perf's text (default: standard input)")
     args = parser.parse_args(argv)
@@ -1179,6 +1184,9 @@ def main(argv=None):
         print("ERROR: --top takes 1 to %d (the decompile pass takes at most %d functions)" % (TOP_MAX, TOP_MAX),
               file=sys.stderr)
         return 2
+    if not 1 <= args.busiest <= BUSIEST_MAX:
+        print("ERROR: --busiest takes 1 to %d" % BUSIEST_MAX, file=sys.stderr)
+        return 2
     if inside_checkout(os.path.dirname(os.path.abspath(args.out_prefix))):
         print("ERROR: %s is inside the checkout (a .victory-root above it)" % args.out_prefix, file=sys.stderr)
         return 1
@@ -1190,9 +1198,9 @@ def main(argv=None):
                 maps.append(f.read())
         if args.perf:
             with open(args.perf, encoding="utf-8", errors="replace") as f:
-                text, _ = analyse(f, start, end, maps, args.out_prefix, args.top, args.hz)
+                text, _ = analyse(f, start, end, maps, args.out_prefix, args.top, args.hz, args.busiest)
         else:
-            text, _ = analyse(sys.stdin, start, end, maps, args.out_prefix, args.top, args.hz)
+            text, _ = analyse(sys.stdin, start, end, maps, args.out_prefix, args.top, args.hz, args.busiest)
     except (OSError, ValueError) as e:
         print("ERROR: %s" % e, file=sys.stderr)
         return 1
