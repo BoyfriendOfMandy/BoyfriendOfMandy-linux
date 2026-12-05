@@ -953,6 +953,16 @@ class Playtest(unittest.TestCase):
             self.assertIn(f'"{key}"', sources, key)
             self.assertNotIn(key, linux, "off unless a run asks for it")
             self.assertNotIn(key, defaults, "not in the launcher's settings")
+        # The title told as soon as the flights ahead of its signal landed (row 17): off in the code and play.sh,
+        # a run of its own and an in-run A/B.
+        self.assertEqual(runs["relayeach"], ["VICTORY_RELAY_EACH=1"])
+        self.assertEqual(runs["abrelayeach"], ["VICTORY_AB=10,VICTORY_RELAY_EACH"])
+        for name in ("relayeach", "abrelayeach"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        self.assertIn('"VICTORY_RELAY_EACH"', sources)
+        self.assertNotIn("VICTORY_RELAY_EACH", linux, "off unless a run asks for it")
+        self.assertNotIn("VICTORY_RELAY_EACH", defaults, "not in the launcher's settings")
         self.assertIn('asked_for!("VICTORY_PAGES_BESIDE")', sources)
         with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
             table = [line.rstrip("\n").split("|") for line in f]
