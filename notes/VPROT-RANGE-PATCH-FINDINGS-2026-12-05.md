@@ -14,6 +14,7 @@ In-game upper bound for the saving: 88 queries/frame = 9.8 ms (earlier log); a l
 - Stock intro-only run: clean (only the usual missing assets from slow loading).
 - Patched intro-only run, second attempt: clean, fps slightly higher in cutscenes.
 - Logs of stock vs patched: same WARN kinds and counts (~250), 0 ERROR, no distinguishing line.
+A later run on the STOCK runner (an A/B run, same exe) also showed the colour chaos / datamoshing in the intro and load, so the corruption is not specific to the patched runner.
 So the corruption was seen once on the patched runner and not seen in the next patched run. Not attributable to the patch from this data (n=1 bad, 1 good, 1 stock good). The 3+3 gameplay comparison was not run.
 
 ## Code review
