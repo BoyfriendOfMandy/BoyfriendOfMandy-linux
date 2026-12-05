@@ -1,3 +1,15 @@
+# The adoption rule, amended by the owner (2026-12-05)
+
+Identical base runs swing about 9 % in one session, so "beats base and base2" cannot see an effect of a few percent.
+For small effects the deciding test is now one of:
+- **the in-run A/B** (`VICTORY_AB`): faster in at least three quarters of at least 20 cycles;
+- **a profile metric** (for example `views_read` ms, or "stood for lists being translated"), measured against a base
+  profile taken in the same sitting and quoted with draws a frame. Per-frame processor time moves with draws, so a
+  profile from another day is not a base.
+
+Either way, fps against base and base2 must not be worse, and the picture must be fine. Large effects are judged as
+before.
+
 # The owner's decisions, and what the measurements since session O say (2026-12-05)
 
 Decisions (they bind the plans below and every later one):
