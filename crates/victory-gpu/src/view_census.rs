@@ -521,12 +521,16 @@ mod tests {
     fn waits_are_told_by_holder_and_waiter() {
         static C: Census = Census::new();
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        /// Set once the waiter has found the lock held: the holder keeps it until then, so the test does not
+        /// depend on when the waiter's thread is run.
+        static FOUND_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         /// As `crate::watch`'s `guards` takes its lock.
         fn take(c: &Census) -> std::sync::MutexGuard<'static, ()> {
             let held = match LOCK.try_lock() {
                 Ok(held) => held,
                 Err(_) => {
                     let (holder, began) = (c.holder.0.load(Ordering::Relaxed), std::time::Instant::now());
+                    FOUND_HELD.store(true, Ordering::Release);
                     let held = LOCK.lock().unwrap();
                     c.waited(holder, began.elapsed().as_nanos() as u64);
                     held
@@ -541,6 +545,10 @@ mod tests {
                 IN_CHANGE.set(true);
                 let _held = take(&C);
                 holding.send(()).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !FOUND_HELD.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
                 busy(20_000);
                 IN_CHANGE.set(false);
             });

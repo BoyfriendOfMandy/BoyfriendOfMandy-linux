@@ -5964,16 +5964,21 @@ mod tests {
         use crate::view_census::{Doing, doing, waits_so_far};
         let before = waits_so_far(Doing::Told, Doing::Asking);
         let (holding, held) = std::sync::mpsc::channel();
+        // (The holder keeps the lock until the waiter is about to ask for it, and a while longer, so the test does
+        // not depend on when the waiter's thread is run.)
+        let (asking, about_to_ask) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(move || {
                 let _told = doing(Doing::Told);
                 let _g = guards();
                 holding.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                let _ = about_to_ask.recv_timeout(std::time::Duration::from_secs(30));
+                std::thread::sleep(std::time::Duration::from_millis(200));
             });
             held.recv().unwrap();
-            s.spawn(|| {
+            s.spawn(move || {
                 let _asking = doing(Doing::Asking);
+                asking.send(()).unwrap();
                 drop(guards());
             });
         });
