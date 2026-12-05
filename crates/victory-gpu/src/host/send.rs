@@ -110,10 +110,31 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// Whether it lies in card memory the CPU maps ([`on_card`]), counted in
+    /// [`ON_CARD`].
+    on_card: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.on_card {
+            ON_CARD.fetch_sub(self.size, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Bytes alive of the memory sends come from that lies in card memory the
+/// CPU maps ([`on_card`]): in submissions in the air, and kept for later
+/// ones ([`kept`]).
+static ON_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`ON_CARD`], for the frame log (`super::mapped_card_bytes`).
+pub(super) fn mapped_bytes() -> u64 {
+    ON_CARD.load(Ordering::Relaxed)
+}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
@@ -156,6 +177,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let on_card = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => {
@@ -164,10 +186,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     };
     name(&buffer, || "bytes a submission sends up".into());
+    if on_card {
+        ON_CARD.fetch_add(size, Ordering::Relaxed);
+    }
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        on_card,
     })
 }
 

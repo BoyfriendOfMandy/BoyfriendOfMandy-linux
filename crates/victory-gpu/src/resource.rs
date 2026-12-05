@@ -2598,11 +2598,7 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(20_000)
     });
-    // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1]
-        .load(Relaxed)
-        .saturating_sub(KINDS[1].load(Relaxed))
-        .saturating_add(crate::alias_rt::allocated_bytes());
+    let targets = targets_bytes();
     // The most the targets have held this run: what the room is sized by
     // (`targets_kept_from_peak`), unless the switch above set it flat.
     static PEAK: AtomicU64 = AtomicU64::new(0);
@@ -2620,6 +2616,21 @@ pub(crate) fn targets_room_kept() -> u64 {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
     targets_kept_from_peak(most, targets, peak)
+}
+
+/// The bytes of the card's memory the render targets hold now: every host
+/// texture's bytes less those of the copies the title fills (targets, depth
+/// and unordered access textures, and the other host textures the host
+/// itself writes), and the pages the short-lived targets share
+/// (`crate::alias_rt`). What [`targets_room_kept`] keeps room for, and the
+/// frame log's `vram_targets_held_mb`.
+#[cfg(windows)]
+pub(crate) fn targets_bytes() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    HOST_TEXTURES[1]
+        .load(Relaxed)
+        .saturating_sub(KINDS[1].load(Relaxed))
+        .saturating_add(crate::alias_rt::allocated_bytes())
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2682,8 +2693,9 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
-/// use, the free part of the texture blocks, what is kept for card copies
-/// of title buffers and for render targets, and the line. `None` without
+/// use, the free part of the texture blocks, the room still kept free for
+/// card copies of title buffers and for render targets not made yet (not
+/// what those hold: [`vram_held`]), and the line. `None` without
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
@@ -2712,12 +2724,57 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
 }
 
 /// The frame log's four VRAM columns of [`room_terms`]' eight, in their
-/// order: the free part of the texture blocks (`vram_blocks_free_mb`), what is
-/// kept for card copies of title buffers (`vram_card_copies_mb`) and for
-/// render targets (`vram_targets_mb`), and the textures' bytes
-/// (`vram_textures_mb`). Zeros without the terms.
+/// order: the free part of the texture blocks (`vram_blocks_free_mb`), the
+/// room still kept free for card copies of title buffers not made yet
+/// (`vram_card_copies_mb`) and for render targets not made yet
+/// (`vram_targets_mb`), and the textures' bytes (`vram_textures_mb`). The
+/// middle two are reserves, not sizes: what those copies and targets hold
+/// is in [`framelog_vram_held`]'s columns. Zeros without the terms.
 pub(crate) fn framelog_vram_terms(terms: Option<[u64; 8]>) -> [u64; 4] {
     terms.map_or([0; 4], |t| [t[2], t[3], t[4], t[7]])
+}
+
+/// What our layer holds of the card's memory beside the textures, for the
+/// frame log, in its column order (bytes, but for the count):
+///
+/// - the render targets ([`targets_bytes`]; `vram_targets_held_mb`);
+/// - the card sides of copies of title memory in the card's own memory, with
+///   the hashes of their pieces, and how many such copies there are
+///   (`crate::shadow::card_copies`; `vram_card_copies_held_mb`,
+///   `card_copies_n`);
+/// - the buffers in card memory the CPU maps through a resizable BAR
+///   (`crate::host::mapped_card_bytes`; `vram_bar_windows_mb`);
+/// - the texture blocks, free or not (`crate::pool::texture_blocks`;
+///   `vram_blocks_total_mb`).
+///
+/// Each is a load of a counter or two: no lock.
+#[cfg(windows)]
+pub(crate) fn vram_held() -> [u64; 5] {
+    let (copies, copies_bytes) = crate::shadow::card_copies();
+    [targets_bytes(), copies_bytes, copies, crate::host::mapped_card_bytes(), crate::pool::texture_blocks()]
+}
+
+/// The frame log's five columns of what our layer holds of the card's
+/// memory, after every other column: `held` ([`vram_held`]) in MB, but for
+/// `card_copies_n`, a count. Zeros without [`room_terms`]' terms (no numbers
+/// from the system, or `VICTORY_TEXTURE_BUDGET_MB`), as in the four VRAM
+/// columns before them.
+///
+/// With those four they account for what the layer holds. The texture
+/// blocks (`vram_blocks_total_mb`) hold their free part
+/// (`vram_blocks_free_mb`) and most of the textures (`vram_textures_mb`:
+/// the copies the title fills lie in them, but for the biggest), so the
+/// blocks' total and the textures are not to be added. What is left of the
+/// card's use (`vram_used_mb`) after the blocks' free part, the textures,
+/// the targets, the card copies and the BAR buffers is what vkd3d-proton
+/// and the driver hold, with the layer's smaller buffers (indirect
+/// arguments, buffers made ahead, the upload queue's) and the pieces given
+/// back to the blocks in the last 2.5 s.
+pub(crate) fn framelog_vram_held(terms: Option<[u64; 8]>, held: impl FnOnce() -> [u64; 5]) -> [u64; 5] {
+    terms.map_or([0; 5], |_| {
+        let [targets, copies_bytes, copies, bar, blocks] = held();
+        [targets >> 20, copies_bytes >> 20, copies, bar >> 20, blocks >> 20]
+    })
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -7170,7 +7227,7 @@ float4 lit() : SV_Target { return 1.0; }
 
 #[cfg(test)]
 mod framelog_vram_tests {
-    use super::framelog_vram_terms;
+    use super::{framelog_vram_held, framelog_vram_terms};
 
     /// The frame log's VRAM columns take the right four of the room's eight
     /// terms (PR #23): blocks free, card copies, targets, textures.
@@ -7180,6 +7237,18 @@ mod framelog_vram_tests {
         let terms = [16_000, 9_000, 700, 1_200, 2_048, 11_520, 11_000, 6_000];
         assert_eq!(framelog_vram_terms(Some(terms)), [700, 1_200, 2_048, 6_000]);
         assert_eq!(framelog_vram_terms(None), [0; 4]);
+    }
+
+    /// The five sizes after them go in MB but for the count of card copies,
+    /// in their order, and are zeros when the four are: the sizes are not
+    /// even asked for then.
+    #[test]
+    fn the_framelogs_held_columns_are_in_mb_but_the_count() {
+        let terms = [16_000, 9_000, 700, 1_200, 2_048, 11_520, 11_000, 6_000];
+        // targets, card copies' bytes, card copies, BAR buffers, texture blocks
+        let held = [3_100 << 20, (950 << 20) + 12_345, 97, 6_144 << 20, 4_096 << 20];
+        assert_eq!(framelog_vram_held(Some(terms), || held), [3_100, 950, 97, 6_144, 4_096]);
+        assert_eq!(framelog_vram_held(None, || unreachable!("not asked without the terms")), [0; 5]);
     }
 }
 

@@ -233,11 +233,29 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    /// Where the bytes of its blocks are counted for readers without its
+    /// lock, if anywhere (the texture blocks': [`TEXTURE_BLOCKS`]).
+    total: Option<&'static AtomicU64>,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, making_ahead: 0 }
+        Pool::counted(most, None)
+    }
+
+    /// [`Pool::new`], its blocks' bytes counted in `total` as they are made
+    /// and let go.
+    const fn counted(most: usize, total: Option<&'static AtomicU64>) -> Pool<B> {
+        Pool {
+            blocks: Vec::new(),
+            free_bytes: 0,
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            making_ahead: 0,
+            total,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -368,6 +386,9 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
         self.free_bytes += BLOCK;
+        if let Some(total) = self.total {
+            total.fetch_add(BLOCK, Ordering::Relaxed);
+        }
         i
     }
 
@@ -404,6 +425,9 @@ impl<B: Clone> Pool<B> {
                     if spare > most {
                         *block = None;
                         self.free_bytes -= BLOCK;
+                        if let Some(total) = self.total {
+                            total.fetch_sub(BLOCK, Ordering::Relaxed);
+                        }
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
                     }
@@ -463,7 +487,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::counted(SPARE_KEPT, Some(&TEXTURE_BLOCKS)));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
@@ -551,6 +575,17 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes
+}
+
+/// Bytes of the texture blocks there are, free, taken or resting (64 MiB
+/// each, empty ones kept and made ahead too): what they hold of the card's
+/// memory. Kept beside [`TEXTURES`] as its blocks are made and let go.
+static TEXTURE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// [`TEXTURE_BLOCKS`], without [`TEXTURES`]' lock: for the frame log
+/// (`vram_blocks_total_mb`), of which [`texture_room`] is the free part.
+pub(crate) fn texture_blocks() -> u64 {
+    TEXTURE_BLOCKS.load(Ordering::Relaxed)
 }
 
 /// The widest free range of the texture blocks now: a texture no wider is
