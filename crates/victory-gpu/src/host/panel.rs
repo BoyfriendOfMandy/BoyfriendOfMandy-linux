@@ -359,8 +359,10 @@ pub(super) struct Target<'a> {
     pub(super) format: DXGI_FORMAT,
 }
 
-/// Upload buffers of a box whose graph is painted up to ten times a second: one is written at most
-/// once a frame and a tenth of a second, so the card read it six frames or more ago.
+/// Upload buffers of the compact box, painted ten times a second: one is written at most once a
+/// frame and a tenth of a second, so the card read it six frames or more ago. (The detailed
+/// layout, written at most seven times a second and some MB at 2160 lines, takes the old boxes'
+/// [`UPLOADS`], as the menu does: written at most once a frame, read four frames or more ago.)
 const GRAPH_UPLOADS: usize = 6;
 
 /// A box of the new look (`overlay`) in buffers of the card: upload buffers written in turn and
@@ -829,7 +831,7 @@ impl Panel {
         if plate.as_ref().is_none_or(|p| (p.format, p.room) != (target.format, room)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(plate.take());
-            *plate = Plate::new(target.host, target.format, room, GRAPH_UPLOADS);
+            *plate = Plate::new(target.host, target.format, room, if compact { GRAPH_UPLOADS } else { UPLOADS });
             look.failed = plate.is_none();
             *canvas = None;
         }
