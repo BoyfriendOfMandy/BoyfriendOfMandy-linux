@@ -1129,6 +1129,8 @@ fn ask_ahead_in(journal: &RwLock<Journal>, ranges: &[(usize, usize)]) {
     let runs = runs_of(&pieces, ahead_gap());
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    #[cfg(feature = "diagnostics")]
+    let census = crate::event_check::began();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
         ask_run(&pieces[i..k], &mut asked, &mut written);
@@ -1136,6 +1138,10 @@ fn ask_ahead_in(journal: &RwLock<Journal>, ranges: &[(usize, usize)]) {
     note_hot(&written);
     #[cfg(feature = "diagnostics")]
     crate::re_mem::writes_found_ahead(&written);
+    #[cfg(feature = "diagnostics")]
+    if let Some(begin) = census {
+        census_asked(begin, &asked, &written, false);
+    }
     let mut j = write_journal(journal);
     j.ahead_asked = next_asking();
     j.ahead.set(asked);
@@ -1471,6 +1477,10 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     // (Those held, and no others: a range's bits found since are no reason
     // to ask about a range not held.)
+    #[cfg(feature = "diagnostics")]
+    let census = crate::event_check::began();
+    #[cfg(feature = "diagnostics")]
+    let mut answered = Vec::new();
     let mut written = Vec::new();
     for (first, last) in alone {
         if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
@@ -1479,11 +1489,17 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         {
             written.extend(pages);
             ahead.push((first, last));
+            #[cfg(feature = "diagnostics")]
+            answered.push((first, last));
         }
     }
     note_hot(&written);
     #[cfg(feature = "diagnostics")]
     crate::re_mem::writes_found_ahead(&written);
+    #[cfg(feature = "diagnostics")]
+    if let Some(begin) = census {
+        census_asked(begin, &answered, &written, false);
+    }
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -1559,6 +1575,37 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
         return Vec::new();
     }
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
+}
+
+/// The same bytes as `[at, at + len)` at the other addresses the title shows
+/// their pages at ([`elsewhere`]), as `(address, bytes)`: for the event
+/// census (`crate::event_check`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn other_views(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let mut out = Vec::new();
+    for (block, others) in elsewhere(at, len) {
+        let (from, to) = (at.max(block), end.min(block + BLOCK));
+        if from < to {
+            out.extend(others.into_iter().map(|other| (other + (from - block), to - from)));
+        }
+    }
+    out
+}
+
+/// The event census (`crate::event_check`): the asking that took the stamp
+/// `begin` asked the pages `ranges` and found `pages` written. `guarded`: the
+/// guards answered; the blocks they found written and left writable (resting,
+/// left alone, not settled, not there) are told as written at the next
+/// asking whatever happens to them, and are told to the census as such.
+#[cfg(feature = "diagnostics")]
+fn census_asked(begin: u64, ranges: &[(usize, usize)], pages: &[(usize, u16)], guarded: bool) {
+    let open: Vec<usize> = if guarded {
+        pages.iter().map(|&(block, _)| block).filter(|&block| !PROTECTED.any(block, block + 1)).collect()
+    } else {
+        Vec::new()
+    };
+    crate::event_check::asked(begin, ranges, pages, &open);
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -1648,6 +1695,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // asking it, and the host's scan is asked all the same
     // ([`keep_refusals`]).
     let unwatched = !guarded && light() && keep_refusals() && PROTECTED.any(first, last);
+    #[cfg(feature = "diagnostics")]
+    let census = crate::event_check::began();
     let pages = match if refused {
         None
     } else if unwatched {
@@ -1680,6 +1729,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     };
     #[cfg(feature = "diagnostics")]
     crate::re_mem::writes_found(first, last, &pages, guards_asked);
+    #[cfg(feature = "diagnostics")]
+    if let Some(begin) = census {
+        census_asked(begin, &[(first, last)], &pages, guards_asked);
+    }
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
@@ -2669,6 +2722,9 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     for view in shown.iter().filter(|&&view| view != 0) {
         PUBLISHED.clear(view / BLOCK);
     }
+    // (The title's bytes: no event source, but what the guards will tell.)
+    #[cfg(feature = "diagnostics")]
+    crate::event_check::title_stored(block);
     Beside::Done
 }
 
@@ -2686,6 +2742,11 @@ pub(crate) fn opened_for_writing(at: usize) {
     let mut g = guards();
     if open(&mut g, at, at + 1) != 0 {
         g.opened(at / BLOCK);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        drop(g);
+        crate::event_check::title_stored(at / BLOCK);
     }
 }
 
@@ -2804,6 +2865,8 @@ fn reserved_like_a_placeholder(block: usize) -> bool {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     refusals_given(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::event_check::told(at, len, crate::event_check::Writer::Remap);
     if len == 0 || !known_holes() {
         return;
     }
@@ -3376,6 +3439,11 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
         crate::descriptor::host::remapped(other, BLOCK);
     }
+    // (Its bytes are there: they were put in before this was called.)
+    #[cfg(feature = "diagnostics")]
+    for &(at, len) in spans {
+        crate::event_check::told(at, len, crate::event_check::Writer::Landing);
+    }
     (noted, before)
 }
 
@@ -3669,6 +3737,8 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     }
     let blocks = merged(pieces);
     let _held = Askings::hold_or_all(blocks.clone());
+    #[cfg(feature = "diagnostics")]
+    let census = crate::event_check::began();
     let mut written = Vec::new();
     let mut g = guards_timed();
     for &(first, last) in &blocks {
@@ -3677,6 +3747,11 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
         written.extend(w);
     }
     drop(g);
+    #[cfg(feature = "diagnostics")]
+    if let Some(begin) = census {
+        let pages: Vec<(usize, u16)> = written.iter().map(|&block| (block, WHOLE)).collect();
+        census_asked(begin, &blocks, &pages, true);
+    }
     if !written.is_empty() {
         let mut j = journal_mut();
         let now = next_asking();
@@ -4056,8 +4131,15 @@ pub fn writing(at: usize, len: usize) {
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
-/// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+/// is dropped ([`kernel_writing`]): the blocks `[first, last)`.
+pub struct KernelWrite {
+    first: usize,
+    last: usize,
+    /// The bytes, told to the event census (`crate::event_check`) when the
+    /// write is done.
+    #[cfg(feature = "diagnostics")]
+    bytes: (usize, usize),
+}
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -4091,16 +4173,24 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite {
+        first,
+        last: if len == 0 { first } else { last },
+        #[cfg(feature = "diagnostics")]
+        bytes: (at, len),
+    }
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
-        if self.0 == self.1 {
+        // The bytes are there.
+        #[cfg(feature = "diagnostics")]
+        crate::event_check::told(self.bytes.0, self.bytes.1, crate::event_check::Writer::FileRead);
+        if self.first == self.last {
             return;
         }
         let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
+        if let Some(i) = g.kernel.iter().position(|&r| r == (self.first, self.last)) {
             g.kernel.swap_remove(i);
         }
     }
@@ -4290,6 +4380,13 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&mut g, &blocks);
+    #[cfg(feature = "diagnostics")]
+    {
+        drop(g);
+        for block in blocks {
+            crate::event_check::told(block * BLOCK, BLOCK, crate::event_check::Writer::Remap);
+        }
+    }
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -4302,6 +4399,8 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let told = others.clone();
     let mut g = guards();
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
@@ -4315,6 +4414,15 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         if CHANGING.get().0 {
             CHANGING.set((true, true));
             g.changing.push((other / BLOCK, other / BLOCK + 1));
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::event_check::{Writer, told as tell};
+        drop(g);
+        tell(at, len, Writer::Remap);
+        for other in told {
+            tell(other, BLOCK, Writer::Remap);
         }
     }
 }
@@ -4534,6 +4642,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    #[cfg(feature = "diagnostics")]
+    crate::event_check::told(at, len, crate::event_check::Writer::Remap);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4558,6 +4668,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        drop(g);
+        crate::event_check::told(at, len, crate::event_check::Writer::Remap);
     }
 }
 
@@ -4597,6 +4712,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
+    #[cfg(feature = "diagnostics")]
+    {
+        drop(g);
+        crate::event_check::told(at, (end * BLOCK).saturating_sub(at), crate::event_check::Writer::Remap);
+    }
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
@@ -4761,6 +4881,11 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     }
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
+    #[cfg(feature = "diagnostics")]
+    {
+        drop(g);
+        crate::event_check::told(at, len, crate::event_check::Writer::MadeReal);
+    }
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -4830,6 +4955,12 @@ pub(crate) fn install() {
         let block = at / BLOCK;
         if ours.is_none() && gpu_only_checked(at, 1) {
             gpu_only_check_write(0, at, r.ExceptionAddress as usize);
+        }
+        // The title's own store on a guarded block, for the event census
+        // (`crate::event_check`; one load without it).
+        #[cfg(feature = "diagnostics")]
+        if ours.is_none() && crate::event_check::on() && PROTECTED.any(block, block + 1) {
+            crate::event_check::title_stored(block);
         }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)

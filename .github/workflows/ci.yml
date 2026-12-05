@@ -79,11 +79,12 @@ jobs:
       # crate do not build its diagnostics code. With them the hooks of the
       # reverse-engineering harness (docs/reverse-engineering.md), which are
       # diagnostics code too: memory, the read watch, frame structure, check
-      # mode, the replay's prune planner, and the flush census at a refresh.
+      # mode, the replay's prune planner, the flush census at a refresh, and
+      # the event census (VICTORY_EVENT_CHECK) at a refresh.
       - name: Tests, the diagnostics allocator on either heap, and the harness's hooks
         # (A block: "heap:: " in a plain YAML value would read as a key.)
         run: |
-          cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted re_mem:: re_read:: re_frame:: re_check:: replay::prune flush::
+          cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted re_mem:: re_read:: re_frame:: re_check:: replay::prune flush:: event_check::
       # The frame recorder and replayer on the runner's adapter, ending with
       # the harness's replay proof (replay::prune::check): the scene played
       # without the barriers found redundant makes what the scene makes.

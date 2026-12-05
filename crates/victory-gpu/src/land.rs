@@ -675,6 +675,13 @@ unsafe fn piece_at(
             }
         }
     });
+    // Put in at the title's own address: the bytes are there, told to the
+    // event census (one load without it). Through a view of ours they are
+    // told with the notes (`crate::watch::landed_beside`).
+    #[cfg(feature = "diagnostics")]
+    if beside.is_none() {
+        crate::event_check::told(title, end, crate::event_check::Writer::Landing);
+    }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the

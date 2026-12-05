@@ -4,8 +4,9 @@
 //! `VICTORY_RE=<dir>` and `VICTORY_RE_MEM=1`, in diagnostics builds only.
 //!
 //! The flush census's check mode (`crate::flush`, `VICTORY_FLUSH_CHECK=1` with the title's flush hooked) turns
-//! the hooks on by itself, with or without `VICTORY_RE`: it names areas by the address map kept here. Without a
-//! recorder the records made are dropped where they are put (`victory_re::put`).
+//! the hooks on by itself, with or without `VICTORY_RE`: it names areas by the address map kept here. So does the
+//! event census (`crate::event_check`, `VICTORY_EVENT_CHECK`). Without a recorder the records made are dropped
+//! where they are put (`victory_re::put`).
 //!
 //! Every hook asks [`on`] first, inline: with `VICTORY_RE` unset that is one relaxed load and a branch at the
 //! hooked site; what a hook does when it records is out of line ([`cold`]). Hooks whose arguments cost anything
@@ -65,7 +66,7 @@ pub fn on() -> bool {
     if tests::capturing() {
         return true;
     }
-    victory_re::recording() && mem_switch() || crate::flush::tracks_areas()
+    victory_re::recording() && mem_switch() || crate::flush::tracks_areas() || crate::event_check::tracks_areas()
 }
 
 /// Whether the run records at all (the Frame records go with any recorder).
@@ -1689,6 +1690,22 @@ pub(crate) fn keyed(from: u64, to: u64) -> Option<Vec<(u64, u64, Option<u64>)>> 
     }))
 }
 
+/// [`keyed`] for the event census (`crate::event_check`): the key only where the chunk is a texture the layer
+/// made for a view the title placed ([`layer_made`]), unless `all`.
+pub(crate) fn census_areas(from: u64, to: u64, all: bool) -> Option<Vec<(u64, u64, Option<u64>)>> {
+    if !on() {
+        return None;
+    }
+    Some(cold(|| {
+        with_state(|s| {
+            s.pieces(from, to)
+                .into_iter()
+                .map(|(a, b, id)| (a, b, s.chunks.get(&id).filter(|c| all || c.ours).map(|c| c.key.0)))
+                .collect()
+        })
+    }))
+}
+
 /// `Shadow::update(address, len)` of `copy` begins (`mapped`: the copy is card memory the CPU maps).
 #[inline]
 pub(crate) fn refresh_asked(copy: &Shadow, mapped: bool, address: usize, len: usize) {
@@ -2102,7 +2119,7 @@ fn harness_frame(now: u64, draws: u32, submissions: u16) -> u32 {
 pub(crate) fn presented() {
     // (With the flush census's check mode the map is kept without a recorder: its frames end too, so that
     // what a frame gathers is let go.)
-    if !recording() && !crate::flush::tracks_areas() {
+    if !recording() && !crate::flush::tracks_areas() && !crate::event_check::tracks_areas() {
         return;
     }
     cold(|| {
