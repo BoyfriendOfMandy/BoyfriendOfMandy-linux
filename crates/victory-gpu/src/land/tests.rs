@@ -509,3 +509,109 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+/// Beside other work: every number once, and every call over by the time the
+/// function handed to `beside` returns, and by the time the pool's call
+/// returns when `beside` does not call it.
+#[test]
+fn beside_other_work_every_number_is_called_once_first() {
+    for threads in [1usize, 2, 4, 7] {
+        let pool = Pool::new("victory-under", threads);
+        for count in 0..60usize {
+            let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+            let call = |i: usize| {
+                if i.is_multiple_of(7) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                calls[i].fetch_add(1, Ordering::Relaxed);
+            };
+            let whole = || calls.iter().all(|c| c.load(Ordering::Relaxed) == 1);
+            let (when_joined, again) = pool.each_beside(count, &call, |join| {
+                join();
+                let when_joined = whole();
+                join();
+                (when_joined, whole())
+            });
+            assert!(when_joined && again, "{threads} threads, {count} numbers");
+            assert!(whole());
+            let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+            let value = pool.each_beside(
+                count,
+                &|i| {
+                    calls[i].fetch_add(1, Ordering::Relaxed);
+                },
+                |_| count * 3,
+            );
+            assert_eq!(value, count * 3);
+            assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{threads} threads, {count} numbers");
+            // The pool goes on as before.
+            let n = AtomicUsize::new(0);
+            pool.each(count, &|i| {
+                n.fetch_add(i, Ordering::Relaxed);
+            });
+            assert_eq!(n.load(Ordering::Relaxed), count * count.saturating_sub(1) / 2);
+        }
+    }
+}
+
+/// The helpers are at it while `beside` runs: the calls wait for `beside` to
+/// have begun (they could not end if it ran after them), and `beside` for a
+/// call to have begun.
+#[test]
+fn beside_other_work_the_helpers_begin_at_once() {
+    let pool = Pool::new("victory-under", 4);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let wait_for = |flag: &AtomicBool| {
+        while !flag.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the helpers and beside did not overlap");
+            std::thread::yield_now();
+        }
+    };
+    let (began, beside_began) = (AtomicBool::new(false), AtomicBool::new(false));
+    let done = AtomicUsize::new(0);
+    pool.each_beside(
+        3,
+        &|_| {
+            began.store(true, Ordering::SeqCst);
+            wait_for(&beside_began);
+            done.fetch_add(1, Ordering::SeqCst);
+        },
+        |join| {
+            beside_began.store(true, Ordering::SeqCst);
+            wait_for(&began);
+            join();
+            assert_eq!(done.load(Ordering::SeqCst), 3);
+        },
+    );
+}
+
+/// A panic beside, or in a call, reaches the caller once every call is over;
+/// the pool goes on.
+#[test]
+fn beside_other_work_a_panic_waits_for_the_calls() {
+    let pool = Pool::new("victory-under", 3);
+    let n = AtomicUsize::new(0);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.each_beside(
+            12,
+            &|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                n.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| panic!("(expected)"),
+        )
+    }));
+    assert!(ran.is_err());
+    assert_eq!(n.load(Ordering::SeqCst), 12);
+    for bad in 0..8usize {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.each_beside(8, &|i| assert_ne!(i, bad, "(expected)"), |join| join())
+        }));
+        assert!(ran.is_err());
+    }
+    let n = AtomicUsize::new(0);
+    pool.each(20, &|i| {
+        n.fetch_add(i, Ordering::Relaxed);
+    });
+    assert_eq!(n.load(Ordering::Relaxed), 190);
+}
