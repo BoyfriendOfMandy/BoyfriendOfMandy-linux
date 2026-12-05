@@ -43,14 +43,12 @@ pub(crate) const MOST: u32 = 1024;
 /// run. A block the heap has no room for is not asked for again in that
 /// recording (one search that fails, at most): its tables are asked for
 /// one by one, as without the switch.
+///
+/// Read once, its place among `VICTORY_AB`'s switches too (asked once a
+/// table: `crate::asked_for`, as `VICTORY_KEPT_APART` beside it).
 #[cfg(windows)]
 pub(crate) fn slot_blocks() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SLOT_BLOCKS") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SLOT_BLOCKS"))
+    crate::asked_for!("VICTORY_SLOT_BLOCKS")
 }
 
 /// Whether any recording has taken a block since the start: until one has,
