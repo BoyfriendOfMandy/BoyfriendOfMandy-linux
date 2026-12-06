@@ -275,6 +275,21 @@ switches on as it finds them.
   | `VICTORY_THIN_THREADS` | `16` |
 
   A level not built yet is read as the one below it, and the log says so once.
+- The card's parts:
+  - `VICTORY_INDIRECT_MERGE=2` also joins indirect executions that differ only
+    in root constants (each record carries its own, through a command
+    signature made once per root signature) and executions with a count
+    buffer whose records are clamped in a batch's slots. Where the host
+    refuses such a signature, those executions stay apart as `1` keeps them
+    (said once in the log).
+  - `VICTORY_CLAMP_ONCE=2` leaves a batch of clamped arguments open past a
+    dispatch whose binding declared all it writes, clamps again only what it
+    wrote, and opens the next batch at the title's wait after the pass that
+    wrote an argument buffer.
+  - `VICTORY_BARRIER_ELIDE=1` leaves out the wait for every shader write
+    between two dispatches whose declared ranges do not meet. It is kept when
+    they meet, when either's ranges are not all known, and next to a program
+    `VICTORY_PAIRED_FOR` leaves out.
 - Under `new` the plan also sets the older switches its parts need:
   `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
   ask for a part on its own and one of these is missing, the part stays off and
