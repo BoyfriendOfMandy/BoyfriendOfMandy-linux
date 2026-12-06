@@ -1024,6 +1024,8 @@ fn line(c: &[u64; COUNTS], now: Now, used: u64, budget: u64, breaches: u64) -> S
 /// The title presented: a line every [`LINE_PRESENTS`] presents while the
 /// arena is open (the allocator's, then the pieces').
 pub(crate) fn presented() {
+    // (The build plan's readback objects, part A4: their line every 300 presents while there are any.)
+    crate::copyback::presented();
     if !open_now() || !(PRESENTS.fetch_add(1, Relaxed) + 1).is_multiple_of(LINE_PRESENTS) {
         return;
     }

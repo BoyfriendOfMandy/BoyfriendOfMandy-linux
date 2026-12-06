@@ -619,8 +619,17 @@ pub fn run(
     // VICTORY_LARP=1, or the A/B turning VICTORY_FINALS or VICTORY_BUFOBJ; off without them): the title's buffer
     // creation, lock, unlock, releases and ring makers detoured where the build's bytes match, each run as it was and
     // what it says handed to the layer. The log says hooked, or why not.
+    // (The build plan's copy-back, part A4: its readback objects are the finals group's buffers, told through that
+    // group's handlers, so the group is placed for it when none of its own parts wants it.)
     #[cfg(windows)]
-    if execute && victory_loader::finals::wanted() {
+    let copyback = victory_loader::copyback::wanted();
+    #[cfg(windows)]
+    let mut finals_placed = false;
+    #[cfg(windows)]
+    if execute
+        && (victory_loader::finals::wanted()
+            || victory_loader::copyback::needs_finals(copyback, victory_loader::finals::wanted()))
+    {
         use victory_hle::finals as layer;
         let size = image.info().size_of_image as usize;
         let sinks = victory_loader::finals::Sinks {
@@ -645,6 +654,7 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         if unsafe { victory_loader::finals::install(image.base(), size, sinks, elsewhere) }.is_ok() {
             layer::hooked();
+            finals_placed = true;
         }
     }
     // The build plan of 2026-12-06 places three more groups here, in this order, each whole or not at all, each only
@@ -663,6 +673,13 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_hle::tables_front::install(image.base(), size) };
+    }
+    // The copy-backs (VICTORY_COPYBACK, part A4): their readback objects need no hook of their own (the finals
+    // group's creation, lock and release tell them, placed above for them if need be); the texture half's hooks are
+    // not ported, so its group is not placed. The log says which.
+    #[cfg(windows)]
+    if execute && copyback {
+        victory_hle::copyback_front::installed(finals_placed);
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

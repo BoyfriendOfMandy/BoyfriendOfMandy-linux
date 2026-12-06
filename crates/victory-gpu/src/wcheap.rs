@@ -419,6 +419,19 @@ fn registering_with(start: usize, len: usize, s: Switches) {
     if c.registered.is_some() {
         return;
     }
+    // (Build plan part A4: a readback object is the card's from here on, copied back at the title's read locks,
+    // `crate::copyback`; one load without the part.)
+    let readback = crate::copyback::is_readback(
+        c.allocates,
+        bufobj::gpu_write_bind(class_bind(&c)),
+        c.mem_flags,
+        in_wc_heap(start, len) || in_coherent(start, len),
+    );
+    if crate::copyback::registering(start, len, readback) {
+        c.registered = Some((start, len, true));
+        CREATING.with(|cell| cell.set(Some(c)));
+        return;
+    }
     let candidate = s.taken
         && c.allocates
         && len > 0
@@ -535,6 +548,7 @@ fn create_ended(ok: bool) {
             add(TAKEN_BYTES + ring, len as u64);
         } else {
             finals::untake(start, Ended::Failed);
+            crate::copyback::released(start);
             add(FAILED, 1);
         }
     }
@@ -615,6 +629,10 @@ fn locked_with(lock: Lock, s: Switches) {
         return;
     }
     if lock.mode == 1 {
+        // (Build plan part A4: a readback object's bytes are copied back first, `crate::copyback`.)
+        if lock.resource.is_some_and(|r| crate::copyback::read_locked(r.memory, r.len)) {
+            return;
+        }
         // A read lock on a buffer the GPU owns: the title reads GPU output that title memory does not hold.
         if let Some(resource) = lock.resource
             && resource.len > 0
@@ -675,6 +693,12 @@ pub unsafe fn unlocking(lock: usize) {
 fn unlocking_with(lock: Lock, s: Switches) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
+    }
+    // (Build plan part A4: a processor write into a readback object under its read lock goes up, `crate::copyback`.)
+    if lock.mode == 1
+        && let Some(r) = lock.resource
+    {
+        crate::copyback::read_unlocking(r.memory, r.len);
     }
     // A buffer object of the class: the whole object is final again once no write lock on it is open, whether this
     // lock's opening was seen or not.
@@ -752,8 +776,9 @@ fn released(memory: usize, cpu_kind: u8) {
     if memory == 0 {
         return;
     }
-    // A buffer object (either heap): its entry goes.
+    // A buffer object (either heap): its entry goes; a readback object (either heap, build plan part A4) too.
     bufobj::released(memory);
+    crate::copyback::released(memory);
     if cpu_kind > 1 {
         return;
     }
@@ -964,6 +989,8 @@ mod tests {
     /// taken with the class off (negative controls).
     #[test]
     fn a_buffer_the_gpu_writes_is_taken_from_its_creation_to_its_release() {
+        // (The build plan's copy-back off: a readback ring is not taken; with it on, `readback_objects_...` below.)
+        crate::copyback::on_in_test(Some(false));
         let base = 0x7b10_0000_0000usize;
         heap(base, 64 << 20);
         let s = Switches { wcheap: true, objects: true, taken: true };
@@ -1012,6 +1039,39 @@ mod tests {
         assert!(finals::in_taken(member, 1));
         create_ended(false);
         assert!(!finals::in_taken(member, 1), "the failed creation's take given back");
+        crate::copyback::on_in_test(None);
+    }
+
+    /// Build plan part A4 (`VICTORY_COPYBACK`): a readback ring's member, in either heap, is the card's from its
+    /// creation (taken whatever `VICTORY_TAKEN_RINGS` says) and goes at its release; its read lock is the copy-back's
+    /// (nothing written yet: nothing to copy).
+    #[test]
+    fn readback_objects_are_the_cards_with_the_copy_back_on() {
+        crate::copyback::on_in_test(Some(true));
+        let base = 0x7b18_0000_0000usize;
+        heap(base, 64 << 20);
+        let coherent = 0x7b1c_0000_0000usize;
+        reserved(coherent, 16 << 20, 0x2000_3000, 0x183, 0x2_2004);
+        let s = Switches { wcheap: false, objects: false, taken: false };
+        for (at, mem_flags) in [(base + 0x10_0000, 2 << 3), (coherent + 0x1000, 2 << 3 | 2)] {
+            creation(0x88, mem_flags, false);
+            registering_with(at, 0x1000, s);
+            created(resource(at, 0x1000, 0x88, mem_flags), s);
+            create_ended(true);
+            assert!(finals::taken_exact(at, 0x1000), "{at:#x}: the card's");
+            assert!(crate::copyback::read_locked(at, 0x1000), "{at:#x}: the read lock is the copy-back's");
+            locked_with(lock(at, 0x1000, 1, resource(at, 0x1000, 0x88, mem_flags)), s);
+            released(at, (mem_flags & 3) as u8);
+            assert!(!finals::in_taken(at, 1), "{at:#x}: given back at its release");
+            assert!(!crate::copyback::read_locked(at, 0x1000), "{at:#x}: no object any more");
+        }
+        // Negative control: a buffer without the readback mark is not one.
+        let at = base + 0x20_0000;
+        creation(0x88, 0x8, false);
+        registering_with(at, 0x1000, s);
+        create_ended(true);
+        assert!(!finals::in_taken(at, 1));
+        crate::copyback::on_in_test(None);
     }
 
     /// A buffer the CPU writes and the GPU reads, in the write-combined heap or a coherent one, is a buffer object

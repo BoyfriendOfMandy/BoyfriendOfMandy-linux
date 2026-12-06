@@ -474,10 +474,40 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// A copy of what the card wrote into a readback object or texture, by where it is recorded (build plan part A4).
+/// Read by the relay's short path (part C2, stage S), which tells a flight straight from its host fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum ReadbackCopy {
+    /// Recorded in the writer's own submission, behind its lists (`crate::texback`'s copies of textures shaders
+    /// write): finished when that submission's host fence is.
+    Behind,
+    /// Made at the title's read lock, a submission of its own on the layer's copy queue (`crate::copyback`): the read
+    /// lock waits on that queue's fence, and the writer's flight is finished without it.
+    AtReadLock,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ReadbackCopy {
+    /// Whether the copy is finished once the writer's submission's host fence is reached: what lets a flight be told
+    /// straight from its host fence (part C2) without waiting for a copy made at a read lock.
+    pub(crate) fn finished_at_writers_fence(self) -> bool {
+        self == ReadbackCopy::Behind
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Build plan part A4: a copy recorded in the writer's submission is finished at its host fence; a copy-back at a
+    /// read lock is not (it waits on the copy queue's own fence).
+    #[test]
+    fn only_a_copy_behind_the_writer_is_finished_at_its_fence() {
+        assert!(ReadbackCopy::Behind.finished_at_writers_fence());
+        assert!(!ReadbackCopy::AtReadLock.finished_at_writers_fence());
+    }
 
     /// Only writes that reach into a live fence's value tell the title;
     /// a released fence's address is no fence's any more.
