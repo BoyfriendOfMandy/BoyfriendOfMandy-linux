@@ -263,6 +263,11 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
     note_gpu_protection(at as usize, size, asked, true);
+    // The write-combined and coherent heaps, by the arguments the title asked with (the larp port's final copy
+    // classes; nothing while the loader placed no hook of theirs).
+    if !at.is_null() {
+        victory_gpu::wcheap::title_reserved(at as usize, size, asked_kind, flags, asked);
+    }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)

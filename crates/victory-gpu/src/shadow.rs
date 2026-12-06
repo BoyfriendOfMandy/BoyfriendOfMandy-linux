@@ -246,6 +246,14 @@ pub(crate) struct Shadow {
     /// title, and what shaders write is not snapshotted, compared, fetched
     /// or put back (as for a copy in place).
     gpu_only: bool,
+    // ---- larp port: final copy classes (`crate::finals`; nothing while no range was ever final) ----
+    /// What the copy holds of final ranges, and at which generation.
+    held: crate::finals::Held,
+    /// Of a buffer the GPU owns (`crate::wcheap`, `VICTORY_TAKEN_RINGS`; exactly its resource's range): the copy is
+    /// all there is of its bytes. Title memory goes up to it once per generation of its range (its creation, each
+    /// write lock's close) and nothing else does; what shaders write is not snapshotted, compared, fetched or put
+    /// back (as for `gpu_only`).
+    taken: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4912,7 +4920,8 @@ impl Shadow {
     /// Whether the copy is of title memory only the GPU uses
     /// (`crate::watch::gpu_only`, as it was when the copy was made).
     pub(crate) fn gpu_only(&self) -> bool {
-        self.gpu_only
+        // (larp port: nor of a taken buffer, whose copy is all there is of it.)
+        self.gpu_only || self.taken
     }
 
     /// The bytes of the host buffer.
@@ -4953,6 +4962,8 @@ impl Shadow {
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
+        // (larp port: a taken buffer's copy asks nothing of the write watch.)
+        let taken = crate::finals::taken_exact(start as usize, len as usize);
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
@@ -4967,7 +4978,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default(), memo: memo_for(len) }),
-            watched: AtomicU8::new(0),
+            watched: AtomicU8::new(if taken { NOT_WATCHED } else { 0 }),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
@@ -4989,6 +5000,8 @@ impl Shadow {
             mapped: false,
             place: None,
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
+            held: Default::default(),
+            taken,
         }
     }
 
@@ -5009,13 +5022,16 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (larp port: buffer objects there leave their class, `crate::bufobj`; one load while there is none.)
+        crate::bufobj::shader_writes(address as usize, len.min(self.left(address)) as usize);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching. Only the
-        // GPU's memory (`gpu_only`): nothing of it goes back either.
-        if self.place.is_some() || self.gpu_only {
+        // GPU's memory (`gpu_only`, or a taken buffer's, larp port): nothing of
+        // it goes back either.
+        if self.place.is_some() || self.gpu_only || self.taken {
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -5102,7 +5118,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() || self.gpu_only {
+        if self.place.is_some() || self.gpu_only || self.taken {
             return;
         }
         let range = (address, address + len);
@@ -5222,7 +5238,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() || self.gpu_only {
+        if self.place.is_some() || self.gpu_only || self.taken {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5443,7 +5459,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() || self.gpu_only {
+        if self.place.is_some() || self.gpu_only || self.taken {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -5854,6 +5870,22 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // larp port (`crate::finals`): final ranges there are taken once per generation and never asked about, the
+        // rest as below; a taken buffer's copy takes its range and nothing else. Nothing while no range was ever
+        // final (one relaxed load).
+        if crate::finals::any()
+            && let Some(bytes) = crate::finals::update(
+                &self.held,
+                self.taken,
+                from,
+                to,
+                &busy,
+                |a, b| self.copy(a, b),
+                |a, b| self.update_free(a, b),
+            )
+        {
+            return bytes;
+        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -5885,6 +5917,13 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
+        }
+        // larp port (`crate::finals`): final ranges the copy holds at their generation are as they were, nothing
+        // asked; the parts outside them are asked as below. Nothing while no range was ever final.
+        if crate::finals::any()
+            && let Some(same) = crate::finals::nothing_new(&self.held, self.taken, from, to, |a, b| self.nothing_new(a, b - a))
+        {
+            return same;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
@@ -6428,7 +6467,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() || self.gpu_only {
+        if from >= to || self.place.is_some() || self.gpu_only || self.taken {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -7351,6 +7390,9 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    // (larp port: inside the title's own creation, a buffer the GPU owns is taken here, before any copy of it is
+    // made, `crate::wcheap`; one load while the loader's hooks are not placed.)
+    crate::wcheap::registering(start as usize, len as usize);
     buffers().insert(
         (start, resource),
         Entry {
@@ -7769,6 +7811,14 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
     windows
         .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len + reach)
         .min()
+}
+
+/// Whether a registered title buffer shares a byte with `[start, start + len)` (larp port: a buffer object on
+/// borrowed memory is one only where none does, `crate::wcheap`).
+pub(crate) fn meets_registered(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len.max(1));
+    let map = buffers_read();
+    map.find(start, start + 1).is_some() || map.range((start, 0)..(end, 0)).next().is_some()
 }
 
 /// Whether `[address, address + len)` lies in one title buffer.
