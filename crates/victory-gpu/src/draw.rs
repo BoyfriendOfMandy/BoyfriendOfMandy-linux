@@ -2080,7 +2080,7 @@ fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64>
         left.min(1 << 16)
     };
     let gpu = shadow.gpu(address);
-    if srv || gpu % 256 == 0 {
+    if bound_in_place(srv, gpu) {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
@@ -2090,6 +2090,39 @@ fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64>
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+/// Whether [`root_view`] binds the copy where it is, at its host address
+/// `gpu`: a shader resource view always, and a constant buffer on 256 bytes,
+/// as the host binds one. The fed heap's constants are, since the title's
+/// constant uploads are patched to allocate on 256 bytes (`align_constants`
+/// in the loader): so their root views bind the heap's one copy in place
+/// (the build plan of 2026-12-06's part B3, in already). A constant buffer
+/// off 256 bytes is copied, to upload memory or the list's scratch.
+fn bound_in_place(srv: bool, gpu: u64) -> bool {
+    srv || gpu.is_multiple_of(256)
+}
+
+#[cfg(test)]
+mod root_view_tests {
+    use super::bound_in_place;
+
+    /// Pins today's behaviour (build plan part B3): an aligned constant buffer
+    /// binds in place, as a shader resource view does wherever it lies;
+    /// negative control: an unaligned constant buffer is copied.
+    #[test]
+    fn an_aligned_root_constant_buffer_binds_in_place_and_an_unaligned_one_is_copied() {
+        // The fed heap's copy: a card buffer on 64 KiB, so a title address keeps its offset from 256 bytes there.
+        let (card, title) = (0x2_0001_0000_u64, 0x1_4000_0000_u64);
+        let gpu = |address: u64| card + (address - title);
+        for address in [title, title + 0x100, title + 0x12_3400] {
+            assert!(bound_in_place(false, gpu(address)), "{address:#x}: aligned, in place");
+        }
+        for address in [title + 0x10, title + 0x80, title + 0x12_34f0] {
+            assert!(!bound_in_place(false, gpu(address)), "{address:#x}: unaligned, copied");
+            assert!(bound_in_place(true, gpu(address)), "{address:#x}: a shader resource view binds in place");
+        }
+    }
 }
 
 /// `VICTORY_ROOT_VIEW_MB`: the most of a root SRV bound as a root descriptor [`root_view`]
