@@ -44,7 +44,9 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
+pub(crate) mod carry;
 pub(crate) mod merge;
+pub(crate) mod writers;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -737,20 +739,44 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// The wide batched clamp's pipeline ([`batch::Table::new_wide`]): `None`
+/// (said once) if it does not compile, and batches are then opened as
+/// before.
+fn batch_wide_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, &batch::wide_source()));
+            match made {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no wide batched argument clamp: indirect executions are joined as VICTORY_INDIRECT_MERGE=1 joins them");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
-/// clamp is not available.
+/// clamp is not available. At level 2 of joining ([`merge::level`]) the
+/// batch is wide ([`batch::Table::new_wide`]) where its pass compiles.
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let c = batch_clamp()?;
+    let wide = merge::wide() && merge::level() >= 2;
+    let (c, wide) = match wide.then(batch_wide_clamp).flatten() {
+        Some(c) => (c, true),
+        None => (batch_clamp()?, false),
+    };
     let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (jobs, at) = list.scratch(if wide { batch::TABLE_WIDE } else { batch::TABLE })?;
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
@@ -774,7 +800,8 @@ pub(crate) fn open_batch(
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    let table = unsafe { if wide { batch::Table::new_wide(at, base, ids) } else { batch::Table::new(at, base, ids) } };
+    Some((table, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3573,6 +3600,274 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
+    /// A program that adds, for each of its groups, its second root
+    /// constant and the group's number to the word its first one names.
+    const ADDER_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer C : register(b0) { uint slot; uint value; };
+RWByteAddressBuffer sums : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID) {
+    uint prev;
+    sums.InterlockedAdd(slot * 4, value + g.x, prev);
+}
+"#;
+
+    /// The words the adder's executions left in `sums` (eight).
+    fn sums_of(ptr: *mut u8) -> [u32; 8] {
+        // SAFETY: a mapping of 256 bytes the list has written.
+        std::array::from_fn(|i| unsafe { ptr.cast::<u32>().add(i).read_volatile() })
+    }
+
+    /// Level 2 of joining (`merge::Verdict::Carries`, build plan D1):
+    /// executions that differ only in root constants, recorded as one whose
+    /// records carry them (`carry`), clamped by the wide pass, leave what
+    /// the same executions recorded one by one leave. The negative control:
+    /// the same executions joined without carrying them (the root constants
+    /// the last one set) leave something else.
+    #[test]
+    fn warp_executions_joined_carrying_root_constants_run_as_they_did_apart() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const DISPATCH: u32 = 2;
+        let adder = compile_cs(&warp.device, ADDER_CS).expect("the adder must compile on WARP");
+        let wide = make_from(&warp.device, &batch::wide_source()).expect("the wide batched clamp must compile on WARP");
+        let plain = one_argument(&warp.device, DISPATCH, 12);
+        let slots = one_argument(&warp.device, DISPATCH, batch::SLOT);
+        // Three dispatch records of 2, 3 and 4 groups, 12 bytes apart.
+        let args = dispatch_records(&warp, &[2, 3, 4], 12);
+        // SAFETY: a live buffer.
+        let args_gpu = unsafe { args.GetGPUVirtualAddress() };
+        let users: [carry::User; 3] = [vec![(0, vec![1, 10])], vec![(0, vec![2, 20])], vec![(0, vec![1, 30])]];
+        let layout = carry::Layout::of(DISPATCH, &users[0]).unwrap();
+        let carrying = carry::make(&warp.device, &adder.root, &layout).expect("a signature that sets root constants");
+        let (sums, sums_ptr, sums_gpu) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE_WIDE);
+        let dst = warp.default_uav(u64::from(batch::room(true)));
+        let bind = |warp: &WarpHarness, user: &carry::User| {
+            // SAFETY: an open list; the adder's root signature and pipeline.
+            unsafe {
+                warp.list.SetComputeRootSignature(&adder.root);
+                warp.list.SetPipelineState(&adder.pso);
+                warp.list.SetComputeRootUnorderedAccessView(1, sums_gpu);
+            }
+            carry::apply(&warp.list, true, user);
+        };
+        let mut seen = Vec::new();
+        for way in ["apart", "carried", "joined without carrying"] {
+            // SAFETY: mapped buffers; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(sums_ptr, 0, 256);
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+            }
+            match way {
+                "apart" => {
+                    for (i, user) in users.iter().enumerate() {
+                        bind(&warp, user);
+                        // SAFETY: an open list; the records are readable as arguments.
+                        unsafe { warp.list.ExecuteIndirect(&plain, 1, &args, 12 * i as u64, None, 0) };
+                    }
+                }
+                _ => {
+                    batch::record(&wide, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [args_gpu; 4], table_gpu);
+                    // SAFETY: the mapped table; the list has not run.
+                    let mut table = unsafe { batch::Table::new_wide(table_ptr, 0, [1, 0, 0, 0]) };
+                    // Each placed as a batch places it.
+                    for i in 0..3u64 {
+                        assert_eq!(table.place(1, 12 * i, DISPATCH), Some(i * u64::from(batch::SLOT)));
+                    }
+                    if way == "carried" {
+                        let first = carry::place(&mut table, &layout, DISPATCH, Some((&[(1, 0)], &users[0])), (1, 12), &users[1]);
+                        let base = first.flatten().expect("the run begins to carry");
+                        assert_eq!(carry::place(&mut table, &layout, DISPATCH, None, (1, 24), &users[2]), Some(None));
+                        bind(&warp, &users[2]);
+                        // SAFETY: as above.
+                        unsafe { warp.list.ExecuteIndirect(&carrying, 3, &dst, base, None, 0) };
+                    } else {
+                        bind(&warp, &users[2]);
+                        // SAFETY: as above.
+                        unsafe { warp.list.ExecuteIndirect(&slots, 3, &dst, 0, None, 0) };
+                    }
+                    // SAFETY: as above.
+                    unsafe { warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON)]) };
+                }
+            }
+            warp.submit_and_wait();
+            seen.push(sums_of(sums_ptr));
+        }
+        drop(sums);
+        // 2 groups of 10 + g and 4 of 30 + g into word 1, 3 groups of 20 + g into word 2.
+        assert_eq!(seen[0][..3], [0, (10 + 11) + (30 + 31 + 32 + 33), 20 + 21 + 22]);
+        assert_eq!(seen[1], seen[0], "carried: as apart");
+        assert_ne!(seen[2], seen[0], "joined without carrying: the last one's constants for all");
+        assert_eq!(seen[2][..3], [0, (30 + 31) + (30 + 31 + 32) + (30 + 31 + 32 + 33), 0]);
+    }
+
+    /// Level 2 of joining: executions with a count buffer clamped in slots of
+    /// a wide batch, one after the other, and run as one execution of all
+    /// their slots, leave what each run on its own leaves (clamped alone, its
+    /// count read by the execution).
+    #[test]
+    fn warp_executions_with_counts_joined_run_as_they_did_apart() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const DISPATCH: u32 = 2;
+        let adder = compile_cs(&warp.device, ADDER_CS).expect("the adder must compile on WARP");
+        let wide = make_from(&warp.device, &batch::wide_source()).expect("the wide batched clamp must compile on WARP");
+        let plain = one_argument(&warp.device, DISPATCH, 12);
+        let slots = one_argument(&warp.device, DISPATCH, batch::SLOT);
+        // Records of 1 to 8 groups; counts 3, 0 and 9 (more than there are).
+        let args = dispatch_records(&warp, &[1, 2, 3, 4, 5, 6, 7, 8], 12);
+        // SAFETY: a live buffer.
+        let args_gpu = unsafe { args.GetGPUVirtualAddress() };
+        let (counts, counts_ptr, counts_gpu) = warp.shared_buffer(64);
+        for (i, c) in [3u32, 0, 9].into_iter().enumerate() {
+            // SAFETY: inside the mapping.
+            unsafe { counts_ptr.cast::<u32>().add(i).write_volatile(c) };
+        }
+        // (first record, records, count's word)
+        let executions = [(0u64, 4u32, 0u64), (4, 2, 1), (6, 2, 2)];
+        let (_sums, sums_ptr, sums_gpu) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE_WIDE);
+        let dst = warp.default_uav(u64::from(batch::room(true)));
+        let bind = |warp: &WarpHarness| {
+            // SAFETY: an open list; the adder's root signature and pipeline.
+            unsafe {
+                warp.list.SetComputeRootSignature(&adder.root);
+                warp.list.SetPipelineState(&adder.pso);
+                warp.list.SetComputeRootUnorderedAccessView(1, sums_gpu);
+                warp.list.SetComputeRoot32BitConstants(0, 2, [0u32, 100].as_ptr().cast(), 0);
+            }
+        };
+        let mut seen = Vec::new();
+        for joined in [false, true] {
+            // SAFETY: mapped buffers; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(sums_ptr, 0, 256);
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+            }
+            if joined {
+                batch::record(&wide, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [args_gpu, counts_gpu, args_gpu, args_gpu], table_gpu);
+                // SAFETY: the mapped table; the list has not run.
+                let mut table = unsafe { batch::Table::new_wide(table_ptr, 0, [1, 2, 0, 0]) };
+                let mut next = 0;
+                for (first, records, count) in executions {
+                    let at = table.place_counted((1, 12 * first), (DISPATCH, 12, records), Some((2, 4 * count)));
+                    assert_eq!(at, Some(next), "one after the other");
+                    next += u64::from(records * batch::SLOT);
+                }
+                bind(&warp);
+                // SAFETY: an open list; the records are readable as arguments.
+                unsafe {
+                    warp.list.ExecuteIndirect(&slots, 8, &dst, 0, None, 0);
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+            } else {
+                bind(&warp);
+                for (first, records, count) in executions {
+                    // SAFETY: as above; the count buffer is readable.
+                    unsafe { warp.list.ExecuteIndirect(&plain, records, &args, 12 * first, &counts, 4 * count) };
+                }
+            }
+            warp.submit_and_wait();
+            seen.push(sums_of(sums_ptr));
+        }
+        drop(counts);
+        // Records 1, 2, 3 (count 3 of 4), none (count 0), 7 and 8 (count 9 of 2): 100 + g each.
+        let sum = |groups: u32| (0..groups).map(|g| 100 + g).sum::<u32>();
+        assert_eq!(seen[0][0], sum(1) + sum(2) + sum(3) + sum(7) + sum(8));
+        assert_eq!(seen[1], seen[0]);
+    }
+
+    /// `VICTORY_CLAMP_ONCE=2` (build plan D2): a record a dispatch wrote after
+    /// the open batch's pass is clamped again by a new batch, whose pass
+    /// comes after the write: an execution reads what the title wrote, as
+    /// one clamped on its own after the write does. The negative control:
+    /// read from the first batch, it is the value before the write.
+    #[test]
+    fn warp_a_record_written_after_its_batch_is_clamped_again() {
+        use writers::{Arg, Writers};
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const DISPATCH: u32 = 2;
+        const STORE_CS: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer args : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    args.Store(0, 5u);
+}
+"#;
+        let store = compile_cs(&warp.device, STORE_CS).expect("the store must compile on WARP");
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let sig = one_argument(&warp.device, DISPATCH, 12);
+        let (_args, args_ptr, args_gpu) = warp.shared_buffer(64);
+        let (_hits, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_tables, tables_ptr, tables_gpu) = warp.shared_buffer(2 * batch::TABLE);
+        let dst = warp.default_uav(2 * u64::from(batch::room(false)));
+        let mut seen = Vec::new();
+        for reclamp in [true, false] {
+            // SAFETY: mapped buffers; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                // A record of 3 groups.
+                for (w, word) in [3u32, 1, 1].into_iter().enumerate() {
+                    args_ptr.cast::<u32>().add(w).write_volatile(word);
+                }
+            }
+            // The first batch, and the record placed in it.
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [args_gpu; 4], tables_gpu);
+            // SAFETY: the mapped tables; the list has not run.
+            let mut first = unsafe { batch::Table::new(tables_ptr, 0, [1, 0, 0, 0]) };
+            let mut writers = Writers::default();
+            assert_eq!(first.place(1, 0, DISPATCH), Some(0));
+            writers.read(args_gpu, 12);
+            // A dispatch writes the record (its binding declared it).
+            // SAFETY: an open list; the store's root signature and pipeline.
+            unsafe {
+                warp.list.SetComputeRootSignature(&store.root);
+                warp.list.SetPipelineState(&store.pso);
+                warp.list.SetComputeRootUnorderedAccessView(0, args_gpu);
+                warp.list.Dispatch(1, 1, 1);
+            }
+            let mut wrote = crate::elide::Footprint::default();
+            wrote.write(args_gpu, 4);
+            writers.wrote(&wrote);
+            assert_eq!(writers.state(args_gpu, 12), Arg::Written);
+            let at = if reclamp {
+                let room = batch::room(false);
+                batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT), budget_gpu, [args_gpu; 4], tables_gpu + batch::TABLE);
+                // SAFETY: as above.
+                let mut second = unsafe { batch::Table::new(tables_ptr.add(batch::TABLE as usize), room, [1, 0, 0, 0]) };
+                second.place(1, 0, DISPATCH).unwrap()
+            } else {
+                0
+            };
+            // SAFETY: an open list; the worker's root signature and pipeline;
+            // the records are readable as arguments.
+            unsafe {
+                warp.list.SetComputeRootSignature(&warp.worker.root);
+                warp.list.SetPipelineState(&warp.worker.pso);
+                warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                warp.list.ExecuteIndirect(&sig, 1, &dst, at, None, 0);
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the list has run; a mapped word.
+            seen.push(unsafe { hits_ptr.cast::<u32>().read_volatile() });
+        }
+        assert_eq!(seen, [5, 3], "clamped again: what the title wrote; read from the first batch: what was there");
+    }
+
     /// What a batch's table says of records added to it: one job per
     /// record, charged for every execution that reads it, and none for what
     /// the pass cannot read.
@@ -3873,6 +4168,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             kind: 2,
             pipeline: 1,
             single: true,
+            records: 1,
+            slots: true,
             alone: false,
             clamped: false,
             epoch: 0,
@@ -3889,7 +4186,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 if r == records.start {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone() }),
+                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone(), carry: None }),
                     ));
                     drop(run);
                     list.hold_indirect();

@@ -650,6 +650,9 @@ fn batches() -> u8 {
     })
 }
 
+/// A key of [`HostList::first_use`]: the open batch's list ([`State::batched`]).
+const BATCH_USE: usize = usize::MAX - 0x78;
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -657,6 +660,11 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`VICTORY_INDIRECT_BATCH=2`).
     wrote: bool,
+    /// What was written since its pass, and read from it ([`clamp_level`] 2).
+    writers: crate::indirect::writers::Writers,
+    /// The host copy it was opened for, for a batch folded in after it
+    /// ([`State::synced_on`]).
+    source: std::sync::Arc<crate::shadow::Shadow>,
 }
 
 /// Whether a dispatch whose programs store to no buffer leaves the open
@@ -721,16 +729,26 @@ struct Batch {
 /// statistics give the dispatches that left a batch open and the indirect
 /// commands bounded (the passes), a frame.
 fn clamp_once() -> bool {
+    clamp_level() >= 1
+}
+
+/// The level of [`clamp_once`]: any value but `0` is on, as before (a value that is no number is level 1); `2`
+/// (build plan of 2026-12-06, D2; what `VICTORY_ARCH=new` asks for) also leaves the batch open past a dispatch whose
+/// binding declared all it writes, clamps again only the records written since the batch's pass, and puts the clamp
+/// after the pass that wrote an argument buffer, at the title's wait ([`crate::indirect::writers`]). With `VICTORY_AB`
+/// naming the switch (diagnostics builds): the level asked for (at least 1) in its phases on, off in the others.
+fn clamp_level() -> u8 {
+    static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let asked = || *ASKED.get_or_init(|| crate::switch::built_level("VICTORY_CLAMP_ONCE", 2, 1));
+    static MET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let met = || *MET.get_or_init(|| crate::switch::prerequisites("VICTORY_CLAMP_ONCE"));
+    // (Level 1 in phases on as before, whatever the batches: 2 only with them.)
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_CLAMP_ONCE") {
-        return on;
+        return if !on { 0 } else if met() { asked().max(1) } else { 1 };
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Any value but `0` is on, as before (a value that is no number is level 1); `2`, which `VICTORY_ARCH=new` asks
-    // for, clamps after the pass that wrote the arguments once it is built: until then it is `1`.
-    *ON.get_or_init(|| {
-        crate::switch::built_level("VICTORY_CLAMP_ONCE", 1, 1) >= 1 && crate::switch::prerequisites("VICTORY_CLAMP_ONCE")
-    })
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| if asked() >= 1 && met() { asked() } else { 0 })
 }
 
 /// Work recorded into a list that may change the records an open batch
@@ -765,6 +783,15 @@ fn batch_after(open: Option<bool>, recorded: Recorded, mode: u8) -> Option<bool>
     }
 }
 
+/// Whether a dispatch that stores to buffers (`stores`) and whose binding
+/// noted `footprint` leaves the open batch open, the ranges it wrote kept
+/// ([`crate::indirect::writers`]): at [`clamp_level`] 2 (`level`) where it
+/// declared all it writes. Else the batch goes as [`batch_after`] says, as
+/// before.
+fn left_open(level: u8, stores: bool, footprint: Option<&crate::elide::Footprint>) -> bool {
+    stores && level >= 2 && footprint.is_some_and(|f| !f.unknown)
+}
+
 /// Whether a dispatch is taken as one that stores to buffers: always
 /// without [`clamp_once`] (`once`), else if its programs can (`stores`, asked
 /// only then).
@@ -774,7 +801,27 @@ fn dispatch_stores(once: bool, stores: impl FnOnce() -> bool) -> bool {
 
 #[cfg(test)]
 mod clamp_once_tests {
-    use super::{Recorded, batch_after, dispatch_stores};
+    use super::{Recorded, batch_after, dispatch_stores, left_open};
+
+    /// Below [`super::clamp_level`] 2 a dispatch goes through [`batch_after`]
+    /// as before, whatever its binding declared; at 2 one that stores and
+    /// declared all it writes leaves the batch open, one whose writes are not
+    /// known does not.
+    #[test]
+    fn only_level_2_leaves_a_batch_open_past_known_writes() {
+        let mut known = crate::elide::Footprint::default();
+        known.write(0x1000, 0x100);
+        let unknown = crate::elide::Footprint::unknown();
+        for level in [0, 1] {
+            for f in [Some(&known), Some(&unknown), None] {
+                assert!(!left_open(level, true, f), "level {level}");
+            }
+        }
+        assert!(left_open(2, true, Some(&known)));
+        assert!(!left_open(2, true, Some(&unknown)));
+        assert!(!left_open(2, true, None));
+        assert!(!left_open(2, false, Some(&known)), "one that stores nothing goes as before");
+    }
 
     /// What the methods of `State` did to the open batch before
     /// `VICTORY_CLAMP_ONCE`.
@@ -1130,6 +1177,13 @@ pub(crate) struct State {
     batch: Option<Batch>,
     /// Room for what [`argument_copies`] gives a batch it opens (empty).
     recent_copies: Vec<(u64, ID3D12Resource)>,
+    /// The user data the binding under way sets, by root parameter, while an
+    /// indirect execution at level 2 of joining asks for it
+    /// (`crate::indirect::carry`).
+    carry_user: Option<crate::indirect::carry::User>,
+    /// The title's waits between this list's dispatches (`crate::elide`,
+    /// `VICTORY_BARRIER_ELIDE`).
+    elide: crate::elide::Line,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -3172,6 +3226,10 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
+                // (For records that carry it: `crate::indirect::carry`.)
+                if let Some(user) = &mut self.carry_user {
+                    user.push((param, values.to_vec()));
+                }
                 census!(Constants);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -3245,6 +3303,13 @@ impl State {
                         crate::reach::bound(stage.reach, slot, || match root {
                             Some(&Root::View(address, _)) => crate::reach::window(address, limit),
                             _ => 0,
+                        });
+                    }
+                    // (What the binding reads, where asked: all of the buffer from there, `crate::elide`.)
+                    if let Some(&Root::View(address, _)) = root {
+                        crate::elide::noted(|f| match crate::shadow::find(address, 1) {
+                            Some(s) => f.read(address, s.left(address)),
+                            None => f.unknown = true,
                         });
                     }
                     let Some(&Root::View(address, size)) = root
@@ -3408,10 +3473,13 @@ impl State {
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
+            // (What the binding reads and writes, where asked: `crate::elide`.)
+            crate::elide::noted(|f| f.read(a, len));
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
                 s.shader_writes(list, a, len);
+                crate::elide::noted(|f| f.write(a, len));
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -5126,10 +5194,12 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
+            self.dropped_work();
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            self.dropped_work();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
@@ -5145,6 +5215,7 @@ impl State {
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
             self.note_unbuilt("dispatch", [x, y, z]);
+            self.dropped_work();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5159,7 +5230,13 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
-        if !self.bind(list, p, true) {
+        // What its binding declares it reads and writes, where asked (`crate::elide`).
+        self.wait_first(list, p);
+        crate::elide::collect(self.notes_footprint());
+        let bound = self.bind(list, p, true);
+        let footprint = self.footprint(p);
+        if !bound {
+            self.dropped_work();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -5194,10 +5271,12 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        // The title's wait before it, if one was held back (`crate::elide`).
+        self.wait_before(list, footprint.as_ref(), p);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         let once = clamp_once();
-        self.dispatched(p, once);
+        self.dispatched(p, once, footprint.as_ref());
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -5206,6 +5285,8 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            // Our own work after it (`crate::elide`).
+            self.elide.forget();
             // Ours, after a dispatch that may have left the batch open:
             // taken as one that stores ([`clamp_once`]).
             if once {
@@ -5890,6 +5971,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             self.note_unbuilt("mesh", [x, 1, 1]);
+            self.dropped_work();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6486,6 +6568,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             self.note_unbuilt("draw", [vertices, instances, 1]);
+            self.dropped_work();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6708,6 +6791,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             self.note_unbuilt("indexed", [indices, instances, 1]);
+            self.dropped_work();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6727,8 +6811,11 @@ impl State {
 
     /// A dispatch with the pipeline `p` was recorded: arguments may be
     /// others from here on, unless with [`clamp_once`] (`once`) its programs
-    /// store to no buffer.
-    fn dispatched(&mut self, p: &HostPipeline, once: bool) {
+    /// store to no buffer. At [`clamp_level`] 2 one whose binding declared
+    /// all it writes (`footprint`, `crate::elide`) leaves the batch open:
+    /// what it wrote is clamped again when an execution reads it
+    /// ([`crate::indirect::writers`]).
+    fn dispatched(&mut self, p: &HostPipeline, once: bool, footprint: Option<&crate::elide::Footprint>) {
         if self.batch.is_none() {
             return;
         }
@@ -6737,7 +6824,127 @@ impl State {
         if !stores {
             crate::copystat::add(crate::copystat::C::IndirectKept, 1);
         }
+        if let Some(f) = footprint.filter(|f| left_open(clamp_level(), stores, Some(f)))
+            && let Some(batch) = &mut self.batch
+        {
+            batch.writers.wrote(f);
+            return;
+        }
         self.recorded(Recorded::Dispatch { stores });
+    }
+
+    /// A draw or dispatch was dropped (it did not run on the host): at
+    /// [`clamp_level`] 2 what it would have written is not known, so every
+    /// record of the open batch is clamped again where it is read
+    /// ([`crate::indirect::writers`]).
+    fn dropped_work(&mut self) {
+        if clamp_level() >= 2
+            && let Some(batch) = &mut self.batch
+        {
+            batch.writers.dropped();
+        }
+    }
+
+    /// [`State::synced`] at the title's barrier (`crate::list`). At
+    /// [`clamp_level`] 2, where a pass wrote records the open batch had
+    /// clamped and executions read, a batch is opened again here, right
+    /// after that pass ([`crate::indirect::writers`]): the executions after
+    /// the wait read their records from it with no pass of their own.
+    pub(crate) fn synced_on(&mut self, list: &HostList) {
+        let fold = clamp_level() >= 2
+            && self.batch.as_ref().is_some_and(|b| b.writers.rearmed() || (b.wrote && b.writers.was_read()));
+        let source = if fold { self.batch.as_ref().map(|b| b.source.clone()) } else { None };
+        self.synced();
+        if let Some(source) = source {
+            self.batch = None;
+            unsettle_indirect(list);
+            let mut recent = std::mem::take(&mut self.recent_copies);
+            argument_copies(&source, &mut recent);
+            let opened = crate::indirect::open_batch(list, (source.id(), &source.buffer), &recent);
+            recent.clear();
+            self.recent_copies = recent;
+            if let Some((table, scratch)) = opened {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                self.batch = Some(Batch {
+                    table,
+                    scratch,
+                    wrote: false,
+                    writers: Default::default(),
+                    source,
+                });
+            }
+        }
+    }
+
+    /// The title waits for every shader write (a barrier on buffers or a
+    /// barrier group, `crate::list`): whether the wait is held back until
+    /// the next dispatch is bound (`crate::elide`); if not, the caller
+    /// records it.
+    pub(crate) fn hold_wait(&mut self, list: &HostList) -> bool {
+        let held = crate::elide::hold(crate::elide::on(), &mut self.elide, list.others());
+        if held {
+            list.hold_wait();
+        }
+        held
+    }
+
+    /// The wait held back before a dispatch of `p`, which is bound and about
+    /// to be recorded, of `footprint` (`None`: not noted): recorded, or left
+    /// out where the two dispatches' ranges do not meet (`crate::elide`).
+    fn wait_before(&mut self, list: &HostList, footprint: Option<&crate::elide::Footprint>, p: &HostPipeline) {
+        if !crate::elide::on() {
+            list.flush_wait();
+            self.elide.forget();
+            return;
+        }
+        let f = match footprint {
+            Some(f) if crate::elide::paired(p) => f.clone(),
+            _ => crate::elide::Footprint::unknown(),
+        };
+        match self.elide.dispatch(f, list.others(), list.wait_held()) {
+            crate::elide::Before::Leave => {
+                list.leave_wait();
+                crate::tiers::count(crate::tiers::Count::BarriersElided, 1);
+            }
+            crate::elide::Before::Record(_) => list.flush_wait(),
+            crate::elide::Before::None => {}
+        }
+    }
+
+    /// Before the binding of a dispatch of `p`: a wait held back is recorded
+    /// now where it cannot be left out (`crate::elide::complete`,
+    /// `crate::elide::paired`): such a binding may record work of ours that
+    /// reads what the dispatches before it wrote. (The binding of one that can
+    /// records root arguments, tables, texture states and copies between a
+    /// depth texture and its twin; what it brings up to date is copied at the
+    /// submission.)
+    fn wait_first(&mut self, list: &HostList, p: &HostPipeline) {
+        if list.wait_held()
+            && !(crate::elide::complete(p, crate::pipeline::is_builder(self.pipeline as This)) && crate::elide::paired(p))
+        {
+            list.flush_wait();
+            self.elide.forget();
+        }
+    }
+
+    /// Whether what the binding of a dispatch reads and writes is to be
+    /// noted (`crate::elide`): for the waits between dispatches, and for the
+    /// open batch at [`clamp_level`] 2.
+    fn notes_footprint(&self) -> bool {
+        crate::elide::on() || clamp_level() >= 2 && self.batch.is_some()
+    }
+
+    /// What the binding of a dispatch of `p` just noted (`crate::elide`), if
+    /// it was asked to: unknown where its binding reads or writes what it
+    /// does not declare.
+    fn footprint(&self, p: &HostPipeline) -> Option<crate::elide::Footprint> {
+        let f = crate::elide::collected()?;
+        Some(if crate::elide::complete(p, crate::pipeline::is_builder(self.pipeline as This)) {
+            f
+        } else {
+            crate::elide::Footprint::unknown()
+        })
     }
 
     /// A draw with the pipeline `p` was recorded (as a dispatch if its
@@ -6776,7 +6983,6 @@ impl State {
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, u32, bool)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
-        const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
@@ -6787,9 +6993,20 @@ impl State {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
+        // At [`clamp_level`] 2: a record written since the open batch's pass is clamped again, by a new batch.
+        let len = u64::from(crate::indirect::batch::words(kind).unwrap_or(0) * 4);
+        let tracked = clamp_level() >= 2;
+        if tracked
+            && self.batch.as_ref().is_some_and(|b| b.writers.state(arguments, len) == crate::indirect::writers::Arg::Written)
+        {
+            self.batch = None;
+        }
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
+            if tracked {
+                b.writers.read(arguments, len);
+            }
             return Some((b.scratch.clone(), at, SLOT, false));
         }
         self.batch = None;
@@ -6804,7 +7021,87 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        let mut writers = crate::indirect::writers::Writers::default();
+        if tracked {
+            writers.read(arguments, len);
+        }
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, writers, source: args.clone() });
+        Some((scratch, at, SLOT, true))
+    }
+
+    /// At level 2 of joining ([`crate::indirect::merge::level`]): where the
+    /// `max` records of `kind` `stride` bytes apart at title address
+    /// `arguments` of the copy `args`, with the count at `count` if the
+    /// title gives one, are clamped in the open batch, a slot each, a record
+    /// past the count left empty (`crate::indirect::batch::Table::place_counted`),
+    /// or in a new one: the scratch buffer, the first's offset, the step
+    /// between them (a slot), and whether the pass of a new batch was
+    /// recorded for them. `None` if they cannot be clamped in one (they are
+    /// clamped alone then, as before).
+    fn batched_counted(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        (kind, stride, max): (u32, u32, u32),
+        count: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+        use crate::indirect::writers::Arg;
+        const SLOT: u32 = crate::indirect::batch::SLOT;
+        const DISPATCH: u32 = 2;
+        if list.first_use(BATCH_USE) {
+            self.recorded(Recorded::Recording);
+        }
+        if kind != DISPATCH {
+            self.synced();
+        }
+        let (id, offset) = (args.id(), args.offset(arguments));
+        let len = u64::from(stride) * u64::from(max.saturating_sub(1))
+            + u64::from(crate::indirect::batch::words(kind)? * 4);
+        let count_at = count.map(|(s, at)| (s.id(), s.offset(at)));
+        let written = |b: &Batch| {
+            clamp_level() >= 2
+                && (b.writers.state(arguments, len) == Arg::Written
+                    || count.is_some_and(|(_, at)| b.writers.state(at, 4) == Arg::Written))
+        };
+        if self.batch.as_ref().is_some_and(written) {
+            self.batch = None;
+        }
+        let read = |writers: &mut crate::indirect::writers::Writers| {
+            if clamp_level() >= 2 {
+                writers.read(arguments, len);
+                if let Some((_, at)) = count {
+                    writers.read(at, 4);
+                }
+            }
+        };
+        if let Some(b) = &mut self.batch
+            && let Some(at) = b.table.place_counted((id, offset), (kind, stride, max), count_at)
+        {
+            read(&mut b.writers);
+            return Some((b.scratch.clone(), at, SLOT, false));
+        }
+        self.batch = None;
+        unsettle_indirect(list);
+        let mut recent = std::mem::take(&mut self.recent_copies);
+        argument_copies(args, &mut recent);
+        // The count's copy among those the pass reads, first after the arguments'.
+        if let Some((c, _)) = count
+            && c.id() != id
+        {
+            recent.retain(|r| r.0 != c.id());
+            recent.insert(0, (c.id(), c.buffer.clone()));
+        }
+        let opened = crate::indirect::open_batch(list, (id, &args.buffer), &recent);
+        recent.clear();
+        self.recent_copies = recent;
+        let (mut table, scratch) = opened?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = table.place_counted((id, offset), (kind, stride, max), count_at)?;
+        let mut writers = crate::indirect::writers::Writers::default();
+        read(&mut writers);
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, writers, source: args.clone() });
         Some((scratch, at, SLOT, true))
     }
 
@@ -6881,6 +7178,11 @@ impl State {
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
         // again by its bind).
         list.leave_mesh();
+        // A draw is other work for the title's waits between dispatches: one held back is recorded first
+        // (`crate::elide`).
+        if kind != DISPATCH {
+            list.other_work();
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -6907,12 +7209,36 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        use crate::indirect::merge;
+        let level = merge::level();
+        // One record without a count: clamped in a batch (`batches`). At level 2 of joining, a few records or a
+        // count too, a slot each (`State::batched_counted`).
+        let single = max == 1 && count.is_none();
+        let batch = if batches() > 0 && single {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
+        } else if batches() > 0 && level >= 2 && max <= crate::indirect::batch::COUNTED_MOST {
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            self.batched_counted(list, &args, arguments, (kind, stride, max), counter.as_ref().map(|(s, at)| (s, *at)))
         } else {
             None
+        };
+        // Its records are slots of a batch; more than one, or with a count, run with a signature of the slots'
+        // step, those past the count empty.
+        let slots = batch.is_some();
+        let counted_slots = slots && !single;
+        let signature = match counted_slots {
+            true => {
+                let Some(slotted) = host_signature(kind, crate::indirect::batch::SLOT) else {
+                    why("no host signature");
+                    return false;
+                };
+                slotted
+            }
+            false => signature,
         };
         if batch.is_some() {
             self.window = None;
@@ -7003,13 +7329,14 @@ impl State {
         };
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
-        use crate::indirect::merge;
         let call = merge::Call {
             calls: list.title_calls(),
             rebinds: self.rebinds(),
             kind,
             pipeline: p.pso.as_raw() as usize,
-            single: max == 1 && count.is_none(),
+            single,
+            records: if counted_slots { max } else { 1 },
+            slots,
             alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
             clamped,
             epoch: list.epoch(),
@@ -7017,11 +7344,14 @@ impl State {
             at,
             step,
         };
-        let joining = merge::on();
+        let joining = level >= 1;
         let verdict;
+        // Level 2: whether it is to join carrying its user data, and whether it was bound trying.
+        let carried;
+        let mut bound = None;
         let joined = {
             let mut run = list.indirect_run();
-            verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
+            verdict = merge::verdict_at(level, run.as_ref().map(|(r, _)| r), &call);
             // One record more for the execution held back, recorded with a
             // signature of the run's step; this one's binding would be the
             // same as the run's.
@@ -7034,13 +7364,21 @@ impl State {
                                 held.signature = ID3D12CommandSignature::clone(signature);
                             }
                             r.join(&call, call.epoch);
+                            // (Level 2: the run's records, for carrying them later.)
+                            if let Some(pending) = held.carry.as_mut() {
+                                match call.single && call.slots {
+                                    true => pending.records.push((args.id(), offset)),
+                                    false => pending.safe = false,
+                                }
+                            }
                             true
                         }
                         None => false,
                     },
                     _ => false,
                 };
-            if !joined {
+            let carries = verdict == merge::Verdict::Carries && level >= 2;
+            if !joined && !carries {
                 // What is held back runs before this binding; a binding
                 // that fails halfway leaves the list as no run's.
                 list.record_held(&mut run);
@@ -7048,21 +7386,56 @@ impl State {
                     r.settled = false;
                 }
             }
+            carried = carries;
             joined
         };
-        merge::count(verdict, joined);
-        if !joined {
-            let ran = match kind {
-                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
-                DISPATCH => {
-                    let bound = self.bind(list, p, true);
-                    if bound {
-                        note_defrag(p, None);
+        // Level 2: joined with its record carrying its user data (`crate::indirect::carry`), or bound and the run
+        // recorded as level 1 keeps it.
+        let joined = joined
+            || carried
+                && match self.carry_join(list, p, &call, (args.id(), offset)) {
+                    Carried::Joined => true,
+                    Carried::Bound(user) => {
+                        bound = Some(user);
+                        false
                     }
-                    bound
+                    Carried::Apart => false,
+                    Carried::Failed => {
+                        why("prepare failed");
+                        return false;
+                    }
+                };
+        merge::count(verdict, joined);
+        let mut footprint = None;
+        if !joined {
+            // Level 2: the user data the binding sets, for a run it may start (`crate::indirect::carry`).
+            let captures = level >= 2 && !call.alone && single && slots;
+            if bound.is_none() {
+                self.carry_user = captures.then(Vec::new);
+                if kind == DISPATCH {
+                    self.wait_first(list, p);
                 }
-                _ => false,
+                crate::elide::collect(kind == DISPATCH && self.notes_footprint());
+            }
+            let ran = bound.is_some()
+                || match kind {
+                    DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                    MESH => self.prepare_for(list, false, true),
+                    DISPATCH => {
+                        let bound = self.bind(list, p, true);
+                        if bound {
+                            note_defrag(p, None);
+                        }
+                        bound
+                    }
+                    _ => false,
+                };
+            let user = match bound {
+                Some(user) => Some(user),
+                None => {
+                    footprint = self.footprint(p);
+                    self.carry_user.take()
+                }
             };
             if !ran {
                 why("prepare failed");
@@ -7072,14 +7445,29 @@ impl State {
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
             });
+            // The title's wait before it, if one was held back (`crate::elide`).
+            if kind == DISPATCH {
+                self.wait_before(list, footprint.as_ref(), p);
+            }
             let epoch = list.epoch();
-            if joining && call.single && !call.alone {
+            if joining && (single || level >= 2 && counted_slots) && !call.alone {
                 // Held back for the next ones to join.
+                let carry = (level >= 2).then(|| {
+                    Box::new(crate::indirect::carry::Pending {
+                        compute: kind == DISPATCH,
+                        root: p.root.clone(),
+                        safe: captures && user.is_some() && crate::indirect::carry::safe(p),
+                        user: user.unwrap_or_default(),
+                        records: if captures { vec![(args.id(), offset)] } else { Vec::new() },
+                        layout: None,
+                    })
+                });
                 *list.indirect_run() = Some((
                     merge::Run::of(&call, epoch),
                     Some(merge::Held {
                         signature: ID3D12CommandSignature::clone(signature),
                         buffer: bounded.clone(),
+                        carry,
                     }),
                 ));
                 list.hold_indirect();
@@ -7087,6 +7475,8 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                // In slots: the records past a count are empty, and the slots' signature runs them all.
+                let counter = counter.as_ref().filter(|_| !counted_slots);
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -7095,8 +7485,8 @@ impl State {
                         max,
                         &bounded,
                         at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        counter.map(|(s, _)| &s.buffer),
+                        counter.map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
                 if kind == MESH {
@@ -7113,7 +7503,7 @@ impl State {
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         let once = kind == DISPATCH && clamp_once();
         if kind == DISPATCH {
-            self.dispatched(p, once);
+            self.dispatched(p, once, footprint.as_ref());
         } else {
             self.drew(Some(p));
         }
@@ -7145,6 +7535,147 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+}
+
+/// What became of an indirect execution that was to join the run held back
+/// carrying its user data ([`State::carry_join`]).
+enum Carried {
+    /// Joined: its record carries its user data.
+    Joined,
+    /// Not joined, and bound: the run was recorded as level 1 records it
+    /// (with its own user data bound again), and this execution's user data
+    /// bound again after it.
+    Bound(crate::indirect::carry::User),
+    /// Not joined, and nothing bound: the run was recorded; this execution
+    /// is bound as any other.
+    Apart,
+    /// Its binding failed; the run was recorded.
+    Failed,
+}
+
+/// The type of a host list's run of indirect executions ([`HostList::indirect_run`]).
+type HeldRun = Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>;
+
+impl State {
+    /// Level 2 of joining ([`crate::indirect::merge::Verdict::Carries`]): `call`, an execution of `p` whose record
+    /// is at `record` (its host copy's number and offset) in the open batch, joins the run held back with its
+    /// record carrying its user data (`crate::indirect::carry`). Everything the join needs is looked at before
+    /// anything is bound: the run kept what carrying needs, its pipeline's binding depends on root constants
+    /// through its user data alone (`crate::indirect::carry::safe`: binding again then records root arguments
+    /// only, which the records set again), its records are in the open batch and fit there, and the signature is
+    /// made. Bound only where its root constants differ from the run's last; else its user data is the run's.
+    fn carry_join(&mut self, list: &HostList, p: &HostPipeline, call: &crate::indirect::merge::Call, record: (u64, u64)) -> Carried {
+        use crate::indirect::carry;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        let ready = {
+            let run = list.indirect_run();
+            match run.as_ref() {
+                Some((r, Some(held))) => held.carry.as_ref().and_then(|pending| {
+                    let batch = self.batch.as_ref()?;
+                    let layout = pending.layout.clone().or_else(|| carry::Layout::of(call.kind, &pending.user))?;
+                    let n = if pending.layout.is_some() { 1 } else { pending.records.len() as u32 + 1 };
+                    let fits = pending.safe
+                        && (pending.layout.is_some() || pending.records.len() as u32 == r.records)
+                        && batch.scratch.as_raw() == held.buffer.as_raw()
+                        && batch.table.carries(n, layout.stride());
+                    fits.then_some(())?;
+                    carry::signature(&pending.root, &layout)?;
+                    Some(r.rebinds[0] != call.rebinds[0])
+                }),
+                _ => None,
+            }
+        };
+        let Some(rebind) = ready else {
+            let mut run = list.indirect_run();
+            list.record_held(&mut run);
+            if let Some((r, _)) = run.as_mut() {
+                r.settled = false;
+            }
+            return Carried::Apart;
+        };
+        let compute = call.kind == DISPATCH;
+        let user = if rebind {
+            self.carry_user = Some(Vec::new());
+            let ran = match call.kind {
+                DISPATCH => self.bind(list, p, true),
+                MESH => self.prepare_for(list, false, true),
+                kind => self.prepare(list, kind == INDEXED),
+            };
+            let user = self.carry_user.take().unwrap_or_default();
+            if !ran {
+                Self::unbind(list, &mut list.indirect_run(), compute, None);
+                return Carried::Failed;
+            }
+            Some(user)
+        } else {
+            None
+        };
+        let epoch = list.epoch();
+        let mut run = list.indirect_run();
+        let joined = match (run.as_mut(), self.batch.as_mut()) {
+            (Some((r, Some(held))), Some(batch)) => held.carry.as_mut().is_some_and(|pending| {
+                let user = user.clone().unwrap_or_else(|| pending.user.clone());
+                let Some(layout) = pending.layout.clone().or_else(|| carry::Layout::of(call.kind, &pending.user)) else {
+                    return false;
+                };
+                let Some(signature) = carry::signature(&pending.root, &layout) else {
+                    return false;
+                };
+                let before = pending.layout.is_none().then_some((&pending.records[..], &pending.user));
+                let Some(first) = carry::place(&mut batch.table, &layout, call.kind, before, record, &user) else {
+                    return false;
+                };
+                if let Some(at) = first {
+                    (r.at, r.step) = (at, layout.stride());
+                }
+                held.signature = ID3D12CommandSignature::clone(signature);
+                r.carried = true;
+                r.join(call, epoch);
+                (pending.layout, pending.user) = (Some(layout), user);
+                pending.records.clear();
+                true
+            }),
+            _ => false,
+        };
+        if joined {
+            return Carried::Joined;
+        }
+        match user {
+            Some(user) => {
+                Self::unbind(list, &mut run, compute, Some(&user));
+                Carried::Bound(user)
+            }
+            None => {
+                list.record_held(&mut run);
+                if let Some((r, _)) = run.as_mut() {
+                    r.settled = false;
+                }
+                Carried::Apart
+            }
+        }
+    }
+
+    /// The run held back is recorded after an execution was bound for a join
+    /// that did not come about ([`State::carry_join`]): its own user data
+    /// bound again first where its records do not carry it, and this
+    /// execution's (`user`, on the compute side or not) after it.
+    fn unbind(list: &HostList, run: &mut HeldRun, compute: bool, user: Option<&crate::indirect::carry::User>) {
+        if let Some((_, Some(held))) = run.as_ref()
+            && let Some(pending) = &held.carry
+            && pending.layout.is_none()
+        {
+            crate::indirect::carry::apply(&list.list, pending.compute, &pending.user);
+        }
+        list.record_held(run);
+        if let Some((r, _)) = run.as_mut() {
+            r.settled = false;
+        }
+        if let Some(user) = user {
+            crate::indirect::carry::apply(&list.list, compute, user);
+        }
     }
 }
 
@@ -7625,6 +8156,8 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
+        // (What the binding reads and writes, where asked: `crate::elide`.)
+        crate::elide::noted(|f| f.read(address, len));
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
@@ -7632,6 +8165,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 shadow.shader_writes(list, address, len);
+                crate::elide::noted(|f| f.write(address, len));
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7640,6 +8174,9 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 }
             }
         }
+    } else if kind == ResourceType::Uav {
+        // A texture written through unordered access: the waits order it too (`crate::elide`).
+        crate::elide::noted(|f| f.unknown = true);
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
@@ -9060,5 +9597,131 @@ mod look_ms_tests {
         // And none as one millisecond.
         let mut short = FrameClock { frame: 1, at: 5, mean: 1.0 };
         assert_eq!(short.tick(2, 5), 1);
+    }
+}
+
+#[cfg(test)]
+mod carry_join_tests {
+    use super::*;
+    use crate::indirect::{carry, merge};
+
+    /// Level 2 of joining, the fallback: a join that cannot carry (here the
+    /// host refuses the signature, `carry::REFUSE`) records the run held
+    /// back with its own user data bound again, then binds the new
+    /// execution's ([`State::unbind`]): each runs with its own root
+    /// constants, as level 1 runs them. The negative control: recorded
+    /// without binding the run's again, the run takes the new execution's.
+    #[test]
+    fn a_join_that_cannot_carry_runs_as_level_1() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+        const ADDER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer C : register(b0) { uint slot; uint value; };
+RWByteAddressBuffer sums : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID) {
+    uint prev;
+    sums.InterlockedAdd(slot * 4, value + g.x, prev);
+}
+"#;
+        let code = crate::hlsl::compile_compute("adder", ADDER).expect("the adder must compile");
+        // SAFETY: the code's own bytes; the root signature is inside it.
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        };
+        let run_user: carry::User = vec![(0, vec![0, 10])];
+        let user: carry::User = vec![(0, vec![1, 20])];
+        // The host refuses the signature: the join cannot carry.
+        carry::REFUSE.set(true);
+        let refused = carry::signature(&root, &carry::Layout::of(2, &run_user).unwrap()).is_none();
+        carry::REFUSE.set(false);
+        assert!(refused);
+        let signature = host_signature(2, 12).expect("a dispatch signature");
+        let (Some((args, args_ptr)), Some((sums, sums_ptr))) = (host.shared_buffer(64), host.shared_buffer(256)) else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for bound_again in [true, false] {
+            let Ok(list) = host.new_list() else {
+                return;
+            };
+            // SAFETY: mapped buffers; nothing runs. A record of 2 groups.
+            unsafe {
+                std::ptr::write_bytes(sums_ptr, 0, 256);
+                for (w, word) in [2u32, 1, 1].into_iter().enumerate() {
+                    args_ptr.cast::<u32>().add(w).write_volatile(word);
+                }
+            }
+            // The run's execution, bound and held back.
+            // SAFETY: an open list; the adder's root signature and pipeline; live buffers.
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
+            }
+            carry::apply(&list.list, true, &run_user);
+            let call = merge::Call {
+                calls: 0,
+                rebinds: [0; 2],
+                kind: 2,
+                pipeline: 1,
+                single: true,
+                records: 1,
+                slots: true,
+                alone: false,
+                clamped: false,
+                epoch: 0,
+                buffer: args.as_raw() as usize,
+                at: 0,
+                step: 12,
+            };
+            *list.indirect_run() = Some((
+                merge::Run::of(&call, 0),
+                Some(merge::Held {
+                    signature: signature.clone(),
+                    buffer: args.clone(),
+                    carry: Some(Box::new(carry::Pending {
+                        compute: true,
+                        root: root.clone(),
+                        safe: true,
+                        user: run_user.clone(),
+                        records: vec![(1, 0)],
+                        layout: None,
+                    })),
+                }),
+            ));
+            list.hold_indirect();
+            // The next execution bound for the join (its root constants
+            // differ), which does not come about.
+            carry::apply(&list.list, true, &user);
+            if bound_again {
+                State::unbind(&list, &mut list.indirect_run(), true, Some(&user));
+            } else {
+                list.record_held(&mut list.indirect_run());
+            }
+            // SAFETY: an open list with the adder bound; the record is readable.
+            unsafe { list.list.ExecuteIndirect(signature, 1, &args, 0, None, 0) };
+            list.close();
+            assert_eq!(host.log_messages(), None, "the debug layer found an error");
+            host.execute(&[&list]);
+            list.reset();
+            // SAFETY: the list has run; mapped words.
+            seen.push([0, 1].map(|i| unsafe { sums_ptr.cast::<u32>().add(i).read_volatile() }));
+        }
+        assert_eq!(seen[0], [10 + 11, 20 + 21], "each with its own root constants");
+        assert_eq!(seen[1], [0, 2 * (20 + 21)], "without: the run takes the next one's");
     }
 }

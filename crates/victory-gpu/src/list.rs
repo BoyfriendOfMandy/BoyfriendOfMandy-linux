@@ -256,6 +256,22 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(list)
 }
 
+/// As [`host_list`], for the title's barriers and dispatches: a wait held
+/// back between dispatches stays held ([`crate::host::HostList::title_call_quiet`],
+/// `crate::elide`).
+#[cfg(windows)]
+pub(crate) fn host_list_quiet<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_held(this)?;
+    list.title_call_quiet();
+    Some(list)
+}
+
+/// As [`with_state`], for a dispatch ([`host_list_quiet`]).
+#[cfg(windows)]
+fn with_dispatch_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_on(host_list_quiet(this), this, f);
+}
+
 /// As [`host_list`], not counted as a title call and recording nothing:
 /// for an indirect execution, which may join the one held back
 /// ([`crate::indirect::merge`]), for calls that only change the binding
@@ -944,24 +960,30 @@ fn host_barriers(
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    // (A title call that leaves a wait held back held: `crate::elide`.)
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_list_quiet(this)
         && !barriers.is_null()
     {
         #[cfg(feature = "diagnostics")]
         let _title = crate::re_frame::title_barriers(list);
         if count > 0 {
-            with_state(this, |_, state| state.synced());
+            with_state_on(Some(list), this, |list, state| state.synced_on(list));
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host = host_barriers(barriers, |b| host_barrier(list, b));
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it. Between
+        // dispatches, held back until the next is bound (`crate::elide`).
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            let mut held = false;
+            with_state_on(Some(list), this, |list, state| held = state.hold_wait(list));
+            if !held {
+                host.push(UAV_BARRIER);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -1661,7 +1683,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
     #[cfg(windows)]
-    with_state(this, |list, s| {
+    with_dispatch_state(this, |list, s| {
         #[cfg(feature = "diagnostics")]
         crate::re_frame::command(list, victory_re::CommandKind::Dispatch);
         s.dispatch(list, x, y, z, flags)
@@ -1858,7 +1880,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_binding, with_set_state, with_state};
+    use super::{This, with_binding, with_dispatch_state, with_set_state, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2046,7 +2068,7 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| {
+        with_dispatch_state(this, |list, s| {
             #[cfg(feature = "diagnostics")]
             crate::re_frame::command(list, victory_re::CommandKind::Dispatch);
             s.dispatch(list, x, y, z, 0)
@@ -2557,13 +2579,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     #[cfg(windows)]
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = host_list_quiet(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         #[cfg(feature = "diagnostics")]
         let _title = crate::re_frame::title_barriers(list);
-        with_state(this, |_, state| state.synced());
-        if !group_waits(writes) {
+        let mut held = false;
+        with_state_on(Some(list), this, |list, state| {
+            state.synced_on(list);
+            // Between dispatches, held back until the next is bound (`crate::elide`).
+            held = group_waits(writes) && state.hold_wait(list);
+        });
+        if !group_waits(writes) || held {
             return;
         }
         // SAFETY: the same layout; no resource named.
