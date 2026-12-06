@@ -4917,6 +4917,23 @@ impl Shadow {
         shadow
     }
 
+    /// The host copy object of a buffer of pieces (`crate::pieces`,
+    /// `VICTORY_PAGER`): `buffer` holds the pieces at addresses `[start,
+    /// start + len)` and `data` maps it. Nothing of it is title memory: it is
+    /// never brought up to date from title memory, asked about, compared or
+    /// copied back, as a copy of memory only the card uses (`gpu_only`).
+    pub(crate) fn pieces_buffer(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        // (Made empty, then given its length: no page of it is ever noted.)
+        let mut shadow = Shadow::new(buffer, data, gpu, start, 0);
+        shadow.len = len;
+        LIVE[1].fetch_add(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.gpu_only = true;
+        shadow
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -5055,6 +5072,10 @@ impl Shadow {
         // GPU's memory (`gpu_only`, or a taken buffer's, larp port): nothing of
         // it goes back either.
         if self.place.is_some() || self.gpu_only || self.taken {
+            // (A piece's, `crate::pieces`: the card's bytes are its own from now on.)
+            if self.gpu_only && crate::pieces::holds(address) {
+                crate::pieces::gpu_written(address, len);
+            }
             return;
         }
         // heap feed: what shaders write in the fed heap stays on the card,
@@ -7527,6 +7548,10 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // (`VICTORY_PAGER`: as in `lookup`.)
+    if let Some(shadow) = crate::pieces::answer(address) {
+        return Some(shadow);
+    }
     // heap feed: a range of the fed graphics heap has its one copy, once it
     // is made (one load without the switch).
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
@@ -7537,6 +7562,11 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // (`VICTORY_PAGER`: a piece's address is its buffer of pieces' copy, before anything else: `crate::pieces`.
+    // One load without it.)
+    if let Some(shadow) = crate::pieces::answer(address) {
+        return Some(shadow);
+    }
     // heap feed: every range of the graphics heap's title buffer gets the
     // heap's one copy, made at the first ask (one load without the switch).
     if let Some(fed) = crate::heapfeed::lookup(address, len) {

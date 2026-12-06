@@ -21,6 +21,9 @@ pub mod modules;
 /// The layer's allocator in the streaming pager's place (`VICTORY_PAGER=1`): the hooks' handlers and their placing.
 #[cfg(windows)]
 pub mod pager_front;
+/// The pieces' replacements and detours, placed with the pager's (`VICTORY_PAGER=1`).
+#[cfg(windows)]
+pub mod pieces_front;
 mod registry;
 pub mod runtime;
 /// The storage reads' address destinations in flight, for the allocator in the pager's place.

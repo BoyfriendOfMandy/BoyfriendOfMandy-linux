@@ -405,11 +405,15 @@ impl Memory {
         if self.copy_of(page).is_some() {
             return true;
         }
-        if !self.possible(page) {
+        // (`VICTORY_PAGER`: a piece's page lies in its buffer of pieces, whose copy holds it as a title buffer's
+        // holds its pages; it is no title memory, so the title's checks are not asked: `crate::pieces`. One load
+        // without it.)
+        let piece = crate::pieces::holds(page * PAGE) && page < u64::from(MEMORY_PAGES) - 1;
+        if !piece && !self.possible(page) {
             return false;
         }
         let start = page * PAGE;
-        if crate::shadow::in_buffer(start, PAGE).is_some() {
+        if piece || crate::shadow::in_buffer(start, PAGE).is_some() {
             let Some(shadow) = crate::shadow::find(start, PAGE) else {
                 return false;
             };

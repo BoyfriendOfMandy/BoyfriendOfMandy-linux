@@ -175,6 +175,8 @@ pub mod wcheap;
 /// The streaming pager's resource maps from an arena of the layer's (victory-loader `pager`; `VICTORY_PAGER=1` or
 /// `VICTORY_LARP=1`).
 pub mod pager;
+/// Streamed buffers on the card as pieces of the layer's own buffers (`VICTORY_PAGER=1`, with `pager`).
+pub mod pieces;
 /// `VICTORY_ROOT_CALLERS=1`: which of the title's functions bind root views (diagnostics builds).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod root_callers;

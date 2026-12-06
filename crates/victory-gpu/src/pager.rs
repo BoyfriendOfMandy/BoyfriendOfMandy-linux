@@ -292,7 +292,9 @@ impl System for Host {
         f(at, len)
     }
 
-    fn given_back(&mut self, _at: usize, _len: usize) {}
+    fn given_back(&mut self, at: usize, len: usize) {
+        crate::pieces::released(at, len);
+    }
 }
 
 /// What a block was handed out for.
@@ -1023,6 +1025,8 @@ pub(crate) fn presented() {
         unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
     });
     tracing::info!("{}", line(&c, now, used, budget, BREACHES.load(Relaxed)));
+    #[cfg(windows)]
+    crate::pieces::presented_line();
 }
 
 #[cfg(test)]
