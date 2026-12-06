@@ -17,6 +17,9 @@ pub(crate) mod blocks;
 pub(crate) mod host;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod census;
+/// Described tables turned into host slots (build plan part B1, `VICTORY_TABLES`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod stage;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -526,6 +529,8 @@ pub(crate) fn sync_heaps() {
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
+    // Records left to described tables (`VICTORY_TABLES`).
+    let mut left = 0u64;
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
@@ -546,13 +551,15 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        // The slots described tables cover (`VICTORY_TABLES`; none without it).
+        let covered = if crate::tablefill::on() { host.coverage() } else { None };
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
+                if host.copied_tabled(index, frame) || sync_leaves(covered, index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
@@ -639,6 +646,10 @@ pub(crate) fn sync_heaps() {
                     records
                 };
                 for &index in &changed {
+                    if sync_leaves(covered, index, frame) {
+                        out.left += 1;
+                        continue;
+                    }
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -694,6 +705,7 @@ pub(crate) fn sync_heaps() {
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
+            left += part.left;
             mirrored += part.make.len() as u64;
             wait.append(&mut part.wait);
             make.append(&mut part.make);
@@ -726,9 +738,62 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    if left > 0 {
+        crate::tablefill::add(crate::tablefill::N::SyncLeft, left);
+    }
     // Slots written since the last round whose textures wait for a pass:
     // one is asked for now (`VICTORY_TEXTURES_AT_ONCE`).
     host::round_over();
+}
+
+/// The title slots of a view heap that described tables cover (build plan part B1, `VICTORY_TABLES`): a draw that
+/// reads such a table makes what it reads in a range of host slots of its own (`stage`), not in the title's slots, so
+/// the heaps' sync ([`sync_heaps`]) leaves the records the title copies into them to the draws, as it leaves those
+/// of draws' tables made afresh (`host::HostHeap::copied_tabled`). A slot counts as covered for [`COVER_FRAMES`]
+/// frames after a described table was last made over it: a slot of the transient pages no described table takes any
+/// more goes back to the sync.
+///
+/// A stamp per slot: the frame plus one, in 32 bits (0: never covered).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Coverage(Box<[std::sync::atomic::AtomicU32]>);
+
+/// Frames for which a slot a described table was made over stays covered ([`Coverage`]).
+const COVER_FRAMES: u32 = 8;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Coverage {
+    /// For a heap of `count` slots, none covered.
+    pub(crate) fn new(count: u32) -> Self {
+        Coverage((0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+    }
+
+    /// A described table whose first slot is `first` was made in `frame`, its layout naming `entries` (each an
+    /// index from `first`, `crate::tablefill::INDEX`, with its class above): those slots are covered (those past the
+    /// heap are not).
+    pub(crate) fn cover(&self, first: u32, entries: &[u32], frame: u64) {
+        let stamp = (frame as u32).wrapping_add(1).max(1);
+        for &e in entries {
+            if let Some(slot) = first.checked_add(e & crate::tablefill::INDEX).and_then(|i| self.0.get(i as usize)) {
+                slot.store(stamp, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether slot `index` is covered in `frame`.
+    pub(crate) fn covers(&self, index: u32, frame: u64) -> bool {
+        let Some(slot) = self.0.get(index as usize) else {
+            return false;
+        };
+        let stamp = slot.load(std::sync::atomic::Ordering::Relaxed);
+        stamp != 0 && (frame as u32).wrapping_add(1).wrapping_sub(stamp) <= COVER_FRAMES
+    }
+}
+
+/// Whether the heaps' sync leaves the record in slot `index` to the described tables in `frame`: only where a
+/// coverage is kept (`VICTORY_TABLES`: none without the part, and then every slot is synced as before) and covers it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn sync_leaves(coverage: Option<&Coverage>, index: u32, frame: u64) -> bool {
+    coverage.is_some_and(|c| c.covers(index, frame))
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -778,6 +843,8 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// Records left to described tables ([`sync_leaves`]).
+    left: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -836,6 +903,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::tablefill::line(frames);
     let [twins, moved, lost, biased] =
         [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
@@ -2236,6 +2304,10 @@ fn record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    // A persistent table written (`VICTORY_TABLES`): its description is found again.
+    if crate::tablefill::on() {
+        crate::tablefill::written(handle, 32);
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2476,6 +2548,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        // Persistent tables written (`VICTORY_TABLES`): their descriptions are found again.
+        if crate::tablefill::on() {
+            crate::tablefill::written(dst, len);
+        }
         #[cfg(windows)]
         mirror_range(dst, count, step);
     }
@@ -2659,6 +2735,22 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+/// A shader-visible view heap of `count` slots in memory of its own, for tests.
+#[cfg(test)]
+pub(crate) fn test_view_heap(count: u32) -> This {
+    // (The plain description, with nothing after it that looks like a placement.)
+    let descs = [HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 }, HeapDesc { kind: 0, count: 0, flags: 0, nodes: 0 }];
+    let mut out = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), descs.as_ptr(), &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
+}
+
+/// The title writes `view` at `handle`, as its view creations do, for tests.
+#[cfg(test)]
+pub(crate) fn test_record(handle: u64, view: View) {
+    record(handle, view);
+}
 
 #[cfg(test)]
 mod tests {
@@ -3360,6 +3452,32 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// The heaps' sync and described tables (`VICTORY_TABLES`, the coverage decision): with nothing described (no
+    /// coverage kept: the part off, or no described table made yet) every slot is synced; a slot a described table's
+    /// layout names is left to the draws for a few frames after the table was last made over it, then synced again;
+    /// slots the layout does not name, and entries past the heap, are synced.
+    #[test]
+    fn the_sync_leaves_only_slots_a_described_table_covers() {
+        use crate::tablefill::{CBV, CLASS_SHIFT, UAV};
+        assert!((0..64).all(|i| !sync_leaves(None, i, 100)), "nothing described: everything synced");
+        let c = Coverage::new(16);
+        assert!((0..16).all(|i| !sync_leaves(Some(&c), i, 0)), "nothing covered yet");
+        // A table from slot 4 naming its entries 0, 2 (a constant view) and 3 (unordered), and one past the heap.
+        c.cover(4, &[0, 2 | CBV << CLASS_SHIFT, 3 | UAV << CLASS_SHIFT, 30], 100);
+        for i in [4, 6, 7] {
+            assert!(sync_leaves(Some(&c), i, 100), "slot {i}");
+        }
+        for i in [3, 5, 8, 34] {
+            assert!(!sync_leaves(Some(&c), i, 100), "slot {i}: not named");
+        }
+        assert!(sync_leaves(Some(&c), 4, 100 + u64::from(COVER_FRAMES)), "for a few frames");
+        assert!(!sync_leaves(Some(&c), 4, 101 + u64::from(COVER_FRAMES)), "then synced again");
+        // Made again: covered again.
+        c.cover(4, &[0], 200);
+        assert!(sync_leaves(Some(&c), 4, 200));
+        assert!(!sync_leaves(Some(&c), 6, 200), "not named by the table made now");
     }
 }
 

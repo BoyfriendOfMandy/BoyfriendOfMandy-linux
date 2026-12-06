@@ -591,8 +591,8 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
-    COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
-    GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
+    COMPUTE_TABLE compute_table_bound = state::compute_table, (slot: u32, handle: u64);
+    GRAPHICS_TABLE graphics_table_bound = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
@@ -617,6 +617,33 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
+    COMPUTE_TABLE_FILLED compute_table_filled = table_filled::<true>, (slot: u32, handle: u64, layout: u64, serial: u64);
+    GRAPHICS_TABLE_FILLED graphics_table_filled = table_filled::<false>, (slot: u32, handle: u64, layout: u64, serial: u64);
+}
+
+/// The title binds a view table: written down with the fill its thread made of the table just before, if any
+/// (`crate::tablefill::noted`, taken here at the title's call on the title's thread; never without `VICTORY_TABLES`),
+/// for the thread of ours that translates the bind ([`table_filled`]).
+extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    match crate::tablefill::noted(handle) {
+        Some(fill) => compute_table_filled(this, slot, handle, fill.layout, fill.serial),
+        None => compute_table_bound(this, slot, handle),
+    }
+}
+
+/// As [`compute_table`], for the graphics root.
+extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+    match crate::tablefill::noted(handle) {
+        Some(fill) => graphics_table_filled(this, slot, handle, fill.layout, fill.serial),
+        None => graphics_table_bound(this, slot, handle),
+    }
+}
+
+/// A table bound with the fill the title's thread made of it, translated on `list` (`crate::draw`'s
+/// `State::set_table_filled`).
+fn table_filled<const COMPUTE: bool>(list: This, slot: u32, handle: u64, layout: u64, serial: u64) {
+    let fill = crate::tablefill::Fill { layout, serial };
+    super::with_binding(list, |s| s.set_table_filled(COMPUTE, slot, handle, Some(fill)));
 }
 
 const fn after(n: u64) -> u64 {
@@ -1258,5 +1285,48 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// The ops of a stream, with their words.
+    fn ops(words: &[u64]) -> Vec<(u64, Vec<u64>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            let (op, len) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+            out.push((op, words[i + 1..i + 1 + len].to_vec()));
+            i += 1 + len;
+        }
+        out
+    }
+
+    /// A table bind is written down as before without `VICTORY_TABLES` (the decision: off, the old call), and with it
+    /// as a bind with the fill the title's thread made of that table just before, taken at the call; a bind of a table
+    /// with no fill noted is written down as before either way.
+    #[test]
+    fn a_table_bind_goes_with_its_fill_only_with_the_part() {
+        let list: This = Box::into_raw(super::super::boxed(0, std::ptr::null(), true)).cast_const().cast();
+        front(list).begin(0, std::ptr::null());
+        let layout = [0u8; 24];
+        let at = layout.as_ptr() as u64;
+        for on in [false, true] {
+            let _on = crate::tablefill::OnForTest::set(on);
+            front(list).words.clear();
+            crate::tablefill::filled(0x1000, at);
+            compute_table(list, 3, 0x1000);
+            graphics_table(list, 4, 0x2000);
+            let written = ops(&front(list).words);
+            assert_eq!(written.len(), 2, "on {on}");
+            if on {
+                assert_eq!(written[0].0, Plain::COMPUTE_TABLE_FILLED as u64);
+                assert_eq!(written[0].1[..3], [3, 0x1000, at]);
+            } else {
+                assert_eq!(written[0], (Plain::COMPUTE_TABLE as u64, vec![3, 0x1000]), "off: the old call");
+            }
+            assert_eq!(written[1], (Plain::GRAPHICS_TABLE as u64, vec![4, 0x2000]), "no fill: as before");
+        }
+        crate::tablefill::forget_note();
+        front(list).leave();
+        // SAFETY: made by `Box::into_raw` above, and nothing uses it now.
+        drop(unsafe { Box::from_raw(list.cast_mut().cast::<List>()) });
     }
 }

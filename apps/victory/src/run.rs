@@ -655,6 +655,15 @@ pub fn run(
     // 3. the copy-backs (VICTORY_COPYBACK, part A4: victory_loader::copyback, victory_hle::copyback_front).
     // A function two groups want is placed by one; the other hears of it through the first's handlers (as the
     // pager's creation and lock tell the finals' handlers above).
+    // 1. The table fills (VICTORY_TABLES=1 or VICTORY_ARCH=new; off without them, and never turned by the A/B): the
+    // title's two fill functions detoured where the build's bytes match, both or neither, each run as it was and the
+    // fill told to the layer; the persistent tables' array placed with them. The log says hooked, or why not.
+    #[cfg(windows)]
+    if execute && victory_loader::tables::wanted() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::tables_front::install(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

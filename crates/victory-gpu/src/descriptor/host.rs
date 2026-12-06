@@ -263,6 +263,9 @@ pub(crate) struct HostHeap {
     /// took ([`notice_per_heap`]); at first the newest when it was made
     /// (none before concerns a slot of it).
     notice_cursor: std::sync::atomic::AtomicU64,
+    /// The title slots described tables were made over (`VICTORY_TABLES`, `super::stage`): made at the first, none
+    /// without the part ([`HostHeap::cover_described`]).
+    described: std::sync::OnceLock<super::Coverage>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -3267,6 +3270,7 @@ impl HostHeap {
             spanned: Slots::new((count + extra) as usize),
             sampled: Slots::new(if sampler || !sampled_first() { 0 } else { count as usize }),
             notice_cursor: std::sync::atomic::AtomicU64::new(NOTICES.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            described: std::sync::OnceLock::new(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4772,6 +4776,21 @@ impl HostHeap {
         } else {
             textures.remove(index);
         }
+    }
+
+    /// A described table (`VICTORY_TABLES`, `super::stage`) whose first title slot is `first` was made into a range of
+    /// its own in `frame`, its layout naming `entries` (from `first`): the heaps' sync leaves those title slots to the
+    /// draws ([`super::Coverage`]). Its range is the table's cached host range: the draws of the list that read the
+    /// table again find it by its key (`crate::draw`'s `State::tables`) and bind it with one value.
+    pub(crate) fn cover_described(&self, first: u32, entries: &[u32], frame: u64) {
+        if !entries.is_empty() {
+            self.described.get_or_init(|| super::Coverage::new(self.count)).cover(first, entries, frame);
+        }
+    }
+
+    /// The title slots described tables cover, if any was made ([`HostHeap::cover_described`]).
+    pub(crate) fn coverage(&self) -> Option<&super::Coverage> {
+        self.described.get()
     }
 
     /// Title slot `index` lies in a table a draw reads or had made afresh:
