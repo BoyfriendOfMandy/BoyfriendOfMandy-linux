@@ -33,6 +33,7 @@ pub struct Sys {
 const SYS_CLOSE: i64 = 3;
 const SYS_MMAP: i64 = 9;
 const SYS_MUNMAP: i64 = 11;
+const SYS_MREMAP: i64 = 25;
 const SYS_IOCTL: i64 = 16;
 const SYS_MADVISE: i64 = 28;
 const SYS_FTRUNCATE: i64 = 77;
@@ -131,6 +132,24 @@ impl Sys {
         let got = unsafe { (self.syscall)(number, a, b, c, d, e, f) };
         // SAFETY: the C library's `errno` of this thread.
         if got == -1 { Err(unsafe { *(self.errno)() }) } else { Ok(got as usize) }
+    }
+
+    /// The host's `mremap` to a fixed address (`MREMAP_MAYMOVE | MREMAP_FIXED`): the pages of `[from, from + len)`
+    /// moved to `to`, whatever was mapped there replaced, and `from` left a hole. Where they went, or the
+    /// C library's `errno`. The placement probe (victory-gpu `place_probe`) moves the driver's mapping of card
+    /// memory with it, to an address Wine gave the process, and back.
+    pub fn relocate(&self, from: usize, len: usize, to: usize) -> Result<usize, i32> {
+        const MREMAP_MAYMOVE: usize = 1;
+        const MREMAP_FIXED: usize = 2;
+        self.call(SYS_MREMAP, [from, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, to, 0])
+    }
+
+    /// Private zeroed memory, readable and writable, at `[at, at + len)` (an anonymous mapping at a fixed address):
+    /// what was mapped there goes. A range [`Sys::relocate`] moved pages out of gets pages again this way.
+    pub fn fill_anonymous(&self, at: usize, len: usize) -> Result<usize, i32> {
+        const PROT_READ_WRITE: usize = 3;
+        const MAP_PRIVATE_ANONYMOUS_FIXED: usize = 2 | 0x20 | 0x10;
+        self.call(SYS_MMAP, [at, len, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS_FIXED, usize::MAX, 0])
     }
 }
 
@@ -753,6 +772,39 @@ mod tests {
 
     const MAP_PRIVATE_ANONYMOUS_FIXED: usize = 2 | 0x20 | 0x10;
     const MAP_FIXED: usize = 0x10;
+
+    /// What the placement probe does with a mapping, on plain memory: the bytes move with the pages to the address
+    /// asked for, over what was there; the old address is a hole until it is filled again, zeroed; and the pages
+    /// move back the same way.
+    #[test]
+    fn a_mapping_moves_to_a_fixed_address_and_back() {
+        let sys = sys();
+        let len = 4 * PAGE;
+        let anywhere = |len| sys.call(SYS_MMAP, [0, len, 3, 2 | 0x20, usize::MAX, 0]).unwrap();
+        let (from, to) = (anywhere(len), anywhere(len));
+        // SAFETY: both ranges were just mapped readable and writable, `len` bytes each.
+        let (a, b) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u8, len), std::slice::from_raw_parts_mut(to as *mut u8, len)) };
+        a.iter_mut().enumerate().for_each(|(i, x)| *x = (i * 7 + 1) as u8);
+        b.fill(0xee);
+        assert_eq!(sys.relocate(from, len, to), Ok(to));
+        // SAFETY: the pages are at `to` now.
+        let moved = unsafe { std::slice::from_raw_parts(to as *const u8, len) };
+        assert!(moved.iter().enumerate().all(|(i, &x)| x == (i * 7 + 1) as u8), "the bytes went with the pages");
+        // The old address is a hole: nothing is mapped there (a fixed move with no room asked for would fail).
+        assert_eq!(sys.call(SYS_MMAP, [from, len, 3, 2 | 0x20 | 0x10_0000, usize::MAX, 0]), Ok(from), "MAP_FIXED_NOREPLACE finds it free");
+        sys.call(SYS_MUNMAP, [from, len, 0, 0, 0, 0]).unwrap();
+        // Back, then the range they left is filled again, zeroed.
+        assert_eq!(sys.relocate(to, len, from), Ok(from));
+        assert_eq!(sys.fill_anonymous(to, len), Ok(to));
+        // SAFETY: both ranges are mapped again.
+        let (back, filled) = unsafe { (std::slice::from_raw_parts(from as *const u8, len), std::slice::from_raw_parts(to as *const u8, len)) };
+        assert!(back.iter().enumerate().all(|(i, &x)| x == (i * 7 + 1) as u8));
+        assert!(filled.iter().all(|&x| x == 0));
+        sys.call(SYS_MUNMAP, [from, len, 0, 0, 0, 0]).unwrap();
+        sys.call(SYS_MUNMAP, [to, len, 0, 0, 0, 0]).unwrap();
+        // A move the kernel refuses says why (an address that is not page-aligned: EINVAL).
+        assert_eq!(sys.relocate(from + 1, len, to), Err(22));
+    }
 
     /// A tracker, files of sixteen blocks and room for 256 blocks of views of
     /// them: a reservation, as the title's spaces are under Wine.

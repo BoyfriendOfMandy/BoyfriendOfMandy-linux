@@ -1012,6 +1012,9 @@ extern "system" fn present(
     // hooks' frame ends, whose map names their areas.)
     #[cfg(windows)]
     crate::flush::presented();
+    // (`VICTORY_PLACE_PROBE=1`: the probe starts once, on a thread of its own: one load without it.)
+    #[cfg(windows)]
+    crate::place_probe::presented();
     // (The event census's frame, before the memory hooks' too.)
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::event_check::presented();
