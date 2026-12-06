@@ -775,35 +775,60 @@ mod tests {
 
     /// What the placement probe does with a mapping, on plain memory: the bytes move with the pages to the address
     /// asked for, over what was there; the old address is a hole until it is filled again, zeroed; and the pages
-    /// move back the same way.
+    /// move back the same way. In a child process of its own: in this one, other tests' threads map memory at the
+    /// same time and may take the hole (as they did on CI). The child allocates nothing and says which check failed
+    /// by its exit status.
     #[test]
     fn a_mapping_moves_to_a_fixed_address_and_back() {
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
         let sys = sys();
         let len = 4 * PAGE;
-        let anywhere = |len| sys.call(SYS_MMAP, [0, len, 3, 2 | 0x20, usize::MAX, 0]).unwrap();
-        let (from, to) = (anywhere(len), anywhere(len));
-        // SAFETY: both ranges were just mapped readable and writable, `len` bytes each.
-        let (a, b) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u8, len), std::slice::from_raw_parts_mut(to as *mut u8, len)) };
-        a.iter_mut().enumerate().for_each(|(i, x)| *x = (i * 7 + 1) as u8);
-        b.fill(0xee);
-        assert_eq!(sys.relocate(from, len, to), Ok(to));
-        // SAFETY: the pages are at `to` now.
-        let moved = unsafe { std::slice::from_raw_parts(to as *const u8, len) };
-        assert!(moved.iter().enumerate().all(|(i, &x)| x == (i * 7 + 1) as u8), "the bytes went with the pages");
-        // The old address is a hole: nothing is mapped there (a fixed move with no room asked for would fail).
-        assert_eq!(sys.call(SYS_MMAP, [from, len, 3, 2 | 0x20 | 0x10_0000, usize::MAX, 0]), Ok(from), "MAP_FIXED_NOREPLACE finds it free");
-        sys.call(SYS_MUNMAP, [from, len, 0, 0, 0, 0]).unwrap();
-        // Back, then the range they left is filled again, zeroed.
-        assert_eq!(sys.relocate(to, len, from), Ok(from));
-        assert_eq!(sys.fill_anonymous(to, len), Ok(to));
-        // SAFETY: both ranges are mapped again.
-        let (back, filled) = unsafe { (std::slice::from_raw_parts(from as *const u8, len), std::slice::from_raw_parts(to as *const u8, len)) };
-        assert!(back.iter().enumerate().all(|(i, &x)| x == (i * 7 + 1) as u8));
-        assert!(filled.iter().all(|&x| x == 0));
-        sys.call(SYS_MUNMAP, [from, len, 0, 0, 0, 0]).unwrap();
-        sys.call(SYS_MUNMAP, [to, len, 0, 0, 0, 0]).unwrap();
-        // A move the kernel refuses says why (an address that is not page-aligned: EINVAL).
-        assert_eq!(sys.relocate(from + 1, len, to), Err(22));
+        // SAFETY: the child makes system calls on memory of its own and leaves with `_exit`.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let fail = |n: i32| -> ! { unsafe { _exit(n) } };
+            let anywhere = || sys.call(SYS_MMAP, [0, len, 3, 2 | 0x20, usize::MAX, 0]).unwrap_or_else(|_| fail(10));
+            let (from, to) = (anywhere(), anywhere());
+            // SAFETY: both ranges were just mapped readable and writable, `len` bytes each.
+            unsafe {
+                for i in 0..len {
+                    (from as *mut u8).add(i).write((i * 7 + 1) as u8);
+                    (to as *mut u8).add(i).write(0xee);
+                }
+            }
+            let moved_right = |at: usize| (0..len).all(|i| unsafe { (at as *const u8).add(i).read() } == (i * 7 + 1) as u8);
+            if sys.relocate(from, len, to) != Ok(to) {
+                fail(11);
+            }
+            if !moved_right(to) {
+                fail(12); // the bytes did not go with the pages
+            }
+            // The old address is a hole: a mapping that must not replace anything finds it free.
+            if sys.call(SYS_MMAP, [from, len, 3, 2 | 0x20 | 0x10_0000, usize::MAX, 0]) != Ok(from) {
+                fail(13);
+            }
+            if sys.relocate(to, len, from) != Ok(from) || !moved_right(from) {
+                fail(14); // back, over what was put there
+            }
+            if sys.fill_anonymous(to, len) != Ok(to) || !(0..len).all(|i| unsafe { (to as *const u8).add(i).read() } == 0) {
+                fail(15); // the range they left, filled again and zeroed
+            }
+            if sys.relocate(from + 1, len, to) != Err(22) {
+                fail(16); // a move the kernel refuses says why (not page-aligned: EINVAL)
+            }
+            fail(0);
+        }
+        let mut status = 0;
+        // SAFETY: the child just made.
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        // A normal exit puts its code in bits 8-15.
+        assert_eq!(status & 0x7f, 0, "the child ended by a signal: {status:#x}");
+        assert_eq!((status >> 8) & 0xff, 0, "the child's failed check (see its numbers above)");
     }
 
     /// A tracker, files of sixteen blocks and room for 256 blocks of views of
