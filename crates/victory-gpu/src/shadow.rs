@@ -24,6 +24,12 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+// heap feed (`crate::heapfeed`, VICTORY_HEAP_FEED): the fed graphics heap's copy.
+mod fed;
+#[cfg(test)]
+pub(crate) use fed::fed_unbacked;
+pub(crate) use fed::{fed_copy, heap_title_buffer};
+
 struct Copied {
     /// Per page of title memory from the copy's start: the write-watch
     /// asking after which it was last copied (0: never).
@@ -254,6 +260,11 @@ pub(crate) struct Shadow {
     /// write lock's close) and nothing else does; what shaders write is not snapshotted, compared, fetched or put
     /// back (as for `gpu_only`).
     taken: bool,
+    /// heap feed (`crate::heapfeed`): the fed graphics heap's copy. Never
+    /// brought up to date from title memory by the write tracking (its
+    /// bytes come at the title's statements), and what shaders write in it
+    /// is never compared, fetched or landed.
+    fed: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1031,6 +1042,11 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     // hold it (per-frame review 2026-12-01).
     let over = carded_over(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), dst, len);
     for shadow in over {
+        // heap feed: the fed copy takes it as a write of ours
+        // (`crate::heapfeed::layer_wrote`, at the copy's own step).
+        if shadow.fed {
+            continue;
+        }
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -4905,6 +4921,12 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // heap feed: nothing to bring up; what the card buffer holds went up
+        // at the title's statements (the copy is kept for the run).
+        if self.fed {
+            crate::heapfeed::refreshed(list, address, len);
+            return;
+        }
         // Memory only the GPU uses (`crate::watch::gpu_only`): the title has
         // nothing to bring up; only kept alive with the list, as the step
         // would have kept it.
@@ -5002,6 +5024,7 @@ impl Shadow {
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
             held: Default::default(),
             taken,
+            fed: false,
         }
     }
 
@@ -5032,6 +5055,13 @@ impl Shadow {
         // GPU's memory (`gpu_only`, or a taken buffer's, larp port): nothing of
         // it goes back either.
         if self.place.is_some() || self.gpu_only || self.taken {
+            return;
+        }
+        // heap feed: what shaders write in the fed heap stays on the card,
+        // its only copy: no snapshot, compare, fetch or landing, and no wait.
+        if self.fed {
+            self.written.store(true, Ordering::Relaxed);
+            crate::heapfeed::writes_left(len.min(self.left(address)));
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -5853,8 +5883,9 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::re_mem::refresh_asked(self, self.mapped, address, len);
         // In place: the card reads title memory itself. Only the GPU's
-        // memory: the title wrote nothing there.
-        if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
+        // memory: the title wrote nothing there. (heap feed: the fed copy's
+        // bytes come at the title's statements, never from here.)
+        if self.place.is_some() || self.gpu_only || self.fed || crate::watch::gpu_only(address, address + len) {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5910,7 +5941,8 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
+        // (heap feed: the fed copy is never refreshed.)
+        if self.place.is_some() || self.gpu_only || self.fed || crate::watch::gpu_only(address, address + len) {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7495,11 +7527,21 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // heap feed: a range of the fed graphics heap has its one copy, once it
+    // is made (one load without the switch).
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
+        return Some(fed.clone());
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().find(address, end).and_then(|(_, e)| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // heap feed: every range of the graphics heap's title buffer gets the
+    // heap's one copy, made at the first ask (one load without the switch).
+    if let Some(fed) = crate::heapfeed::lookup(address, len) {
+        return Some(fed);
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);

@@ -6316,6 +6316,13 @@ impl State {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
                         }
+                        // heap feed (`crate::heapfeed`): constants of the fed
+                        // graphics heap on 256 bytes are bound where they are
+                        // in its card buffer (one load without the switch).
+                        if let Some((buffer, gpu)) = crate::heapfeed::constants_in_place(address, size) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         let Some((buffer, gpu)) =
                             list.constants(address as *const u8, size as usize, slot)

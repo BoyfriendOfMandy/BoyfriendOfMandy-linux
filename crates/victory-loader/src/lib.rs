@@ -29,6 +29,9 @@ pub mod finals;
 pub mod frame_rate;
 pub mod flush_hook;
 pub mod glass_ssr;
+/// `VICTORY_HEAP_FEED=1`: the title's statements that a range of its graphics heap is written, detoured
+/// (victory-gpu `heapfeed`).
+pub mod heap_events;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

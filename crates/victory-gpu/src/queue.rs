@@ -878,6 +878,10 @@ impl Written {
                 // are not there are skipped, written pages are told.
                 #[cfg(windows)]
                 crate::host::copy_mapped(at, src as *const u8, bytes, true);
+                // heap feed: into the fed graphics heap, a write of ours that
+                // goes up (two loads without it).
+                #[cfg(windows)]
+                crate::heapfeed::layer_wrote(at as usize, bytes);
                 // SAFETY: without a host GPU nothing else maps title memory;
                 // both ranges were checked against their buffers when recorded.
                 #[cfg(not(windows))]
@@ -914,6 +918,9 @@ impl Written {
         crate::event_check::told(at as usize, bytes, crate::event_check::Writer::LayerCopy);
         // A fence's value: the events waiting for it are set.
         crate::fence::written(at as usize, bytes);
+        // heap feed: into the fed graphics heap, a write of ours that goes up
+        // (two loads without it).
+        crate::heapfeed::layer_wrote(at as usize, bytes);
     }
 }
 
@@ -1019,6 +1026,8 @@ extern "system" fn present(
     // (The larp port's final copy classes, a line every 300 presents while the loader's hooks are placed.)
     #[cfg(windows)]
     crate::finals::presented();
+    // (`VICTORY_HEAP_FEED=1`: the fed graphics heap's line every 300 presents; one load without it.)
+    crate::heapfeed::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::root_callers::presented();
     // (The event census's frame, before the memory hooks' too.)

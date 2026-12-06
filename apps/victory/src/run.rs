@@ -534,14 +534,63 @@ pub fn run(
     // that one function becomes a jump to the layer's handler, its bytes compared first by their hash. The
     // log says hooked, no hash, another build, or off. Only a hook that took turns the layer's side on.
     #[cfg(windows)]
-    if execute {
+    let flush_hooked = if execute {
         use victory_loader::flush_hook::{Hooked, apply_asked};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet; the handler takes the function's two
         // arguments, keeps every register, and is part of this program.
-        match unsafe { apply_asked(image.base(), size, victory_hle::title_flush::handler()) } {
+        let done = unsafe { apply_asked(image.base(), size, victory_hle::title_flush::handler()) };
+        match done {
             Some(Hooked::Done) => victory_hle::title_flush::hooked(),
             _ => victory_hle::title_flush::not_hooked(),
+        }
+        done
+    } else {
+        None
+    };
+    // The title's graphics heap fed as one buffer in the card's memory (VICTORY_HEAP_FEED=1 or VICTORY_LARP=1;
+    // off without them, read once: the A/B cannot turn it). Its statements come through detours of their
+    // functions, all checked by hash before any is written, and its main one, the cache write-back, through the
+    // flush hook's handler (hooked here, after the detours, if VICTORY_FLUSH_HOOK did not). Only with every one in
+    // is the heap fed (until then each detour only calls its function), and only then are the constant uploads
+    // patched to 256 bytes (unless VICTORY_HEAP_FEED_FILLS=1). The log says which.
+    #[cfg(windows)]
+    if execute && victory_loader::heap_events::wanted() {
+        use victory_loader::flush_hook::{Hooked, SITES, apply};
+        use victory_loader::heap_events::{Sinks, align_constants, align_wanted_from, install, written_back};
+        let size = image.info().size_of_image as usize;
+        let sinks = Sinks {
+            on: victory_hle::heap_feed::on,
+            written: victory_hle::heap_feed::written_code,
+            cards_own: victory_hle::heap_feed::cards_own,
+            regions: victory_hle::heap_feed::regions,
+            transient_pool: victory_hle::heap_feed::transient_pool,
+            flipped: victory_hle::heap_feed::flipped,
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let installed = unsafe { install(image.base(), size, sinks) }.is_ok();
+        let write_back = installed
+            && match flush_hooked {
+                Some(Hooked::Done) => true,
+                None => {
+                    // SAFETY: as the flush hook above.
+                    let done = unsafe { apply(image.base(), size, &SITES[0], victory_hle::title_flush::handler()) };
+                    done == Hooked::Done
+                }
+                Some(_) => false,
+            };
+        if write_back {
+            victory_hle::title_flush::feed_to(written_back);
+            victory_hle::heap_feed::hooked();
+            if align_wanted_from(std::env::var("VICTORY_HEAP_FEED_FILLS").ok().as_deref()) {
+                // SAFETY: as above.
+                unsafe { align_constants(image.base(), size) };
+            }
+        } else if installed {
+            tracing::warn!(
+                "heap events: the cache write-back is not hooked (the flush hook's site was refused); the graphics heap \
+                 is not fed, its detours only call their functions"
+            );
         }
     }
     // The sizes of root views from the engine's own setters (VICTORY_ROOT_SIZES=1, VICTORY_LARP=1, or the A/B
@@ -1246,5 +1295,22 @@ mod flush_hook_tests {
             assert_eq!(of, (0..100).map(|i| ((t << 40) | (i * 64), 64)).collect::<Vec<_>>());
         }
         assert_eq!(out.len(), 500);
+    }
+}
+
+/// The fed graphics heap's two halves (victory-loader `heap_events`, victory-gpu `heapfeed`) number the title's
+/// statements alike: the loader hands over a number, the layer counts by it.
+#[cfg(test)]
+mod heap_feed_tests {
+    #[test]
+    fn the_loader_and_the_layer_number_the_statements_alike() {
+        let layer = victory_hle::heap_feed::EVENT_NAMES;
+        let loader = victory_loader::heap_events::event::NAMES;
+        assert_eq!(&layer[..loader.len()], &loader[..]);
+        for (code, name) in loader.iter().enumerate() {
+            let event = victory_hle::heap_feed::Event::from_code(code as u8).expect("one of the loader's");
+            assert_eq!(layer[event as usize], *name);
+        }
+        assert_eq!(victory_hle::heap_feed::Event::from_code(loader.len() as u8), None, "the layer's own is not the loader's");
     }
 }
