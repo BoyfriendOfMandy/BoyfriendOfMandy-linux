@@ -50,13 +50,14 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static FILLS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// Where the write-combined heap's events of a creation and a lock go, if
-/// its port asks for them: `creating(bind, mem flags, allocates, data)`,
-/// `created(buffer, ok)`, `locked(lock)`.
+/// its port asks for them (victory-gpu `wcheap`, the same handlers its own
+/// detours call): `create(buffer, init, None)` before the creation and
+/// `create(buffer, init, Some(ok))` after it, `locked(lock)` after a lock
+/// that succeeded.
 #[derive(Clone, Copy)]
 pub struct WcheapEvents {
-    pub creating: fn(u16, u16, bool, bool),
-    pub created: fn(usize, bool),
-    pub locked: fn(usize),
+    pub create: unsafe fn(usize, usize, Option<bool>),
+    pub locked: unsafe fn(usize),
 }
 
 static WCHEAP: OnceLock<WcheapEvents> = OnceLock::new();
@@ -135,21 +136,15 @@ pub(crate) extern "system" fn create(buf: usize, init: usize) -> u64 {
     let wcheap = WCHEAP.get();
     if let Some(w) = wcheap {
         // SAFETY: the buffer the title passed and its initial data, alive for
-        // this call; its bind and memory flags are set before the call.
-        let (bind, flags, allocates, data) = unsafe {
-            (
-                get::<u16>(buf + 0xE),
-                get::<u16>(buf + 0x10),
-                init == 0 || get::<u64>(init + 0x10) == 0,
-                init != 0 && get::<u64>(init) != 0,
-            )
-        };
-        (w.creating)(bind, flags, allocates, data);
+        // this call, as the handler's own detour passes them.
+        unsafe { (w.create)(buf, init, None) };
     }
-    // SAFETY: as above.
+    // SAFETY: the buffer the title passed and its initial data, alive for
+    // this call.
     let ok = unsafe { create_buffer(buf, init) };
     if let Some(w) = wcheap {
-        (w.created)(buf, ok);
+        // SAFETY: as above.
+        unsafe { (w.create)(buf, init, Some(ok)) };
     }
     u64::from(ok)
 }
@@ -397,7 +392,9 @@ pub(crate) extern "system" fn lock(lock: usize) -> u64 {
     // call.
     let ok = unsafe { lock_resource(lock) };
     if ok && let Some(w) = WCHEAP.get() {
-        (w.locked)(lock);
+        // SAFETY: the lock that just succeeded, as the handler's own detour
+        // passes it.
+        unsafe { (w.locked)(lock) };
     }
     u64::from(ok)
 }

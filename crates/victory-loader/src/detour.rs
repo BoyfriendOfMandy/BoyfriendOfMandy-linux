@@ -105,32 +105,6 @@ pub enum Error {
     Reach(usize),
     #[error("Windows would not change a page's protection")]
     Protect,
-    #[error("a patch puts {0} bytes over {1}: not as many as it replaces")]
-    Unlike(usize, usize),
-}
-
-/// Bytes of the title rewritten in place (`patch`): where, how many, their
-/// BLAKE3 hash, and what goes there instead, as many bytes of ours. Whole
-/// instructions over whole instructions of the same length, so that nothing
-/// that jumps into the function lands inside one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Patch {
-    pub at: usize,
-    pub len: usize,
-    pub hash: &'static str,
-    pub new: &'static [u8],
-}
-
-/// Whether `patch` can be applied as it is written: some bytes, as many new
-/// as old, its hash well formed.
-pub fn patch_well_formed(patch: &Patch) -> Result<(), Error> {
-    if patch.len == 0 || patch.new.len() != patch.len {
-        return Err(Error::Unlike(patch.new.len(), patch.len));
-    }
-    if !hash_ok(patch.hash) {
-        return Err(Error::NoHash);
-    }
-    Ok(())
 }
 
 /// The bytes `patch` replaces in an image of `size` bytes at `base`, once
@@ -149,45 +123,6 @@ pub unsafe fn patched(base: usize, size: usize, patch: &Patch) -> Result<&'stati
         return Err(Error::Differs);
     }
     Ok(there)
-}
-
-/// Writes `patch`'s bytes over the ones it names in the image of `size`
-/// bytes at `base`, once their hash matches; on an error nothing changed.
-///
-/// # Safety
-/// `size` bytes at `base` are a mapped image whose code no thread runs yet;
-/// the patch's bytes are whole instructions of the one build it is for.
-#[cfg(windows)]
-pub unsafe fn patch(base: usize, size: usize, patch: &Patch) -> Result<(), Error> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    // SAFETY: by the caller.
-    unsafe { patched(base, size, patch) }?;
-    let at = base + patch.at;
-    let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: bytes of the mapped image (by the caller, no thread runs
-    // them), made writable for this and given their protection back.
-    unsafe {
-        let mut old = 0u32;
-        if VirtualProtect(at as *const _, patch.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(Error::Protect);
-        }
-        std::ptr::copy_nonoverlapping(patch.new.as_ptr(), at as *mut u8, patch.len);
-        VirtualProtect(at as *const _, patch.len, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len);
-    }
-    Ok(())
-}
-
-/// Stand-in off Windows: nothing is ever patched.
-///
-/// # Safety
-/// None needed.
-#[cfg(not(windows))]
-pub unsafe fn patch(_: usize, _: usize, _: &Patch) -> Result<(), Error> {
-    Err(Error::Protect)
 }
 
 /// Whether `hash` is 64 lower-case hex characters.
@@ -723,8 +658,8 @@ mod tests {
         let hash = leak_hash(b"x");
         let patch = |len, new: &'static [u8]| Patch { at: 0, len, hash, new };
         assert_eq!(patch_well_formed(&patch(6, &[1, 2, 3, 4, 5, 6])), Ok(()));
-        assert_eq!(patch_well_formed(&patch(6, &[1, 2, 3, 4, 5])), Err(Error::Unlike(5, 6)));
-        assert_eq!(patch_well_formed(&patch(0, &[])), Err(Error::Unlike(0, 0)));
+        assert_eq!(patch_well_formed(&patch(6, &[1, 2, 3, 4, 5])), Err(Error::PatchLength { len: 6, new: 5 }));
+        assert_eq!(patch_well_formed(&patch(0, &[])), Err(Error::PatchLength { len: 0, new: 0 }));
         let upper = Patch { hash: "B5F350944D522A7931D90CCF29586793029E98B63A69DBAC975909953924A23D", ..patch(1, &[0]) };
         assert_eq!(patch_well_formed(&upper), Err(Error::NoHash));
     }

@@ -633,8 +633,17 @@ pub fn run(
             taken_rings_making: layer::taken_rings_making,
             object_rings_making: layer::object_rings_making,
         };
+        // With the pager group placed, the title's creation and lock are its replacements: they tell the same
+        // handlers, and this group leaves those two functions alone (its hash check would refuse them).
+        let elsewhere = victory_hle::pager_front::placed();
+        if elsewhere {
+            victory_hle::pieces_front::set_wcheap(victory_hle::pieces_front::WcheapEvents {
+                create: layer::create,
+                locked: layer::locked,
+            });
+        }
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        if unsafe { victory_loader::finals::install(image.base(), size, sinks) }.is_ok() {
+        if unsafe { victory_loader::finals::install(image.base(), size, sinks, elsewhere) }.is_ok() {
             layer::hooked();
         }
     }

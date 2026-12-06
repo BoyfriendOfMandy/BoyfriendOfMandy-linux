@@ -306,13 +306,26 @@ pub struct Placed {
     pub creation: bool,
 }
 
+/// The hooks to place: all of [`plan`], or, when another group owns the title's creation and lock (`elsewhere`: the
+/// pager group replaces both whole, victory-hle `pieces_front`, and tells `sinks.create` and `sinks.locked` from its
+/// replacements), all but those two.
+fn plan_for(elsewhere: bool) -> Vec<(Hook, &'static Site, usize, bool)> {
+    plan().into_iter().filter(|(hook, ..)| !elsewhere || !matches!(hook, Hook::Create | Hook::Lock)).collect()
+}
+
 /// Hooks the functions of the table in the image of `size` bytes at `base`, each through the bytes its hash names,
-/// all checked before any is written, and tells `sinks` what they say. Says in the log what became of them.
+/// all checked before any is written, and tells `sinks` what they say. With `creation_and_lock_elsewhere` (the pager
+/// group placed: it replaced both), those two are left to it. Says in the log what became of them.
 ///
 /// # Safety
 /// The image is mapped at `base` and no title thread runs yet.
-pub unsafe fn install(base: usize, size: usize, sinks: Sinks) -> Result<Placed, crate::detour::Error> {
-    let plan = plan();
+pub unsafe fn install(
+    base: usize,
+    size: usize,
+    sinks: Sinks,
+    creation_and_lock_elsewhere: bool,
+) -> Result<Placed, crate::detour::Error> {
+    let plan = plan_for(creation_and_lock_elsewhere);
     for (_, site, _, _) in &plan {
         // SAFETY: by the caller.
         if let Err(why) = unsafe { crate::detour::displaced(base, size, site) } {
@@ -321,7 +334,8 @@ pub unsafe fn install(base: usize, size: usize, sinks: Sinks) -> Result<Placed, 
         }
     }
     let _ = SINKS.set(sinks);
-    let mut placed = Placed { hooks: 0, creation: false };
+    // (Told from the pager group's replacement when it owns the creation.)
+    let mut placed = Placed { hooks: 0, creation: creation_and_lock_elsewhere };
     for (hook, site, handler, needed) in plan {
         // SAFETY: by the caller; the site's bytes were checked above and the handlers take the functions'
         // arguments (at most four integers each).
@@ -383,6 +397,68 @@ mod tests {
         // The creation goes last, after the ring fill it needs.
         assert_eq!(plan[HOOKS - 1].0, Hook::Create);
         assert!(plan.iter().position(|p| p.0 == Hook::RingFill).unwrap() < HOOKS - 1);
+    }
+
+    /// Every group of title hooks that can be placed together (`VICTORY_LARP=1` places them all) writes title code
+    /// nowhere another writes: with the pager group placed (it owns the creation, the lock and the root view setters,
+    /// so this group and the root sizes leave them) and without it. The flush hook's site is in both.
+    #[test]
+    fn no_two_groups_placed_together_write_the_same_bytes() {
+        fn spans(pager: bool) -> Vec<(usize, usize, String)> {
+            let mut v: Vec<(usize, usize, String)> = Vec::new();
+            let mut site = |s: &Site, name: String| v.push((s.at, s.at + s.len, name));
+            for (hook, s, ..) in plan_for(pager) {
+                site(s, format!("finals {hook:?}"));
+            }
+            for (i, s) in crate::heap_events::TABLE.sites.iter().enumerate() {
+                site(s, format!("heap events {i}"));
+            }
+            site(
+                &Site { at: crate::flush_hook::SITES[0].at, len: crate::flush_hook::SITES[0].len, hash: "", rip_relative: &[] },
+                "flush hook".into(),
+            );
+            if pager {
+                for (name, s) in crate::pager::sites() {
+                    site(s, format!("pager {name}"));
+                }
+            } else {
+                site(&crate::root_sizes::GRAPHICS.site, "root sizes graphics".into());
+                site(&crate::root_sizes::COMPUTE.site, "root sizes compute".into());
+            }
+            let patches = crate::heap_events::ALIGNMENTS.iter().map(|p| (p, "heap events alignment"));
+            let loads = crate::pager::LOADS.iter().filter(|_| pager).map(|p| (p, "pager load"));
+            for (p, name) in patches.chain(loads) {
+                v.push((p.at, p.at + p.len, format!("{name} {:#x}", p.at)));
+            }
+            v
+        }
+        for pager in [false, true] {
+            let mut v = spans(pager);
+            assert!(v.len() > 30, "the groups' sites are all there ({})", v.len());
+            v.sort();
+            for pair in v.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "pager {pager}: {} and {} overlap", pair[0].2, pair[1].2);
+            }
+        }
+        // The negative control: with the pager placed and this group not leaving the creation and the lock to it,
+        // they meet.
+        let mut v: Vec<(usize, usize)> = plan_for(false).iter().map(|(_, s, ..)| (s.at, s.at + s.len)).collect();
+        v.extend(crate::pager::sites().iter().map(|(_, s)| (s.at, s.at + s.len)));
+        v.sort();
+        assert!(v.windows(2).any(|w| w[0].1 > w[1].0));
+    }
+
+    /// With the pager group placed (it replaced the creation and the lock whole), those two are left out and the
+    /// rest kept in order; without it, the whole plan.
+    #[test]
+    fn the_creation_and_the_lock_are_left_to_the_pager_group_when_it_owns_them() {
+        let all = plan_for(false);
+        assert_eq!(all.len(), HOOKS);
+        let rest = plan_for(true);
+        assert_eq!(rest.len(), HOOKS - 2);
+        assert!(rest.iter().all(|(hook, ..)| !matches!(hook, Hook::Create | Hook::Lock)));
+        let order: Vec<Hook> = all.iter().map(|p| p.0).filter(|h| !matches!(h, Hook::Create | Hook::Lock)).collect();
+        assert_eq!(rest.iter().map(|p| p.0).collect::<Vec<_>>(), order);
     }
 
     thread_local! {
