@@ -7747,6 +7747,10 @@ impl Host {
     /// (`crate::picked`).
     fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
+        // heap feed's notes: what the title stated so far goes into the fed
+        // copy's CPU side before what changed is taken below (nothing
+        // without them).
+        crate::heapfeed::drain_before_submission();
         if !crate::shadow::cards() {
             return None;
         }
