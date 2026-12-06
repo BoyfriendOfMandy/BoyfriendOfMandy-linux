@@ -62,6 +62,10 @@ Off by default. `VICTORY_ROOT_SIZE=<sites file>` turns it on.
   (pass under Wine). The detour itself has no unit test; the in-game log line
   `root size: setter detoured` and the counts are its check.
 
+**Update:** larp's per-thread pairing never matched here (setter and binds on
+different threads); replaced by an address lookup. Every attempt and its result is
+in `notes/ROOT-SIZE-TRIED-2026-12-06.md` — read it before changing the rule.
+
 ### Next steps
 
 1. One run with `VICTORY_ROOT_SIZE` set: confirm both setters detoured, how

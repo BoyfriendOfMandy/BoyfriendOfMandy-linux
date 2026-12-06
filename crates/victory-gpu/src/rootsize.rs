@@ -7,20 +7,36 @@
 //! sit in buffers that run on for megabytes past them. The engine knows the
 //! size: its setter stores it in the recording context before the bind.
 //!
-//! **Carried, not looked up** (larp's rule, `crates/larp-gpu/src/rootsize.rs`,
-//! GPL-3.0): what a setter stored is kept for the thread that ran it and its
-//! kind (graphics or compute), and the next root view bind of that kind on
-//! that thread takes it if it binds that very address; it is then used up.
-//! An address-to-size map gave sizes to binds the setters never saw.
+//! **Looked up by address, graphics only.** Every graphics setter call
+//! records the size it stored for the address it stored; a graphics root
+//! view bind at that address takes the largest size ever recorded for it.
+//! Compute binds stay unsized.
+//!
+//! *Tried first and dropped (2026-12-06, do not try again here):* larp's
+//! rule, "carried, not looked up" (`crates/larp-gpu/src/rootsize.rs`): the
+//! size kept for the thread that ran the setter and taken by the next bind
+//! of that address on that thread. In this layer it never matched once
+//! (runs rootsize-1..3: 15–34k setter calls a second, 0 binds sized): the
+//! engine's setter runs on one thread and the binds come later from other
+//! threads (the list threads), so a thread-local size is always stored over
+//! before a bind on its thread. The stored address is the one bound (the
+//! setter adds 0x4_0000_0000 to what it is given); sizes seen 0x7e520 to
+//! 0xff200.
+//!
+//! *The risk of the lookup* (why larp left it): a bind the setters never
+//! made can take a size an earlier view at that address had, and a buffer
+//! reused at an address with a larger view would be refreshed short. The
+//! largest size seen per address and graphics only narrow that; the log
+//! counts addresses stored with differing sizes. If geometry goes stale
+//! (meshes without bodies, exploded triangles) with this on, the lookup is
+//! the cause: record it below and drop the idea.
 //!
 //! **What it changes.** Only how much is brought up to date: the bytes
 //! asked of the guards and copied stop at the size. The view itself still
-//! runs to the copy's end, as before. It assumes a shader reads no further
-//! than the engine's size (larp: sizes seen reach 0.58 MB). If one did, the
-//! bytes past it would stay as an earlier refresh left them: stale
-//! geometry, which is what to look for in a run with it on.
+//! runs to the copy's end, as before.
 
-use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed},
@@ -33,19 +49,18 @@ pub static ORIGINAL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0
 static ADDRESS_AT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static SIZE_AT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-thread_local! {
-    /// Per kind: (address, size) the setter last stored on this thread and no
-    /// bind has taken yet; address 0 for none.
-    static SET: [Cell<(u64, u64)>; 2] = const { [Cell::new((0, 0)), Cell::new((0, 0))] };
-}
+/// Graphics views: address as stored by the setter, the largest size stored
+/// for it.
+static SIZES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+/// ponytail: unbounded until this many addresses, then started over; an LRU if it ever fills in a run.
+const MAX_ADDRESSES: usize = 1 << 20;
 
-/// Counts since the last report: setter calls, sized binds, unsized binds,
-/// sizes stored over before a bind took them, bytes not asked thanks to a
-/// size, bytes asked with one.
-static LEARNED: AtomicU64 = AtomicU64::new(0);
+/// Counts since the last report.
+static LEARNED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static SIZED: AtomicU64 = AtomicU64::new(0);
 static UNSIZED: AtomicU64 = AtomicU64::new(0);
-static UNCONSUMED: AtomicU64 = AtomicU64::new(0);
+static GREW: AtomicU64 = AtomicU64::new(0);
+static SHRANK: AtomicU64 = AtomicU64::new(0);
 static SPARED: AtomicU64 = AtomicU64::new(0);
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -80,7 +95,7 @@ unsafe extern "win64" fn compute_setter(context: usize, address: u64, size: u64)
     unsafe { learn(true, context, address, size) }
 }
 
-/// Runs the setter as it was, then keeps what it stored in the context.
+/// Runs the setter as it was, then records what it stored in the context.
 ///
 /// # Safety
 /// The title's call of the setter: `context` is its live recording context.
@@ -91,42 +106,54 @@ unsafe fn learn(compute: bool, context: usize, address: u64, size: u64) -> u64 {
     let original: Setter =
         unsafe { std::mem::transmute::<usize, Setter>(ORIGINAL[i].load(Acquire)) };
     let out = unsafe { original(context, address, size) };
-    // SAFETY: the context's two fields the sites file names, just written by
-    // the setter on this thread.
-    let (stored, size) = unsafe {
-        (
-            std::ptr::read_unaligned((context + ADDRESS_AT[i].load(Relaxed)) as *const u64),
-            u64::from(std::ptr::read_unaligned(
-                (context + SIZE_AT[i].load(Relaxed)) as *const u32,
-            )),
-        )
-    };
-    let before = SET.with(|s| s[i].replace((stored, size)));
-    if before.0 != 0 {
-        UNCONSUMED.fetch_add(1, Relaxed);
+    LEARNED[i].fetch_add(1, Relaxed);
+    if !compute {
+        // SAFETY: the context's two fields the sites file names, just written
+        // by the setter.
+        let (stored, size) = unsafe {
+            (
+                std::ptr::read_unaligned((context + ADDRESS_AT[i].load(Relaxed)) as *const u64),
+                u64::from(std::ptr::read_unaligned(
+                    (context + SIZE_AT[i].load(Relaxed)) as *const u32,
+                )),
+            )
+        };
+        if stored != 0 && size != 0 {
+            record(stored, size);
+        }
     }
-    LEARNED.fetch_add(1, Relaxed);
     report();
     out
 }
 
-/// The size for a root view bind of the kind at `address` on this thread,
-/// used up; `u64::MAX` (no limit) when the setters are not hooked or did not
-/// store this address.
+fn record(address: u64, size: u64) {
+    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let sizes = sizes.get_or_insert_with(HashMap::new);
+    if sizes.len() >= MAX_ADDRESSES {
+        sizes.clear();
+    }
+    let known = sizes.entry(address).or_insert(size);
+    if size > *known {
+        GREW.fetch_add(1, Relaxed);
+        *known = size;
+    } else if size < *known {
+        SHRANK.fetch_add(1, Relaxed);
+    }
+}
+
+/// The size for a root view bind of the kind at `address`: the largest a
+/// graphics setter stored for it; `u64::MAX` (no limit) for compute, without
+/// the hooks, or for an address no setter stored.
 pub(crate) fn take(compute: bool, address: u64) -> u64 {
     if !ON.load(Relaxed) {
         return u64::MAX;
     }
-    let i = usize::from(compute);
-    let size = SET.with(|s| {
-        let (a, size) = s[i].get();
-        if a == address && a != 0 {
-            s[i].set((0, 0));
-            Some(size)
-        } else {
-            None
-        }
-    });
+    let size = if compute {
+        None
+    } else {
+        let sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        sizes.as_ref().and_then(|s| s.get(&address).copied())
+    };
     report();
     match size {
         Some(size) => {
@@ -160,14 +187,23 @@ fn report() {
     if now <= last || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
+    let addresses = SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, HashMap::len);
     let mb = |b: u64| b as f64 / 1048576.0;
     tracing::info!(
-        "root sizes (VICTORY_ROOT_SIZE), this window: {} setter calls, binds sized {} unsized {}, {} sizes stored over \
-         before a bind; refreshed {:.1} MB, spared {:.1} MB",
-        LEARNED.swap(0, Relaxed),
+        "root sizes (VICTORY_ROOT_SIZE, by address), this window: setter calls {} graphics {} compute, \
+         binds sized {} unsized {}; addresses stored again larger {} smaller {}; {} addresses known; \
+         refreshed {:.1} MB, spared {:.1} MB",
+        LEARNED[0].swap(0, Relaxed),
+        LEARNED[1].swap(0, Relaxed),
         SIZED.swap(0, Relaxed),
         UNSIZED.swap(0, Relaxed),
-        UNCONSUMED.swap(0, Relaxed),
+        GREW.swap(0, Relaxed),
+        SHRANK.swap(0, Relaxed),
+        addresses,
         mb(ASKED.swap(0, Relaxed)),
         mb(SPARED.swap(0, Relaxed)),
     );
@@ -178,15 +214,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_stored_size_goes_to_the_next_bind_of_that_address_only() {
+    fn a_graphics_bind_takes_the_largest_size_stored_for_its_address() {
         ON.store(true, Relaxed);
-        SET.with(|s| s[0].set((0x1000, 256)));
-        assert_eq!(take(false, 0x2000), u64::MAX);
-        assert_eq!(take(true, 0x1000), u64::MAX);
-        assert_eq!(take(false, 0x1000), 256);
-        assert_eq!(take(false, 0x1000), u64::MAX);
-        assert_eq!(cut(4096, 256), 256);
-        assert_eq!(cut(100, 256), 100);
+        record(0x8_1000, 256);
+        record(0x8_1000, 512);
+        record(0x8_1000, 128);
+        assert_eq!(take(false, 0x8_1000), 512);
+        assert_eq!(
+            take(false, 0x8_1000),
+            512,
+            "not used up: any thread, any number of binds"
+        );
+        assert_eq!(take(false, 0x8_2000), u64::MAX);
+        assert_eq!(take(true, 0x8_1000), u64::MAX, "compute stays unsized");
+        assert_eq!(cut(4096, 512), 512);
+        assert_eq!(cut(100, 512), 100);
         assert_eq!(cut(4096, u64::MAX), 4096);
     }
 }
