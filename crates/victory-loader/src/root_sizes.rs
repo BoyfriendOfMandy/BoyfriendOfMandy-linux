@@ -1,5 +1,6 @@
 //! The sizes of root shader resource views, from the engine's own setters
-//! (on wherever the build's bytes match; `VICTORY_ROOT_SIZES_OFF=1` leaves
+//! (`VICTORY_ROOT_SIZES=1`, or `VICTORY_LARP=1` for every part of the
+//! redesign, or `VICTORY_AB` naming `VICTORY_ROOT_SIZES`; off without them:
 //! the title as it is).
 //!
 //! The title binds a root view by address alone, so the layer takes all
@@ -62,16 +63,23 @@ static ORIGINAL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Where what a setter stored goes: `fn(compute, address, size)`.
 static SINK: AtomicUsize = AtomicUsize::new(0);
 
-/// `VICTORY_ROOT_SIZES_OFF`: `1` leaves the setters alone; anything else (or
-/// unset) hooks them.
-pub fn parse_off(set: Option<&str>) -> bool {
-    set.map(str::trim) == Some("1")
+/// Whether the setters are to be hooked, from the values of
+/// `VICTORY_ROOT_SIZES`, `VICTORY_LARP` and `VICTORY_AB`: either switch `1`,
+/// or the A/B turning `VICTORY_ROOT_SIZES` (it needs the hooks in place to
+/// turn the sizes on and off).
+pub fn wanted_from(root_sizes: Option<&str>, larp: Option<&str>, ab: Option<&str>) -> bool {
+    let one = |v: Option<&str>| v.map(str::trim) == Some("1");
+    let turned = ab.is_some_and(|ab| ab.split(',').skip(1).any(|s| s.trim() == "VICTORY_ROOT_SIZES"));
+    one(root_sizes) || one(larp) || turned
 }
 
-/// Whether the setters are to be hooked (the switch read once).
+/// Whether the setters are to be hooked (the switches read once).
 pub fn wanted() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*OFF.get_or_init(|| parse_off(std::env::var("VICTORY_ROOT_SIZES_OFF").ok().as_deref()))
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        wanted_from(var("VICTORY_ROOT_SIZES").as_deref(), var("VICTORY_LARP").as_deref(), var("VICTORY_AB").as_deref())
+    })
 }
 
 /// What `setter` stored in the context at `context`: the view's address and
@@ -138,10 +146,7 @@ pub unsafe fn install(base: usize, size: usize, sink: fn(bool, u64, u64)) -> Res
         Ok(())
     })();
     match &done {
-        Ok(()) => tracing::info!(
-            "root sizes: the engine's two root view setters hooked; their sizes go with the binds \
-             (VICTORY_ROOT_SIZES_OFF=1 leaves them alone)"
-        ),
+        Ok(()) => tracing::info!("root sizes: the engine's two root view setters hooked; their sizes go with the binds"),
         Err(why) => tracing::warn!(%why, "root sizes: the engine's root view setters not hooked; root views as before"),
     }
     done
@@ -153,10 +158,18 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
-    fn the_switch_turns_it_off_only_with_1() {
-        for (set, off) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some(" 1 "), true), (Some("yes"), false)] {
-            assert_eq!(parse_off(set), off, "{set:?}");
+    fn the_hooks_go_in_only_when_a_switch_or_the_ab_asks() {
+        assert!(!wanted_from(None, None, None), "off by default: the title as it is");
+        for v in ["", "0", "yes", "2"] {
+            assert!(!wanted_from(Some(v), Some(v), None), "{v:?}");
         }
+        assert!(wanted_from(Some("1"), None, None));
+        assert!(wanted_from(Some(" 1 "), None, None));
+        assert!(wanted_from(None, Some("1"), None), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(None, None, Some("10,VICTORY_ROOT_SIZES")));
+        assert!(wanted_from(None, None, Some("10, VICTORY_PAGE_ASK ,VICTORY_ROOT_SIZES")));
+        assert!(!wanted_from(None, None, Some("10,VICTORY_ROOT_SIZES_X")));
+        assert!(!wanted_from(None, None, Some("VICTORY_ROOT_SIZES")), "the first field is the seconds");
     }
 
     /// Both sites can be detoured as written, hold hashes only, and name

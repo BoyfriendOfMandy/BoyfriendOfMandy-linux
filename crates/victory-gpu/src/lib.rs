@@ -155,8 +155,8 @@ mod sampled;
 /// How far each program reads each root view (`VICTORY_ROOT_REACH=1`, diagnostics builds).
 #[cfg(windows)]
 mod reach;
-/// The sizes of root views from the engine's own setters (victory-loader `root_sizes`; `VICTORY_ROOT_SIZES_OFF=1`
-/// for the old way).
+/// The sizes of root views from the engine's own setters (victory-loader `root_sizes`; `VICTORY_ROOT_SIZES=1` or
+/// `VICTORY_LARP=1`).
 pub mod rootsize;
 /// `VICTORY_ROOT_CALLERS=1`: which of the title's functions bind root views (diagnostics builds).
 #[cfg(all(windows, feature = "diagnostics"))]

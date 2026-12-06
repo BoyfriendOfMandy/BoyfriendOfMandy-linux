@@ -25,8 +25,10 @@
 //!
 //! What it assumes: a shader reads no further than the engine's size. If one
 //! does, the bytes past it stay as they were at an earlier refresh.
-//! `VICTORY_ROOT_SIZES_OFF=1` (or `VICTORY_AB` naming it) brings back the
-//! old way, for comparison.
+//!
+//! Off by default, as every part of the redesign: `VICTORY_ROOT_SIZES=1` (or
+//! `VICTORY_LARP=1`, every part) turns it on; `VICTORY_AB` naming
+//! `VICTORY_ROOT_SIZES` turns it on and off inside one run.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -58,17 +60,10 @@ pub fn hooked() {
     HOOKED.store(true, Relaxed);
 }
 
-/// Whether sizes are used now: the setters hooked, and the comparison
-/// switch (`VICTORY_ROOT_SIZES_OFF`, also by `VICTORY_AB`) not asking for
-/// the old way.
-#[cfg(windows)]
+/// Whether sizes are used now: the setters hooked, and the switch
+/// (`VICTORY_ROOT_SIZES=1`, `VICTORY_LARP=1`, or `VICTORY_AB` turning it) on.
 fn on() -> bool {
-    HOOKED.load(Relaxed) && !crate::asked_for!("VICTORY_ROOT_SIZES_OFF")
-}
-
-#[cfg(not(windows))]
-fn on() -> bool {
-    HOOKED.load(Relaxed)
+    HOOKED.load(Relaxed) && (cfg!(test) || crate::larp_part!("VICTORY_ROOT_SIZES"))
 }
 
 /// A setter of the compute kind (`compute`) or the graphics one stored
@@ -127,7 +122,7 @@ pub(crate) fn refresh_len(size: u64, left: u64) -> u64 {
 fn line(frames: u64, learned: u64, sized: u64, unsized_: u64, bytes: u64, left: u64) -> String {
     let f = frames.max(1) as f64;
     format!(
-        "root sizes (the engine's setters; VICTORY_ROOT_SIZES_OFF=1 for the old way), per frame: {:.0} setter \
+        "root sizes (the engine's setters, VICTORY_ROOT_SIZES), per frame: {:.0} setter \
          calls, {:.0} root view binds with a size, {:.0} without; {:.1} MB brought up to date by size where all \
          to the copy's end would be {:.1} MB",
         learned as f64 / f,
@@ -155,7 +150,7 @@ pub(crate) fn presented() {
     if on() {
         tracing::info!("{text}");
     } else {
-        tracing::info!("{text} (sizes not used now: the old way)");
+        tracing::info!("{text} (sizes off now: the old way)");
     }
 }
 

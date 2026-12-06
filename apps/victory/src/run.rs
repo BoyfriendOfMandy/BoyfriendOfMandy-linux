@@ -544,9 +544,9 @@ pub fn run(
             _ => victory_hle::title_flush::not_hooked(),
         }
     }
-    // The sizes of root views from the engine's own setters (on wherever the build's bytes match;
-    // VICTORY_ROOT_SIZES_OFF=1 leaves them alone): the two setters detoured, each run as it was and what it
-    // stored handed to the layer. The log says hooked, or why not.
+    // The sizes of root views from the engine's own setters (VICTORY_ROOT_SIZES=1, VICTORY_LARP=1, or the A/B
+    // turning VICTORY_ROOT_SIZES; off without them): the two setters detoured where the build's bytes match, each
+    // run as it was and what it stored handed to the layer. The log says hooked, or why not.
     #[cfg(windows)]
     if execute && victory_loader::root_sizes::wanted() {
         let size = image.info().size_of_image as usize;
