@@ -226,9 +226,26 @@ pub fn drain(out: &mut Vec<(usize, usize)>) -> u64 {
     RECORDER.drain(out)
 }
 
-/// What [`handler`] calls with the title's two arguments: one flush of this thread, kept. No line is written
-/// back (the top of this file says why that is the same on a PC).
+/// Where every flush goes besides the census, as a `fn(start, length)`; 0: nowhere ([`feed_to`]).
+static FEED: AtomicUsize = AtomicUsize::new(0);
+
+/// From now on [`handler`] hands each flush to `feed` too, on the title's thread that made it, before the census
+/// keeps it (the heap fed in the card's memory: victory-loader `heap_events::written_back`, `VICTORY_HEAP_FEED`).
+/// Without it, one load more per flush and nothing else.
+pub fn feed_to(feed: fn(usize, usize)) {
+    FEED.store(feed as usize, Release);
+}
+
+/// What [`handler`] calls with the title's two arguments: one flush of this thread, handed to the feed if there
+/// is one ([`feed_to`]) and kept. No line is written back (the top of this file says why that is the same on a
+/// PC).
 extern "win64" fn record(start: usize, length: usize) {
+    let feed = FEED.load(Acquire);
+    if feed != 0 {
+        // SAFETY: stored by `feed_to`, a `fn(usize, usize)`.
+        let feed: fn(usize, usize) = unsafe { std::mem::transmute::<usize, fn(usize, usize)>(feed) };
+        feed(start, length);
+    }
     if !RECORDER.enabled() {
         return;
     }
@@ -744,6 +761,37 @@ mod tests {
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
+    }
+
+    thread_local! {
+        /// What the feed of [`a_flush_goes_to_the_feed_whether_or_not_the_census_keeps_it`] was handed on this
+        /// thread.
+        static FED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn fed(start: usize, length: usize) {
+        FED.with(|f| f.borrow_mut().push((start, length)));
+    }
+
+    /// Without a feed a flush reaches none (the census alone, as before); with one, every flush reaches it, in
+    /// order, the census on or not, a length of 0 too (what it names is the feed's to decide).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_flush_goes_to_the_feed_whether_or_not_the_census_keeps_it() {
+        let take = || FED.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        if FEED.load(Acquire) == 0 {
+            record(0x1000, 64);
+            assert!(take().is_empty(), "no feed: nothing handed on");
+        }
+        feed_to(fed);
+        for (start, length) in [(0x7000_0040usize, 0x80usize), (0x1_2345_6789, 1), (64, 0)] {
+            record(start, length);
+        }
+        assert_eq!(take(), [(0x7000_0040, 0x80), (0x1_2345_6789, 1), (64, 0)]);
+        // Through the naked handler as the title's code reaches it: the same.
+        // SAFETY: called with the Windows x64 convention, as from title code.
+        unsafe { handler(0x5000, 0x10) };
+        assert_eq!(take(), [(0x5000, 0x10)]);
     }
 
     /// The lines of a flush, against the plain form: every line that holds a byte of the range.

@@ -7351,6 +7351,11 @@ fn read_backs(list: &HostList) {
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
+                // heap feed: into the fed graphics heap, the card's bytes go
+                // to its card buffer too (two loads without it).
+                if *rows > 0 {
+                    crate::heapfeed::layer_wrote(*at, (*rows - 1) * pitch + *row);
+                }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
                 if walls_trace() && *rows == 1 && *row <= 96 {
@@ -9118,6 +9123,10 @@ impl Host {
         // before the lock: the one pass that may be waited for (a heap's
         // first, before any has ended) is waited for without it.
         take_given(runs);
+        // heap feed, its check (`VICTORY_HEAP_FEED_CHECK`): what these lists
+        // asked of the fed graphics heap against what went up.
+        #[cfg(feature = "diagnostics")]
+        crate::heapfeed::submitted(runs);
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -10358,6 +10367,9 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // heap feed, its check: what this list asked of the fed heap goes.
+        #[cfg(feature = "diagnostics")]
+        crate::heapfeed::list_reset(self);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -11755,6 +11767,9 @@ impl HostList {
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
+                    // heap feed: into the fed graphics heap, a write of ours
+                    // that goes up (two loads without it).
+                    crate::heapfeed::layer_wrote(dst, len);
                     (started, len)
                 }
                 &Step::Fill(dst, src, len, _) => {

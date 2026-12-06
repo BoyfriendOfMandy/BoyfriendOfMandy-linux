@@ -127,6 +127,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
+        // A part of the title's graphics heap, by its flags, where the title
+        // names the place (`VICTORY_HEAP_FEED`; nothing without it).
+        victory_gpu::heapfeed::reserved(base as usize, size, flags);
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -257,6 +260,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // A reservation of the graphics heap's at a place of ours (`VICTORY_HEAP_FEED`; nothing without it).
+    if !at.is_null() && base.is_null() {
+        victory_gpu::heapfeed::reserved(at as usize, size, flags);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {

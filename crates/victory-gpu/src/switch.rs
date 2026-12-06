@@ -106,9 +106,48 @@ macro_rules! larp_part {
     }};
 }
 
+/// [`larp_part_fixed!`] for a value of its variable and of `VICTORY_LARP` ([`larp_all`]).
+pub fn larp_part_fixed_from(value: Option<&OsStr>, larp: bool) -> bool {
+    value.is_some_and(|v| v == "1") || larp
+}
+
+/// A part of the memory redesign that cannot be turned on and off inside a run (what it makes when it is on is
+/// not what the layer makes without it, and neither can take the other's place while the title runs): off unless
+/// its variable is `1` or `VICTORY_LARP=1` ([`larp_all`]), read once. Unlike [`larp_part!`], `VICTORY_AB` naming
+/// it does not turn it (diagnostics builds say so once in the log): the A/B's phases would differ by nothing.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! larp_part_fixed {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if $crate::ab::bit($name).is_some() {
+                tracing::warn!(
+                    switch = $name,
+                    "VICTORY_AB names a part that cannot be turned inside a run: it goes by its own variable and \
+                     VICTORY_LARP, the same in every phase"
+                );
+            }
+            $crate::switch::larp_part_fixed_from(std::env::var_os($name).as_deref(), $crate::switch::larp_all())
+        })
+    }};
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{larp_all_from, value_is_on};
+    use super::{larp_all_from, larp_part_fixed_from, value_is_on};
+
+    #[test]
+    fn a_fixed_part_is_on_only_with_1_or_every_part() {
+        assert!(!larp_part_fixed_from(None, false), "off by default");
+        for v in ["", "0", "yes", "2", " 1"] {
+            assert!(!larp_part_fixed_from(Some(OsStr::new(v)), false), "{v:?}");
+        }
+        assert!(larp_part_fixed_from(Some(OsStr::new("1")), false));
+        assert!(larp_part_fixed_from(None, true), "VICTORY_LARP=1: every part");
+        assert!(larp_part_fixed_from(Some(OsStr::new("0")), true), "VICTORY_LARP=1 wins over its own 0, as larp_part");
+    }
     use std::ffi::OsStr;
 
     #[test]

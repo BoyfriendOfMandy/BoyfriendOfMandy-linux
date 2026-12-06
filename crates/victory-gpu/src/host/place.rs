@@ -260,8 +260,10 @@ impl HostList {
         };
         // Into memory only the GPU uses: its host copy, made now if there is
         // none yet (a copy into title memory at submission would reach no
-        // copy, and nothing brings title memory up there).
-        let to = if crate::watch::gpu_only(dst, dst + len) {
+        // copy, and nothing brings title memory up there). So too out of
+        // what only the card writes in the fed graphics heap (heap feed):
+        // title memory does not hold it.
+        let to = if crate::watch::gpu_only(dst, dst + len) || crate::heapfeed::cards_own_source(src, len) {
             crate::shadow::find(dst as u64, len as u64)
         } else {
             crate::shadow::peek(dst as u64, len as u64)

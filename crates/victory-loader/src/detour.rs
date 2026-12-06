@@ -77,6 +77,89 @@ pub enum Error {
     Reach(usize),
     #[error("Windows would not change a page's protection")]
     Protect,
+    #[error("a patch puts {0} bytes over {1}: not as many as it replaces")]
+    Unlike(usize, usize),
+}
+
+/// Bytes of the title rewritten in place (`patch`): where, how many, their
+/// BLAKE3 hash, and what goes there instead, as many bytes of ours. Whole
+/// instructions over whole instructions of the same length, so that nothing
+/// that jumps into the function lands inside one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patch {
+    pub at: usize,
+    pub len: usize,
+    pub hash: &'static str,
+    pub new: &'static [u8],
+}
+
+/// Whether `patch` can be applied as it is written: some bytes, as many new
+/// as old, its hash well formed.
+pub fn patch_well_formed(patch: &Patch) -> Result<(), Error> {
+    if patch.len == 0 || patch.new.len() != patch.len {
+        return Err(Error::Unlike(patch.new.len(), patch.len));
+    }
+    if !hash_ok(patch.hash) {
+        return Err(Error::NoHash);
+    }
+    Ok(())
+}
+
+/// The bytes `patch` replaces in an image of `size` bytes at `base`, once
+/// they are the ones it expects.
+///
+/// # Safety
+/// `size` bytes at `base` are mapped and readable.
+pub unsafe fn patched(base: usize, size: usize, patch: &Patch) -> Result<&'static [u8], Error> {
+    patch_well_formed(patch)?;
+    if patch.at.checked_add(patch.len).is_none_or(|end| end > size) {
+        return Err(Error::Outside);
+    }
+    // SAFETY: inside the mapped image (checked above), by the caller.
+    let there = unsafe { std::slice::from_raw_parts((base + patch.at) as *const u8, patch.len) };
+    if blake3::hash(there).to_hex().as_str() != patch.hash {
+        return Err(Error::Differs);
+    }
+    Ok(there)
+}
+
+/// Writes `patch`'s bytes over the ones it names in the image of `size`
+/// bytes at `base`, once their hash matches; on an error nothing changed.
+///
+/// # Safety
+/// `size` bytes at `base` are a mapped image whose code no thread runs yet;
+/// the patch's bytes are whole instructions of the one build it is for.
+#[cfg(windows)]
+pub unsafe fn patch(base: usize, size: usize, patch: &Patch) -> Result<(), Error> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: by the caller.
+    unsafe { patched(base, size, patch) }?;
+    let at = base + patch.at;
+    let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: bytes of the mapped image (by the caller, no thread runs
+    // them), made writable for this and given their protection back.
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(at as *const _, patch.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(Error::Protect);
+        }
+        std::ptr::copy_nonoverlapping(patch.new.as_ptr(), at as *mut u8, patch.len);
+        VirtualProtect(at as *const _, patch.len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len);
+    }
+    Ok(())
+}
+
+/// Stand-in off Windows: nothing is ever patched.
+///
+/// # Safety
+/// None needed.
+#[cfg(not(windows))]
+pub unsafe fn patch(_: usize, _: usize, _: &Patch) -> Result<(), Error> {
+    Err(Error::Protect)
 }
 
 /// Whether `hash` is 64 lower-case hex characters.
@@ -361,6 +444,69 @@ mod tests {
         }
         assert_eq!(entry_code(target, 5, target).unwrap().len(), 5);
         assert_eq!(entry_code(target, 3, target), Err(Error::Length(3)));
+    }
+
+    #[test]
+    fn a_patch_puts_as_many_bytes_as_it_replaces() {
+        let hash = leak_hash(b"x");
+        let patch = |len, new: &'static [u8]| Patch { at: 0, len, hash, new };
+        assert_eq!(patch_well_formed(&patch(6, &[1, 2, 3, 4, 5, 6])), Ok(()));
+        assert_eq!(patch_well_formed(&patch(6, &[1, 2, 3, 4, 5])), Err(Error::Unlike(5, 6)));
+        assert_eq!(patch_well_formed(&patch(0, &[])), Err(Error::Unlike(0, 0)));
+        let upper = Patch { hash: "B5F350944D522A7931D90CCF29586793029E98B63A69DBAC975909953924A23D", ..patch(1, &[0]) };
+        assert_eq!(patch_well_formed(&upper), Err(Error::NoHash));
+    }
+
+    #[test]
+    fn the_patched_bytes_are_read_only_when_their_hash_matches() {
+        let image: Vec<u8> = (0..64u8).rev().collect();
+        let base = image.as_ptr() as usize;
+        let ok = Patch { at: 10, len: 6, hash: leak_hash(&image[10..16]), new: &[0; 6] };
+        // SAFETY: the image is ours and readable.
+        assert_eq!(unsafe { patched(base, image.len(), &ok) }, Ok(&image[10..16]));
+        // Another build's bytes (the negative control): refused.
+        let other = Patch { at: 11, ..ok };
+        // SAFETY: as above.
+        assert_eq!(unsafe { patched(base, image.len(), &other) }, Err(Error::Differs));
+        let outside = Patch { at: 60, ..ok };
+        // SAFETY: as above (the range is checked before anything is read).
+        assert_eq!(unsafe { patched(base, image.len(), &outside) }, Err(Error::Outside));
+    }
+
+    /// A patch of a function of ours, run: the new instruction runs, and
+    /// another build's bytes are left as they are.
+    #[cfg(windows)]
+    #[test]
+    fn a_patched_function_runs_the_new_instruction() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+        };
+        // mov eax, 10h; ret
+        let code = [0xB8, 0x10, 0, 0, 0, 0xC3];
+        // SAFETY: a fresh allocation.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        // SAFETY: our page, writable, then executable.
+        unsafe {
+            std::ptr::write_bytes(page as *mut u8, 0xCC, PAGE);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + 0x40) as *mut u8, code.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+        }
+        // SAFETY: our function, as written.
+        let call: extern "system" fn() -> u32 = unsafe { std::mem::transmute(page + 0x40) };
+        assert_eq!(call(), 0x10);
+        let other = Patch { at: 0x40, len: 5, hash: leak_hash(&[0xB8, 0x20, 0, 0, 0]), new: &[0xB8, 0, 1, 0, 0] };
+        // SAFETY: our page; nothing else runs it.
+        assert_eq!(unsafe { patch(page, PAGE, &other) }, Err(Error::Differs));
+        assert_eq!(call(), 0x10, "another build: left as it is");
+        let ours = Patch { hash: leak_hash(&code[..5]), ..other };
+        // SAFETY: as above.
+        unsafe { patch(page, PAGE, &ours) }.unwrap();
+        assert_eq!(call(), 0x100);
+        // Done once: the bytes are not the expected ones any more.
+        // SAFETY: as above.
+        assert_eq!(unsafe { patch(page, PAGE, &ours) }, Err(Error::Differs));
     }
 
     #[test]

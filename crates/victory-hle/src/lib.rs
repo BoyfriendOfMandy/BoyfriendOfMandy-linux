@@ -44,6 +44,9 @@ pub use victory_gpu::rootsize as root_sizes;
 /// The final copy classes' title events (victory-loader `finals`): where the loader's hooks hand them.
 #[cfg(windows)]
 pub use victory_gpu::wcheap as finals;
+/// The graphics heap fed in the card's memory (victory-loader `heap_events`, `VICTORY_HEAP_FEED=1`): where the
+/// loader's hooks hand the title's statements.
+pub use victory_gpu::heapfeed as heap_feed;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 /// A thread of ours kept off the frame's cores (the reverse-engineering harness's writer).

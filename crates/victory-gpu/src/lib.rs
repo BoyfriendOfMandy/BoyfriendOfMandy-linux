@@ -81,6 +81,10 @@ pub mod wincount;
 mod book;
 #[cfg(windows)]
 mod gpudetile;
+/// `VICTORY_HEAP_FEED=1`: the title's graphics heap as one buffer in the card's memory, fed at the title's
+/// statements that a range of it is written (victory-loader `heap_events`); nothing compared, fetched or guarded
+/// for it.
+pub mod heapfeed;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]

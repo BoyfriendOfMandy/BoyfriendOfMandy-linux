@@ -98,6 +98,12 @@ pub fn handler() -> usize {
     victory_re::flush::handler as unsafe extern "win64" fn(usize, usize) as usize
 }
 
+/// From now on the handler hands each of the title's flushes to `feed` too (`VICTORY_HEAP_FEED`: victory-loader
+/// `heap_events::written_back`, the fed graphics heap's main statement), whether or not the census keeps them.
+pub fn feed_to(feed: fn(usize, usize)) {
+    victory_re::flush::feed_to(feed);
+}
+
 /// The loader hooked the title's function (`victory_loader::flush_hook`, `Hooked::Done`): from now on its
 /// calls are kept and counted. Check mode with `VICTORY_FLUSH_CHECK=1`, in a diagnostics build.
 pub fn hooked() {
