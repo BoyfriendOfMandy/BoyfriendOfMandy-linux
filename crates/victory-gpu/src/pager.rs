@@ -42,6 +42,22 @@
 //! `crate::host` `read`), where the console's read whatever the next owner
 //! wrote.
 //!
+//! **Textures.** Larp keeps no texture in its arena: mip levels under
+//! handles of its own and loaded textures' bytes on the card at their
+//! place (its `mips.rs` and `texevents.rs`, with the title's mip functions
+//! replaced, some 10,000 lines). Here the title's mip streaming is the
+//! title's, in its windows, as before; a texture placed in the arena (a
+//! loaded texture's chunk) is the layer's texture at an address, as in any
+//! title memory: made from the bytes there and brought up to date where the
+//! storage reads and the write watch say they changed (`crate::resource`
+//! `texture_at`, `crate::descriptor::host`). Its release events are its
+//! memory's: at a decommit the layer forgets what it noted of the pages and
+//! copies no texture back into them (the host's `decommit` below), and a
+//! slot that shows a texture whose memory is gone finds it not mapped at
+//! its next use (`crate::texture::mapped_bytes`), as a streamed-out texture
+//! in the windows. What larp's texture events and handles add (no texture
+//! read from title memory, no upload twice) is an optimisation, left out.
+//!
 //! **The shapes**, as the title's pager hands them out:
 //! - a chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a
 //!   power of two of them, aligned to the block's size, from a buddy
@@ -1401,6 +1417,55 @@ mod tests {
         assert_eq!(t.used(), 0);
         assert!(log.lock().unwrap().committed.is_empty());
         assert_eq!(st.buddy.free_pages(), 256);
+    }
+
+    /// Whether `[at, at + len)` is all committed (`MEM_COMMIT`) or all not.
+    #[cfg(windows)]
+    fn committed(at: usize, len: usize) -> Option<bool> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data, filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: an out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        assert_ne!(n, 0);
+        (info.BaseAddress as usize + info.RegionSize >= at + len).then_some(info.State == MEM_COMMIT)
+    }
+
+    /// The host under a real reservation: a hand-out's pages are committed
+    /// and writable, its release gives them back to the system (reads of
+    /// them fault no more than the layer's kernel reads see: zeros), and the
+    /// next hand-out finds them zeroed.
+    #[cfg(windows)]
+    #[test]
+    fn the_arenas_pages_are_committed_at_a_hand_out_and_given_back_at_the_release() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let pages = 16u32;
+        // SAFETY: a fresh reservation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), pages as usize * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, pages, Box::new(Host));
+        let t = Title::with_budget(64 * PAGE as u64);
+        let mut m = map(&[3 * PAGE as u64], &[100], 0);
+        assert!(alloc(&mut st, &t, &mut m));
+        let at = destinations(&m);
+        assert_eq!(committed(at[0], 3 * PAGE), Some(true), "the chunk's pages");
+        assert_eq!(committed(at[0] + 3 * PAGE, PAGE), Some(false), "the block's fourth page: no more than the title maps");
+        assert_eq!(committed(at[1], PAGE), Some(true), "the small page");
+        // SAFETY: committed pages of ours.
+        unsafe { std::ptr::write_bytes(at[0] as *mut u8, 0x7F, 3 * PAGE) };
+        free(&mut st, &t, &mut m);
+        assert_eq!(committed(at[0], 3 * PAGE), Some(false));
+        assert_eq!(committed(at[1], PAGE), Some(false));
+        assert_eq!(st.committed, 0);
+        let mut again = map(&[3 * PAGE as u64], &[], 0);
+        assert!(alloc(&mut st, &t, &mut again));
+        assert_eq!(destinations(&again)[0], at[0]);
+        // SAFETY: committed again, by the hand-out.
+        assert!(unsafe { std::slice::from_raw_parts(at[0] as *const u8, 3 * PAGE) }.iter().all(|&b| b == 0), "zeroed");
+        free(&mut st, &t, &mut again);
+        drop(st);
+        // SAFETY: ours, nothing handed out in it any more.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

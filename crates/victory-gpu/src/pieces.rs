@@ -506,7 +506,7 @@ mod card {
     /// Writes the processor's bytes `[from, from + len)` (title memory, read
     /// through the kernel: what is not there reads as zeros) at `to`, the
     /// mapped memory of a piece.
-    fn upload(to: usize, from: usize, len: usize) {
+    pub(super) fn upload(to: usize, from: usize, len: usize) {
         const STEP: usize = 1 << 20;
         thread_local! {
             static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -914,6 +914,31 @@ mod tests {
         assert!(text.contains("fallbacks to title memory 2 (too large 0, no room 2"), "{text}");
         assert!(text.contains("writes refused 1 (expected 0)"), "{text}");
         assert!(text.contains("now 12 pieces using 4.0 MB in 1 large buffers (1 in card memory)"), "{text}");
+    }
+
+    /// A piece's bytes are read through the kernel: what is committed comes
+    /// as it is, what is not as zeros (counted), never a fault.
+    #[cfg(windows)]
+    #[test]
+    fn a_pieces_bytes_are_what_is_there_and_zeros_for_the_rest() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 0x1_0000;
+        // SAFETY: a fresh reservation of two 64 KiB pages, the first committed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(at as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: the committed page.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xAB, PAGE) };
+        let mut to = vec![0x55u8; 2 * PAGE];
+        let before = FRAME[UNREADABLE].load(Relaxed);
+        card::upload(to.as_mut_ptr() as usize, at + PAGE - 256, 512);
+        assert!(to[..256].iter().all(|&b| b == 0xAB), "what is committed");
+        assert!(to[256..512].iter().all(|&b| b == 0), "zeros where nothing is");
+        assert!(to[512..].iter().all(|&b| b == 0x55), "nothing past the piece");
+        assert!(FRAME[UNREADABLE].load(Relaxed) >= before + 256);
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
