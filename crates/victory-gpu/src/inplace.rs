@@ -292,6 +292,9 @@ struct Views {
     /// last, kept after it goes (`crate::view_census`; empty in a build that
     /// does not count).
     last: BTreeMap<usize, (usize, u64)>,
+    /// The title's arrays of physical pages, one to a section, by the
+    /// section's handle ([`Arrays`]).
+    arrays: Arrays,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -303,7 +306,56 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     sections: Vec::new(),
     whole: Vec::new(),
     last: BTreeMap::new(),
+    arrays: Arrays(BTreeMap::new()),
 });
+
+/// An array of the title's physical pages (one `XMemAllocatePhysicalPages`,
+/// one section) as the build plan's tier 2 knows it (part A5,
+/// `crate::port`'s page arrays).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Array {
+    /// The section's handle.
+    pub(crate) section: usize,
+    /// A number of its own, never given again (a handle's number is): what
+    /// its demotion is kept by (`crate::tiers`).
+    pub(crate) id: u64,
+    /// Whether a page of it has been shown at two addresses at once: then
+    /// only views of the section can show it, never plain memory at the
+    /// title's address (the plain fallback, `crate::port`). Kept once set:
+    /// an array the title shows twice it shows twice again (the GPU's
+    /// page-mapping copies, a scatter that repeats a page).
+    pub(crate) aliased: bool,
+}
+
+/// The arrays, by the section's handle: the alias tracker of part A5.
+struct Arrays(BTreeMap<usize, Array>);
+
+/// The next [`Array::id`].
+static NEXT_ARRAY: AtomicU64 = AtomicU64::new(1);
+
+impl Arrays {
+    /// The runtime made `section` (or a new section has an old handle's
+    /// number): a new array, unaliased.
+    fn made(&mut self, section: usize) {
+        let id = NEXT_ARRAY.fetch_add(1, Ordering::Relaxed);
+        self.0.insert(section, Array { section, id, aliased: false });
+    }
+
+    /// The array of `section`, made if the runtime did not tell of the
+    /// section first (tests, and memory shown before it did).
+    fn of(&mut self, section: usize) -> &mut Array {
+        self.0.entry(section).or_insert_with(|| Array { section, id: NEXT_ARRAY.fetch_add(1, Ordering::Relaxed), aliased: false })
+    }
+
+    /// A view showed a page of `section` that another view shows now.
+    fn shown_twice(&mut self, section: usize) {
+        self.of(section).aliased = true;
+    }
+
+    fn gone(&mut self, section: usize) {
+        self.0.remove(&section);
+    }
+}
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     crate::view_census::locked(crate::view_census::Lock::Views);
@@ -324,14 +376,19 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+    v.arrays.made(section);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+/// sees is of it any more, and [`beside`]'s view goes. The build plan's tier
+/// 2 regions on it retire, and our views of them are unmapped once nothing
+/// holds their heaps (`crate::port::section_gone`).
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
+    crate::port::section_gone(section);
     let whole = {
         let mut v = views_mut();
+        v.arrays.gone(section);
         if crate::view_census::COUNTING {
             crate::view_census::section_gone(&mut v.last, section);
         }
@@ -352,12 +409,16 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        v.arrays.of(section);
         for k in 0..len.div_ceil(K64) {
             let page = (section, offset + (k * K64) as u64);
             let shown = v.pages.entry(page).or_default();
             shown.push(at + k * K64);
             let (twice, elsewhere) = (shown.len() == 2, shown.len() >= 2);
             v.pages_twice += usize::from(twice);
+            if elsewhere {
+                v.arrays.shown_twice(section);
+            }
             if crate::view_census::COUNTING {
                 let before = crate::view_census::shown_over(&mut v.last, at + k * K64, page);
                 crate::view_census::shown(before, elsewhere);
@@ -633,6 +694,29 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
         stop = a + n;
     }
     Some((start, stop - start, section, (start as i128 - delta) as u64))
+}
+
+/// What the build plan's tier 2 needs to know of title memory `[at, at +
+/// len)` (part A5, `crate::port`), in one look at the views: the array whose
+/// view holds `at`, how the views cover the range ([`cover`]) and its stretch
+/// ([`stretch`]). `None` if no view holds `at`: not memory of a page array.
+pub(crate) fn page_array(at: usize, len: usize) -> Option<(Array, Cover, Option<(usize, usize, usize, u64)>)> {
+    let v = views();
+    let (_, &(_, section, _)) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)?;
+    let array = v.arrays.0.get(&section).copied()?;
+    Some((array, cover_in(&v.views, at, len), stretch_in(&v.views, at, len)))
+}
+
+/// What the GPU side was told of title memory at `at`: the section the view
+/// there shows, the offset in it of the byte at `at`, and whether a page of
+/// that section has been shown at two addresses at once (the alias tracker
+/// of the build plan's part A5). For the runtime's tests of what it tells.
+#[doc(hidden)]
+pub fn title_memory_told(at: usize) -> Option<(usize, u64, bool)> {
+    let v = views();
+    let (&base, &(_, section, offset)) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)?;
+    let aliased = v.arrays.0.get(&section).is_some_and(|a| a.aliased);
+    Some((section, offset + (at - base) as u64, aliased))
 }
 
 /// Another address of the title memory `[at, at + len)`, if it is a view of
@@ -1332,6 +1416,10 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
+    // The build plan's tier 2 (`VICTORY_IN_PLACE_PAGES`): what demoted arrays
+    // had in place is let go, and our views of retired regions are unmapped
+    // once nothing holds their heaps (one load while there is none).
+    crate::port::tick();
     if level() > 0 {
         say();
     }
@@ -1614,6 +1702,59 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// The alias tracker of the build plan's part A5: an array mapped once,
+    /// in order, is unaliased; a second view of one of its pages, or a
+    /// scatter of single pages that repeats one, makes it aliased, and it
+    /// stays so when that view goes; a new section with an old handle's
+    /// number is a new array.
+    #[test]
+    fn an_array_is_aliased_once_a_page_of_it_is_shown_twice() {
+        let at = 0x7_d000_0000usize;
+        let (once, twice, scattered) = (0x5ca7_0011usize, 0x5ca7_0012usize, 0x5ca7_0013usize);
+        for section in [once, twice, scattered] {
+            title_memory_section(section, 16 * K64 as u64, false);
+        }
+        let aliased = |at: usize| title_memory_told(at).map(|told| told.2);
+        // In order, in two calls.
+        title_memory_view(at, 2 * K64, once, 0);
+        title_memory_view(at + 2 * K64, 2 * K64, once, 2 * K64 as u64);
+        assert_eq!(aliased(at), Some(false));
+        assert_eq!(title_memory_told(at + 3 * K64 + 5), Some((once, 3 * K64 as u64 + 5, false)));
+        // A second view of a page (as the GPU's page-mapping copies make).
+        title_memory_view(at + 8 * K64, 4 * K64, twice, 0);
+        assert_eq!(aliased(at + 8 * K64), Some(false));
+        title_memory_view(at + 16 * K64, K64, twice, 2 * K64 as u64);
+        assert_eq!(aliased(at + 8 * K64), Some(true));
+        // Kept when the second view goes.
+        views_gone(at + 16 * K64, K64);
+        assert_eq!(aliased(at + 8 * K64), Some(true));
+        // A scatter of single pages: unaliased while each is shown once...
+        for (k, page) in [(0usize, 3usize), (1, 1), (2, 7)] {
+            title_memory_view(at + (24 + k) * K64, K64, scattered, (page * K64) as u64);
+        }
+        assert_eq!(aliased(at + 24 * K64), Some(false));
+        // ...aliased once one repeats.
+        title_memory_view(at + 27 * K64, K64, scattered, K64 as u64);
+        assert_eq!(aliased(at + 24 * K64), Some(true));
+        // What tier 2's decision reads says the same.
+        assert!(page_array(at + 24 * K64, K64).is_some_and(|(a, ..)| a.aliased && a.section == scattered));
+        assert!(page_array(at, K64).is_some_and(|(a, ..)| !a.aliased && a.section == once));
+        assert_eq!(aliased(at + 4 * K64), None, "no view there");
+        // A section with an old handle's number: a new array, unaliased.
+        let old = page_array(at + 8 * K64, K64).unwrap().0;
+        views_gone(at, 28 * K64);
+        title_memory_section_gone(twice);
+        title_memory_section(twice, 16 * K64 as u64, false);
+        title_memory_view(at + 8 * K64, K64, twice, 0);
+        let new = page_array(at + 8 * K64, K64).unwrap().0;
+        assert!(!new.aliased);
+        assert_ne!(new.id, old.id);
+        views_gone(at, 28 * K64);
+        for section in [once, twice, scattered] {
+            title_memory_section_gone(section);
         }
     }
 

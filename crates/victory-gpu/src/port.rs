@@ -49,14 +49,47 @@
 //! the air writes there: in place nothing tells the flights' writes, so
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
+//!
+//! # The build plan's tier 2: the title's other page arrays (part A5)
+//!
+//! `VICTORY_IN_PLACE_PAGES` (a part of the build plan of 2026-12-06: its own
+//! `1`, or `VICTORY_ARCH=new`; read once, `crate::tiers`) takes the same path
+//! for the title's other arrays of physical pages: memory above the 32-bit
+//! graphics memory that the title shows as views of a section
+//! ([`pages_for`]). Every in-order stretch of one section, no more than
+//! [`MOST`], is opened as a heap through a view of ours; an aliased array too,
+//! since all its views show the section's pages. In the plan's order
+//! ([`decide`]):
+//!
+//! 1. a heap on a second view of ours of the section, as for port 1;
+//! 2. failing that, for an array no page of which the title has shown at two
+//!    addresses at once (`crate::inplace::Array::aliased`), plain private
+//!    memory at the title's address. That step is not built ([`PLAIN`]): it
+//!    refuses, and says so;
+//! 3. failing both, or for memory that is no in-order stretch of a section
+//!    (pages mapped one view at a time in an order of their own), the array
+//!    leaves tier 2 for the rest of the run, with the reason in the log
+//!    (`crate::tiers::demote`): what it had in place is let go at the next
+//!    sweep ([`tick`]), and all of its memory takes today's tracked path.
+//!
+//! A page array's region is not kept for good as port 1's are: when the title
+//! maps other pages over it ([`forget`], from
+//! `crate::inplace::title_memory_freeing`), when its section goes
+//! ([`section_gone`]) or when its array is demoted, it retires, and our view
+//! of it is unmapped once nothing holds its heap or a buffer placed in it: the
+//! last list that held one has run and been reset ([`Regions::sweep`]). Until
+//! then our view keeps the section's pages, so that a flight still in the air
+//! reads and writes what it was given. Memory that a class on tier 1 holds
+//! (buffer objects, taken buffers) stays that class's ([`claimed`]).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
 
-use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::{Cover, Placed, cover, stretch};
+use crate::tiers::Class;
 
 const K64: u64 = 64 << 10;
 
@@ -78,17 +111,156 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// A stretch of title memory opened as a heap through a view of ours.
-struct Region {
-    start: u64,
-    end: u64,
-    heap: ID3D12Heap,
+/// `VICTORY_IN_PLACE_PAGES` (the build plan's part A5): whether the title's
+/// other page arrays are on tier 2 ([`pages_for`]). Read once
+/// (`crate::tiers::tier`).
+pub(crate) fn pages_on() -> bool {
+    crate::tiers::tier(Class::PageArrays) == 2
 }
 
-// SAFETY: D3D12 heaps are free-threaded.
-unsafe impl Send for Region {}
+/// A stretch of title memory opened as a heap through a view of ours.
+struct Region<H, B> {
+    start: u64,
+    end: u64,
+    heap: H,
+    /// A page array's (the build plan's tier 2), with what its retirement
+    /// needs; `None` for renderer port 1's, whose view stays mapped for good.
+    array: Option<ArrayRegion<B>>,
+}
 
-static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+/// What a page array's region keeps beside its heap.
+struct ArrayRegion<B> {
+    /// Our view of the stretch (its bytes are the region's).
+    view: usize,
+    /// The section it is a view of.
+    section: usize,
+    /// The array's number (`crate::inplace::Array::id`).
+    array: u64,
+    /// The buffers placed in it that anything else may still hold: a list or
+    /// a descriptor slot can keep a buffer and not its heap.
+    placed: Vec<B>,
+}
+
+/// A page array's region taken out of use: its heap and the buffers placed in
+/// it until nothing else holds them, then our view.
+struct Retired<H, B> {
+    heap: Option<H>,
+    placed: Vec<B>,
+    view: usize,
+}
+
+/// The regions in use, and the page arrays' regions retired. Generic over
+/// the heap and the buffer so that its rules can be tried without a device.
+struct Regions<H, B> {
+    open: Vec<Region<H, B>>,
+    retired: Vec<Retired<H, B>>,
+}
+
+impl<H, B> Regions<H, B> {
+    const fn new() -> Self {
+        Regions { open: Vec::new(), retired: Vec::new() }
+    }
+
+    /// The region that holds `[at, end)`, if one does.
+    fn holding(&self, at: u64, end: u64) -> Option<usize> {
+        self.open.iter().position(|r| r.start <= at && end <= r.end)
+    }
+
+    /// The lowest start and highest end of every region (both 0: none).
+    fn bounds(&self) -> (u64, u64) {
+        let lo = self.open.iter().map(|r| r.start).min().unwrap_or(0);
+        let hi = self.open.iter().map(|r| r.end).max().unwrap_or(0);
+        (lo, hi)
+    }
+
+    /// Takes the regions `out` names out of use: renderer port 1's are
+    /// dropped (their views stay, as before), a page array's retired. The
+    /// ranges of the page arrays' regions taken out.
+    fn take_out(&mut self, out: impl Fn(&Region<H, B>) -> bool) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        let mut i = 0;
+        while i < self.open.len() {
+            if !out(&self.open[i]) {
+                i += 1;
+                continue;
+            }
+            let region = self.open.remove(i);
+            if let Some(array) = region.array {
+                ranges.push((region.start, region.end));
+                self.retired.push(Retired { heap: Some(region.heap), placed: array.placed, view: array.view });
+            }
+        }
+        ranges
+    }
+
+    /// The title maps other pages at `[at, end)`: the regions over it are
+    /// taken out of use ([`Regions::take_out`]). How many, and the page
+    /// arrays' ranges.
+    fn forget(&mut self, at: u64, end: u64) -> (usize, Vec<(u64, u64)>) {
+        let before = self.open.len();
+        let ranges = self.take_out(|r| r.end > at && r.start < end);
+        (before - self.open.len(), ranges)
+    }
+
+    /// The runtime let go of `section`: the page arrays' regions on it retire.
+    fn section_gone(&mut self, section: usize) -> Vec<(u64, u64)> {
+        self.take_out(|r| r.array.as_ref().is_some_and(|a| a.section == section))
+    }
+
+    /// The array `array` left tier 2: its regions retire.
+    fn demoted(&mut self, array: u64) -> Vec<(u64, u64)> {
+        self.take_out(|r| r.array.as_ref().is_some_and(|a| a.array == array))
+    }
+
+    /// The retired regions nothing holds any more: the buffers placed in
+    /// them and their heaps are let go, then our views unmapped (`unmap`: a
+    /// view the host would not unmap yet is tried again at the next sweep).
+    /// `held`: whether anything but this record holds a heap or a buffer.
+    /// How many views were unmapped.
+    fn sweep(&mut self, held_heap: impl Fn(&H) -> bool, held_buffer: impl Fn(&B) -> bool, mut unmap: impl FnMut(usize) -> bool) -> u64 {
+        let mut unmapped = 0;
+        self.retired.retain_mut(|r| {
+            // Buffers only this record holds go first: one may hold its heap.
+            r.placed.retain(&held_buffer);
+            if !r.placed.is_empty() || r.heap.as_ref().is_some_and(&held_heap) {
+                return true;
+            }
+            // The heap goes before the view it was opened on.
+            r.heap = None;
+            if unmap(r.view) {
+                unmapped += 1;
+                return false;
+            }
+            true
+        });
+        unmapped
+    }
+}
+
+/// The regions of a device: heaps and buffers of D3D12.
+struct Heaps(Regions<ID3D12Heap, ID3D12Resource>);
+
+// SAFETY: D3D12 heaps and resources are free-threaded.
+unsafe impl Send for Heaps {}
+
+impl std::ops::Deref for Heaps {
+    type Target = Regions<ID3D12Heap, ID3D12Resource>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Heaps {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+static REGIONS: Mutex<Heaps> = Mutex::new(Heaps(Regions::new()));
+
+fn regions() -> MutexGuard<'static, Heaps> {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The lowest start and highest end of every region (both 0: none), for a
 /// quick look on the paths that run thousands of times a frame.
@@ -102,16 +274,49 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+/// Which path title memory takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Renderer port 1: the title's 32-bit graphics memory.
+    Port1,
+    /// The build plan's tier 2: a page array above it.
+    Pages,
+    /// Neither: what was done before.
+    Neither,
+}
+
+/// The path of `[at, at + len)` with renderer port 1 on or off (`port1`) and
+/// the page arrays on tier 2 or not (`pages`). Port 1 takes what it took
+/// before; the page arrays only memory wholly above the 32-bit graphics
+/// memory, which is the graphics heap's class, not theirs.
+fn route(port1: bool, pages: bool, at: u64, len: u64) -> Route {
+    match at.checked_add(len).filter(|_| len > 0) {
+        Some(end) if port1 && end <= LOW => Route::Port1,
+        Some(_) if pages && at >= LOW => Route::Pages,
+        _ => Route::Neither,
+    }
+}
+
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
 }
 
-/// Title memory `[start, start + len)` in place, if [`wanted`] and the
-/// memory is one stretch of a section: a buffer placed in the region's
-/// heap. `None` leaves the caller to do what it did before.
+/// Title memory `[start, start + len)` in place, if renderer port 1 wants it
+/// ([`wanted`]) or it is a page array on tier 2 ([`pages_for`]), and the
+/// memory is one stretch of a section: a buffer placed in the region's heap.
+/// `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    match route(on(), pages_on(), start, len) {
+        Route::Port1 => port1_for(start, len, window),
+        Route::Pages => pages_for(start, len, window),
+        Route::Neither => None,
+    }
+}
+
+/// [`place_for`] for renderer port 1, as it was.
+fn port1_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
     }
@@ -146,21 +351,21 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
+    let mut regions = regions();
+    let i = match regions.holding(at, end) {
         Some(i) => i,
         None => {
             let region = open_region(device, at, end)?;
-            regions.push(region);
-            let n = regions.len() - 1;
-            let r = &regions[n];
+            regions.open.push(region);
+            let n = regions.open.len() - 1;
+            let r = &regions.open[n];
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
             bounds(&regions);
             n
         }
     };
-    let region = &regions[i];
+    let region = &regions.open[i];
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
@@ -169,7 +374,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region<ID3D12Heap, ID3D12Resource>, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
@@ -190,22 +395,8 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
-    // SAFETY: the section of a view the title has; the runtime keeps its
-    // handle open while a view of it is there, and the range is inside it.
-    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
-    if view == 0 {
-        return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
-    }
-    let unmap = || {
-        // SAFETY: our own view, nothing opened on it.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
-    };
-    if !committed(view, bytes as usize) {
-        unmap();
-        return Err((4, "pages of the stretch are not committed".to_owned()));
-    }
-    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
-        Ok(heap) => {
+    match open_view(device, section, offset, bytes) {
+        Ok((heap, view)) => {
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
@@ -216,11 +407,47 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, array: None })
         }
+        Err(Unopened::NoView(e)) => Err((5, format!("no view of the stretch: {e}"))),
+        Err(Unopened::NotCommitted) => Err((4, "pages of the stretch are not committed".to_owned())),
+        Err(Unopened::Refused(e)) => Err((5, format!("refused by the host: {e}"))),
+    }
+}
+
+/// Why [`open_view`] opened no heap.
+enum Unopened {
+    /// The host mapped no view of the section.
+    NoView(std::io::Error),
+    /// A page of the view is not committed.
+    NotCommitted,
+    /// The host would not open the view as a heap.
+    Refused(windows::core::Error),
+}
+
+/// Maps `bytes` of `section` from `offset` on at an address of ours and opens
+/// that view as a host heap: the heap and our view. On a refusal the view is
+/// unmapped again.
+fn open_view(device: &ID3D12Device, section: usize, offset: u64, bytes: u64) -> Result<(ID3D12Heap, usize), Unopened> {
+    // SAFETY: the section of a view the title has; the runtime keeps its
+    // handle open while a view of it is there, and the range is inside it.
+    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+    if view == 0 {
+        return Err(Unopened::NoView(std::io::Error::last_os_error()));
+    }
+    let unmap = || {
+        // SAFETY: our own view, nothing opened on it.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+    };
+    if !committed(view, bytes as usize) {
+        unmap();
+        return Err(Unopened::NotCommitted);
+    }
+    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
+        Ok(heap) => Ok((heap, view)),
         Err(e) => {
             unmap();
-            Err((5, format!("refused by the host: {e}")))
+            Err(Unopened::Refused(e))
         }
     }
 }
@@ -240,25 +467,27 @@ fn committed(at: usize, len: usize) -> bool {
     true
 }
 
-fn bounds(regions: &[Region]) {
-    let lo = regions.iter().map(|r| r.start).min().unwrap_or(0);
-    let hi = regions.iter().map(|r| r.end).max().unwrap_or(0);
+fn bounds(regions: &Heaps) {
+    let (lo, hi) = regions.bounds();
     BOUNDS[0].store(lo, Ordering::Relaxed);
     BOUNDS[1].store(hi, Ordering::Relaxed);
 }
 
 /// The title maps other pages at `[at, at + len)`: the regions over it are
-/// forgotten (what is placed in them is let go by the caller).
+/// forgotten (what is placed in them is let go by the caller); a page
+/// array's retires, and our view of it is unmapped once nothing holds its
+/// heap ([`tick`]).
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
     if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
         return;
     }
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
-    STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
+    let mut regions = regions();
+    let (n, retired) = regions.forget(at, end);
+    STATS[7].fetch_add(n as u64, Ordering::Relaxed);
     bounds(&regions);
+    drop(regions);
+    pages_retired(&retired);
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -283,9 +512,373 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
     }
 }
 
+// ----- The build plan's tier 2: the title's other page arrays (part A5) -----
+
+/// Since the start, for page arrays: regions opened, their bytes; title
+/// buffers and windows placed; refused because the memory is no in-order
+/// stretch of a section, because the stretch is over [`MOST`], because pages
+/// are not committed, because the host gave no view or would not open it,
+/// because no buffer could be placed; of the host's refusals, those of arrays
+/// no page of which is shown twice (what the plain fallback would have
+/// taken); arrays demoted; ranges left to a class on tier 1 ([`claimed`]);
+/// regions retired; our views of them unmapped.
+static PAGES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// [`PAGES`]' places.
+const P_OPENED: usize = 0;
+const P_BYTES: usize = 1;
+const P_PLACED: usize = 2;
+const P_NOT_A_STRETCH: usize = 3;
+const P_OVER_THE_MOST: usize = 4;
+const P_NOT_COMMITTED: usize = 5;
+const P_REFUSED: usize = 6;
+const P_NO_BUFFER: usize = 7;
+const P_PLAIN_WANTED: usize = 8;
+const P_DEMOTED: usize = 9;
+const P_CLAIMED: usize = 10;
+const P_RETIRED: usize = 11;
+const P_UNMAPPED: usize = 12;
+
+/// Why the plain fallback ([`decide`]'s second step) refuses: it is not built.
+///
+/// A heap opened on plain private memory at the title's address holds those
+/// pages: the title's unmap, remap or free of them fails while it stands
+/// (error 87, `crate::inplace`), so the heap would have to be gone before each
+/// such call of the title's. It goes only when the last list that holds a
+/// buffer in it has run and been reset, which the line does some submissions
+/// later (`VICTORY_BURY_LAG`), not on demand; a wait for that inside the
+/// title's mapping call (or inside the queue's page-mapping copy, which can
+/// make an array aliased) could wait for work only that thread would send.
+/// And the plain pages would not be the section's: the runtime's writes by
+/// page number (DirectStorage's, through the section) would miss them, and
+/// the guards of copies over them would be refused while the heap stands.
+const PLAIN: &str = "the plain fallback is not built: a heap at the title's address cannot be closed before the title's next mapping call there";
+
+/// How a page array's range was put in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// A heap on a second view of ours of the section.
+    SecondView,
+    /// Plain private memory at the title's address, opened there.
+    Plain,
+}
+
+/// A stretch to open: its first address, its bytes, the section and the
+/// offset of its first byte in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stretch {
+    first: u64,
+    bytes: u64,
+    section: usize,
+    offset: u64,
+}
+
+/// The stretch to open for a page array's range `[at, end)` (64 KiB aligned),
+/// from how the views cover it and its stretch (`crate::inplace::page_array`):
+/// the whole in-order stretch of one section around it if that is no more
+/// than [`MOST`], else the range alone. `Err` with the place in [`PAGES`] and
+/// why: the range is not one run of a section (pages mapped one view at a
+/// time in an order of their own are not), or is over [`MOST`] itself.
+fn pages_shape(cover: Cover, stretch: Option<(usize, usize, usize, u64)>, at: u64, end: u64) -> Result<Stretch, (usize, String)> {
+    let Some((first, bytes, section, offset)) = stretch else {
+        let what = match cover {
+            Cover::Scattered => "scattered: its pages are views of more than one place, not one in-order stretch of a section",
+            Cover::Holes => "views show only a part of it",
+            Cover::None | Cover::Run(..) => "no view shows it",
+        };
+        return Err((P_NOT_A_STRETCH, what.to_owned()));
+    };
+    let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
+    if bytes > MOST {
+        // Only what was asked for.
+        offset += at - first;
+        (first, bytes) = (at, end - at);
+    }
+    if bytes > MOST {
+        return Err((P_OVER_THE_MOST, format!("{bytes:#x} bytes, over the most of a region")));
+    }
+    if first > at || first + bytes < end || offset % K64 != 0 {
+        return Err((P_NOT_A_STRETCH, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
+    }
+    Ok(Stretch { first, bytes, section, offset })
+}
+
+/// How a page array's range is put in place, in the build plan's order: a
+/// heap on a second view of ours of the section ([`Way::SecondView`]);
+/// failing that, for an array no page of which is shown at two addresses
+/// (`aliased` false), plain private memory at the title's address
+/// ([`Way::Plain`]); failing both, or for a range that is no stretch
+/// (`shape`), nothing: `Err` with the place in [`PAGES`] and why, and the
+/// array leaves tier 2.
+fn decide<T>(
+    shape: Result<Stretch, (usize, String)>,
+    aliased: bool,
+    second_view: impl FnOnce(&Stretch) -> Result<T, (usize, String)>,
+    plain: impl FnOnce(&Stretch) -> Result<T, String>,
+) -> Result<(T, Way), (usize, String)> {
+    let stretch = shape?;
+    let (at, second) = match second_view(&stretch) {
+        Ok(opened) => return Ok((opened, Way::SecondView)),
+        Err(refused) => refused,
+    };
+    if aliased {
+        return Err((at, format!("{second}; a page of the array is shown at two addresses, so no plain fallback")));
+    }
+    match plain(&stretch) {
+        Ok(opened) => Ok((opened, Way::Plain)),
+        Err(e) => Err((at, format!("{second}; {e}"))),
+    }
+}
+
+/// The class on tier 1 whose memory `[at, at + len)` is, if any: memory of a
+/// page array that buffer objects or taken buffers hold stays theirs.
+fn claimed(at: usize, len: usize) -> Option<Class> {
+    if crate::tiers::tier(Class::BufferObjects) == 1 && crate::bufobj::meets(at, len) {
+        return Some(Class::BufferObjects);
+    }
+    if crate::tiers::tier(Class::CardRings) == 1 && !crate::finals::taken_meeting(at, len).is_empty() {
+        return Some(Class::CardRings);
+    }
+    None
+}
+
+/// Title memory `[start, start + len)` of a page array on tier 2, in place
+/// (the build plan's part A5): a buffer placed in a heap on a view of ours of
+/// the array's section. `None`: not a page array's memory, another class's,
+/// an array demoted already, or refused now (the array is then demoted, with
+/// why): the caller does what it did before.
+fn pages_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    let at = start & !(K64 - 1);
+    let end = start.checked_add(len.max(1))?.next_multiple_of(K64);
+    // A quick look first ([`pages_place_in`] looks again under the regions'
+    // lock): memory of no page array, or of one demoted already.
+    let (array, _, _) = crate::inplace::page_array(at as usize, (end - at) as usize)?;
+    if crate::tiers::tier_of(Class::PageArrays, array.id) != 2 {
+        return None;
+    }
+    if let Some(class) = claimed(start as usize, len as usize) {
+        let n = PAGES[P_CLAIMED].fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(start = format_args!("{start:#x}"), len, class = class.name(), "page arrays in place: memory a class on tier 1 holds stays that class's");
+        }
+        return None;
+    }
+    let host = crate::host::host()?;
+    let placed = pages_place_in(&host.device, start, len).ok()?;
+    crate::inplace::counted(window, len);
+    let n = PAGES[P_PLACED].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            window,
+            array = array.id,
+            "page arrays in place (VICTORY_IN_PLACE_PAGES): title memory read and written by the card where the title has it"
+        );
+    }
+    Some(placed)
+}
+
+/// Why [`pages_place_in`] placed nothing.
+#[derive(Debug)]
+enum Unplaced {
+    /// No view shows the memory, or its array is off tier 2 already.
+    NotOurs,
+    /// Refused now: the array's number and section, the place in [`PAGES`],
+    /// and why. The array was demoted.
+    Refused { array: u64, section: usize, stat: usize, why: String },
+}
+
+/// [`pages_for`]'s work: the region holding the pages of `[start, start +
+/// len)`, opened if none does ([`decide`]), and a buffer placed in it. A
+/// refusal demotes the array there and then, under the regions' lock, so
+/// that no region of it is opened after its demotion.
+fn pages_place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Unplaced> {
+    let mut regions = regions();
+    let placed = place_locked(&mut regions, device, start, len);
+    if let Err(Unplaced::Refused { array, section, stat, why }) = &placed {
+        PAGES[*stat].fetch_add(1, Ordering::Relaxed);
+        demote(&mut regions, *array, &format!("{start:#x}+{len:#x} of the array of section {section:#x}: {why}"));
+    }
+    placed
+}
+
+/// [`pages_place_in`] with the regions locked.
+fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Unplaced> {
+    let at = start & !(K64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64);
+    // The views are read under the regions' lock: the title's remap takes
+    // what it shows out of the views first and then forgets the regions over
+    // it, so a region opened on what the views say is forgotten with them.
+    let i = match regions.holding(at, end) {
+        Some(i) => i,
+        None => {
+            let (array, cover, stretch) = crate::inplace::page_array(at as usize, (end - at) as usize).ok_or(Unplaced::NotOurs)?;
+            if crate::tiers::tier_of(Class::PageArrays, array.id) != 2 {
+                return Err(Unplaced::NotOurs);
+            }
+            let second_view = |s: &Stretch| match open_view(device, s.section, s.offset, s.bytes) {
+                Ok((heap, view)) => Ok(Region {
+                    start: s.first,
+                    end: s.first + s.bytes,
+                    heap,
+                    array: Some(ArrayRegion { view, section: s.section, array: array.id, placed: Vec::new() }),
+                }),
+                Err(Unopened::NoView(e)) => Err((P_REFUSED, format!("no view of the stretch: {e}"))),
+                Err(Unopened::NotCommitted) => Err((P_NOT_COMMITTED, "pages of the stretch are not committed".to_owned())),
+                Err(Unopened::Refused(e)) => Err((P_REFUSED, format!("the host would not open a view of the section as a heap: {e}"))),
+            };
+            let plain = |_: &Stretch| {
+                PAGES[P_PLAIN_WANTED].fetch_add(1, Ordering::Relaxed);
+                Err(PLAIN.to_owned())
+            };
+            let (region, way) = decide(pages_shape(cover, stretch, at, end), array.aliased, second_view, plain)
+                .map_err(|(stat, why)| Unplaced::Refused { array: array.id, section: array.section, stat, why })?;
+            let bytes = region.end - region.start;
+            let n = PAGES[P_OPENED].fetch_add(1, Ordering::Relaxed) + 1;
+            PAGES[P_BYTES].fetch_add(bytes, Ordering::Relaxed);
+            crate::tiers::held(Class::PageArrays, 2, bytes as i64);
+            if n <= 32 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{:#x}", region.start),
+                    bytes,
+                    array = array.id,
+                    section = format_args!("{:#x}", array.section),
+                    aliased = array.aliased,
+                    ?way,
+                    "page arrays in place: a stretch of a page array opened as a host heap through a view of ours"
+                );
+            }
+            regions.open.push(region);
+            bounds(regions);
+            regions.open.len() - 1
+        }
+    };
+    let region = &mut regions.open[i];
+    // (A region of port 1's holds only memory below 4 GiB: never asked here.)
+    let Some(array) = &mut region.array else {
+        return Err(Unplaced::NotOurs);
+    };
+    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| Unplaced::Refused {
+        array: array.array,
+        section: array.section,
+        stat: P_NO_BUFFER,
+        why: format!("no buffer placed in the region: {e}"),
+    })?;
+    // (Those nothing else holds any more go: the list stays as short as what
+    // is in use.)
+    array.placed.retain(|b| crate::host::references(b) > 1);
+    array.placed.push(buffer.clone());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+}
+
+/// Ranges whose placed buffers are let go at the next sweep ([`tick`]): those
+/// of the regions of arrays demoted.
+static LET_GO: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Whether [`tick`] has anything to do: a range to let go, a region retired.
+static WORK: AtomicBool = AtomicBool::new(false);
+
+/// The array `array` leaves tier 2, saying why once (`crate::tiers::demote`):
+/// its regions retire, and what was placed in them is let go at the next
+/// sweep (not here: the caller holds the copies' tables). With the regions
+/// locked, as their opening is.
+fn demote(regions: &mut Heaps, array: u64, why: &str) {
+    if !crate::tiers::demote(Class::PageArrays, array, why) {
+        return;
+    }
+    PAGES[P_DEMOTED].fetch_add(1, Ordering::Relaxed);
+    let retired = regions.demoted(array);
+    bounds(regions);
+    LET_GO.lock().unwrap_or_else(|e| e.into_inner()).extend(retired.iter().copied());
+    pages_retired(&retired);
+}
+
+/// Page arrays' regions `retired`: no longer held on tier 2; our views go at
+/// a later sweep.
+// TODO(#155): once the address map's `crate::shadow::hold` (BoyfriendOfMandy/victory-linux-nvidia#155) is on main,
+// the copies placed in page arrays' regions are registered through it (`Class::PageArrays`, not permanent) where
+// `crate::shadow` makes them from what `place_for` gives, and here, when a region retires, the spans of the copies
+// placed in it are removed with `crate::addrmap::remove` (not the whole region: a tier 1 object may lie in it).
+fn pages_retired(retired: &[(u64, u64)]) {
+    if retired.is_empty() {
+        return;
+    }
+    let bytes: u64 = retired.iter().map(|(start, end)| end - start).sum();
+    crate::tiers::held(Class::PageArrays, 2, -(bytes as i64));
+    PAGES[P_RETIRED].fetch_add(retired.len() as u64, Ordering::Relaxed);
+    WORK.store(true, Ordering::SeqCst);
+}
+
+/// The runtime let go of `section`: the page arrays' regions on it retire,
+/// and our views of them are unmapped once nothing holds their heaps (our
+/// view keeps the section's pages for a flight still in the air).
+pub(crate) fn section_gone(section: usize) {
+    if !pages_on() {
+        return;
+    }
+    let retired = {
+        let mut regions = regions();
+        let retired = regions.section_gone(section);
+        bounds(&regions);
+        retired
+    };
+    pages_retired(&retired);
+}
+
+/// Before a submission, with nothing in the air (`crate::inplace::tick`):
+/// what demoted arrays had in place is let go, and our views of retired
+/// regions that nothing holds any more are unmapped. One load while there is
+/// nothing to do.
+pub(crate) fn tick() {
+    if !WORK.load(Ordering::SeqCst) {
+        return;
+    }
+    // Cleared first: what is noted after the take below is done next time.
+    WORK.store(false, Ordering::SeqCst);
+    let let_go = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
+    for (at, end) in let_go {
+        crate::shadow::in_place_let_go(at, end - at);
+    }
+    let mut regions = regions();
+    let unmapped = regions.sweep(
+        |heap| crate::host::references(heap) > 1,
+        |buffer| crate::host::references(buffer) > 1,
+        // SAFETY: our own view; nothing is opened on it any more.
+        |view| unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) } != 0,
+    );
+    PAGES[P_UNMAPPED].fetch_add(unmapped, Ordering::Relaxed);
+    if !regions.retired.is_empty() {
+        WORK.store(true, Ordering::SeqCst);
+    }
+}
+
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    if pages_on() {
+        let p: Vec<u64> = PAGES.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "page arrays in place (VICTORY_IN_PLACE_PAGES, tier 2): {} regions opened ({} MB), {} title buffers and windows placed in them; refused: {} not \
+             one in-order stretch of a section, {} over the most of a region, {} not committed, {} by the host ({} of arrays shown nowhere twice, which the \
+             plain fallback would take), {} no buffer; {} arrays demoted to tier 3; {} left to a class on tier 1; {} regions retired, {} of our views unmapped",
+            p[P_OPENED],
+            p[P_BYTES] >> 20,
+            p[P_PLACED],
+            p[P_NOT_A_STRETCH],
+            p[P_OVER_THE_MOST],
+            p[P_NOT_COMMITTED],
+            p[P_REFUSED],
+            p[P_PLAIN_WANTED],
+            p[P_NO_BUFFER],
+            p[P_DEMOTED],
+            p[P_CLAIMED],
+            p[P_RETIRED],
+            p[P_UNMAPPED],
+        );
+    }
     if !on() {
         return;
     }
@@ -314,6 +907,8 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// Only the title's 32-bit memory is asked for.
     #[test]
@@ -328,6 +923,403 @@ mod tests {
         assert!(!low(0xffff_0000, 0x2_0000));
         assert!(!low(0x000e_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
+    }
+
+    /// The decision of the build plan's part A5: with `VICTORY_IN_PLACE_PAGES`
+    /// off the path is renderer port 1's for what it wanted before and
+    /// nothing for the rest, as before; on, the page arrays take only memory
+    /// wholly above the 32-bit graphics memory, and port 1 keeps all of its.
+    #[test]
+    fn the_page_arrays_take_only_memory_port_1_does_not_and_nothing_with_their_switch_off() {
+        // What `place_for` asked before: `wanted` with port 1 on or off.
+        let before = |port1: bool, at: u64, len: u64| port1 && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
+        let cases = [
+            (0x3431_0000, 0x1000),
+            (0x34e1_0000, 0xae0_0000),
+            (0xffff_0000, 0x1_0000),
+            (0xffff_0000, 0x2_0000),
+            (LOW, 0x1000),
+            (0x000e_1c80_0000, 0x1000),
+            (0x000e_1c80_0000, 0),
+            (u64::MAX, 2),
+        ];
+        for (at, len) in cases {
+            for port1 in [false, true] {
+                let old = if before(port1, at, len) { Route::Port1 } else { Route::Neither };
+                assert_eq!(route(port1, false, at, len), old, "switch off: as before ({at:#x}+{len:#x}, port 1 {port1})");
+                let new = route(port1, true, at, len);
+                if old == Route::Port1 {
+                    assert_eq!(new, Route::Port1, "port 1 keeps its memory");
+                } else {
+                    let above = len > 0 && at >= LOW && at.checked_add(len).is_some();
+                    assert_eq!(new, if above { Route::Pages } else { Route::Neither }, "{at:#x}+{len:#x}");
+                }
+            }
+        }
+        // Across the line: neither.
+        assert_eq!(route(true, true, LOW - 0x1000, 0x2000), Route::Neither);
+        // The switch is read once from the environment; tests do not set it.
+        if !pages_on() {
+            assert_eq!(route(on(), pages_on(), 0x000e_1c80_0000, 0x1000), Route::Neither);
+        }
+    }
+
+    fn stretch_of(first: u64, bytes: u64) -> Stretch {
+        Stretch { first, bytes, section: 7, offset: 0 }
+    }
+
+    /// The plan's order: a second view of the section first; then, only for
+    /// an array no page of which is shown twice, plain memory at the title's
+    /// address; then nothing (tier 3), with both reasons.
+    #[test]
+    fn the_decision_goes_second_view_then_plain_then_tier_3() {
+        let calls = RefCell::new(Vec::new());
+        let second = |ok: bool| {
+            let calls = &calls;
+            move |_: &Stretch| {
+                calls.borrow_mut().push("second view");
+                if ok { Ok("on our view") } else { Err((P_REFUSED, "the host refused the view".to_owned())) }
+            }
+        };
+        let plain = |ok: bool| {
+            let calls = &calls;
+            move |_: &Stretch| {
+                calls.borrow_mut().push("plain");
+                if ok { Ok("at the title's address") } else { Err("plain refused".to_owned()) }
+            }
+        };
+        let shape = || Ok(stretch_of(0x10_0000_0000, 4 * K64));
+        let run = |shape: Result<Stretch, (usize, String)>, aliased, s, p| {
+            calls.borrow_mut().clear();
+            let got = decide(shape, aliased, second(s), plain(p));
+            (got, calls.borrow().clone())
+        };
+        // The second view opens: nothing else is tried.
+        let (got, called) = run(shape(), false, true, true);
+        assert_eq!(got, Ok(("on our view", Way::SecondView)));
+        assert_eq!(called, ["second view"]);
+        // Aliased arrays take the second view too.
+        assert_eq!(run(shape(), true, true, true).0, Ok(("on our view", Way::SecondView)));
+        // Refused, unaliased: plain next.
+        let (got, called) = run(shape(), false, false, true);
+        assert_eq!(got, Ok(("at the title's address", Way::Plain)));
+        assert_eq!(called, ["second view", "plain"]);
+        // Refused, aliased: plain memory cannot show a page at two addresses.
+        let (got, called) = run(shape(), true, false, true);
+        let (stat, why) = got.unwrap_err();
+        assert_eq!(called, ["second view"]);
+        assert_eq!(stat, P_REFUSED);
+        assert!(why.contains("the host refused the view") && why.contains("shown at two addresses"), "{why}");
+        // Both refused: tier 3, with both reasons.
+        let (got, called) = run(shape(), false, false, false);
+        let (stat, why) = got.unwrap_err();
+        assert_eq!(called, ["second view", "plain"]);
+        assert_eq!(stat, P_REFUSED);
+        assert!(why.contains("the host refused the view") && why.contains("plain refused"), "{why}");
+        // No stretch: neither is tried.
+        let (got, called) = run(Err((P_NOT_A_STRETCH, "scattered".to_owned())), false, true, true);
+        assert_eq!(got, Err((P_NOT_A_STRETCH, "scattered".to_owned())));
+        assert!(called.is_empty());
+        // What runs today: the plain step refuses, saying why.
+        let today = decide(shape(), false, |_: &Stretch| Err::<(), _>((P_REFUSED, "refused".to_owned())), |_| Err(PLAIN.to_owned()));
+        assert!(today.unwrap_err().1.contains("not built"));
+    }
+
+    /// The stretch to open: the whole in-order stretch where it is no more
+    /// than the most of a region, else the range alone; refused where even
+    /// that is over, or where the range is no run of a section.
+    #[test]
+    fn the_shape_is_the_whole_stretch_or_the_range_under_the_most() {
+        let at = 0x10_0000_0000u64;
+        let run = Cover::Run(7, 0);
+        // The whole stretch around it.
+        let whole = Some((at as usize - 2 * K64 as usize, 8 * K64 as usize, 7, 0x40_0000));
+        assert_eq!(pages_shape(run, whole, at, at + K64), Ok(Stretch { first: at - 2 * K64, bytes: 8 * K64, section: 7, offset: 0x40_0000 }));
+        // A stretch over the most: the range alone, at its own offset.
+        let big = Some((at as usize - 2 * K64 as usize, (MOST + 4 * K64) as usize, 7, 0x40_0000));
+        assert_eq!(pages_shape(run, big, at, at + K64), Ok(Stretch { first: at, bytes: K64, section: 7, offset: 0x40_0000 + 2 * K64 }));
+        // The range itself over the most.
+        let (stat, _) = pages_shape(run, Some((at as usize, (MOST + K64) as usize, 7, 0)), at, at + MOST + K64).unwrap_err();
+        assert_eq!(stat, P_OVER_THE_MOST);
+        // No run of a section.
+        for (cover, what) in [(Cover::Scattered, "scattered"), (Cover::Holes, "only a part"), (Cover::None, "no view")] {
+            let (stat, why) = pages_shape(cover, None, at, at + K64).unwrap_err();
+            assert_eq!(stat, P_NOT_A_STRETCH);
+            assert!(why.contains(what), "{why}");
+        }
+    }
+
+    /// Pages mapped one view at a time in an order of their own are no
+    /// stretch: the decision refuses them before any view is opened, says
+    /// why, and the array leaves tier 2 for good (`crate::tiers`'s book, by
+    /// the array's number); an array mapped in order is one stretch.
+    #[test]
+    fn a_scattered_mapping_demotes_with_its_reason() {
+        let k = K64 as usize;
+        let (scattered, in_order) = (0x7_b000_0000usize, 0x7_c000_0000usize);
+        let (a, b) = (0x5ca7_0001usize, 0x5ca7_0002usize);
+        crate::inplace::title_memory_section(a, 16 * K64, false);
+        crate::inplace::title_memory_section(b, 16 * K64, false);
+        // One page at a time, in an order of their own.
+        for (i, page) in [(0, 5), (1, 2), (2, 9)] {
+            crate::inplace::title_memory_view(scattered + i * k, k, a, (page * k) as u64);
+        }
+        // Another array, mapped in order in two calls.
+        crate::inplace::title_memory_view(in_order, 2 * k, b, 0);
+        crate::inplace::title_memory_view(in_order + 2 * k, 2 * k, b, 2 * K64);
+
+        let (array, cover, stretch) = crate::inplace::page_array(scattered, 3 * k).unwrap();
+        assert_eq!(cover, Cover::Scattered);
+        let mut opened = false;
+        let got = decide(pages_shape(cover, stretch, scattered as u64, (scattered + 3 * k) as u64), array.aliased, |_| {
+            opened = true;
+            Ok(())
+        }, |_| Ok(()));
+        let (stat, why) = got.unwrap_err();
+        assert_eq!(stat, P_NOT_A_STRETCH);
+        assert!(why.contains("scattered"), "{why}");
+        assert!(!opened, "no view is opened for it");
+        // The demotion: once, only that array, only down.
+        let (other, cover, stretch) = crate::inplace::page_array(in_order + k, 2 * k).unwrap();
+        assert_ne!(other.id, array.id);
+        let mut book = crate::tiers::Book::default();
+        assert!(book.demote(Class::PageArrays, 2, array.id));
+        assert!(!book.demote(Class::PageArrays, 2, array.id), "once");
+        assert_eq!(book.tier_of(Class::PageArrays, 2, array.id), 3);
+        assert_eq!(book.tier_of(Class::PageArrays, 2, other.id), 2, "another array stays");
+        // The array mapped in order is one stretch, both views of it.
+        assert_eq!(cover, Cover::Run(b, K64));
+        let at = (in_order + k) as u64;
+        assert_eq!(pages_shape(cover, stretch, at, at + 2 * K64), Ok(Stretch { first: in_order as u64, bytes: 4 * K64, section: b, offset: 0 }));
+        crate::inplace::views_gone(scattered, 3 * k);
+        crate::inplace::views_gone(in_order, 4 * k);
+        crate::inplace::title_memory_section_gone(a);
+        crate::inplace::title_memory_section_gone(b);
+    }
+
+    /// A stand-in for a heap or a buffer: says when it goes.
+    struct Probe {
+        name: &'static str,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(format!("{} let go", self.name));
+        }
+    }
+
+    type Fake = Regions<Rc<Probe>, Rc<Probe>>;
+
+    fn region(log: &Rc<RefCell<Vec<String>>>, name: &'static str, start: u64, view: usize, section: usize, array: u64) -> (Region<Rc<Probe>, Rc<Probe>>, Rc<Probe>, Rc<Probe>) {
+        let heap = Rc::new(Probe { name, log: log.clone() });
+        let buffer = Rc::new(Probe { name: "buffer", log: log.clone() });
+        let region = Region {
+            start,
+            end: start + 4 * K64,
+            heap: heap.clone(),
+            array: Some(ArrayRegion { view, section, array, placed: vec![buffer.clone()] }),
+        };
+        (region, heap, buffer)
+    }
+
+    fn held(p: &Rc<Probe>) -> bool {
+        Rc::strong_count(p) > 1
+    }
+
+    /// Section gone while a flight in the air still reads a buffer placed in
+    /// its region (the list holds the buffer and the heap, as a copy in place
+    /// does): the heap and our view stay until the flight has landed and its
+    /// list let go; then the buffer and the heap go, and only then the view.
+    /// Unmapped at once, the flight would read pages no view keeps.
+    #[test]
+    fn section_gone_with_a_flight_in_the_air_keeps_the_heap_until_the_flight_lands() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let unmap = |view: usize| {
+            log.borrow_mut().push(format!("view {view:#x} unmapped"));
+            true
+        };
+        let mut regions = Fake::new();
+        let (gone, heap, buffer) = region(&log, "heap", 0x10_0000_0000, 0xa000_0000, 7, 1);
+        let (stays, ..) = region(&log, "other heap", 0x10_1000_0000, 0xb000_0000, 8, 2);
+        regions.open.push(gone);
+        regions.open.push(stays);
+        // A flight in the air holds the copy in place over it.
+        let flight = (heap, buffer);
+        assert_eq!(regions.section_gone(7), [(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]);
+        assert_eq!(regions.open.len(), 1, "the other section's region stays");
+        assert_eq!(regions.sweep(held, held, unmap), 0);
+        assert_eq!(regions.sweep(held, held, unmap), 0, "however often it is asked");
+        assert!(log.borrow().is_empty(), "nothing goes while the flight holds it: {:?}", log.borrow());
+        // The flight lands and its list is reset.
+        drop(flight);
+        assert_eq!(regions.sweep(held, held, unmap), 1);
+        assert_eq!(*log.borrow(), ["buffer let go", "heap let go", "view 0xa0000000 unmapped"]);
+        assert!(regions.retired.is_empty());
+    }
+
+    /// A list or a descriptor slot can keep a buffer and not its heap: the
+    /// view stays while the buffer is held, too; and a view the host will not
+    /// unmap yet is tried again.
+    #[test]
+    fn a_retired_region_waits_for_its_buffers_and_for_the_host() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut regions = Fake::new();
+        let (r, heap, buffer) = region(&log, "heap", 0x10_0000_0000, 0xa000_0000, 7, 1);
+        regions.open.push(r);
+        drop(heap);
+        let slot = buffer;
+        assert_eq!(regions.demoted(1).len(), 1);
+        assert_eq!(regions.sweep(held, held, |_| true), 0, "the buffer is held");
+        drop(slot);
+        let refused = std::cell::Cell::new(0);
+        let unmap = |_: usize| {
+            refused.set(refused.get() + 1);
+            refused.get() > 1
+        };
+        assert_eq!(regions.sweep(held, held, unmap), 0, "the host would not unmap it yet");
+        assert_eq!(*log.borrow(), ["buffer let go", "heap let go"], "the heap went all the same");
+        assert_eq!(regions.sweep(held, held, unmap), 1, "tried again");
+        assert!(regions.retired.is_empty());
+    }
+
+    /// Port 1's regions are forgotten as before (taken out, their heap let
+    /// go, their view never unmapped); a page array's over the same range
+    /// retires; a demotion takes only its array's regions.
+    #[test]
+    fn port_1_regions_are_forgotten_as_before_and_page_arrays_retire() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut regions = Fake::new();
+        let port1 = Rc::new(Probe { name: "port 1 heap", log: log.clone() });
+        regions.open.push(Region { start: 0x3431_0000, end: 0x3431_0000 + 8 * K64, heap: port1, array: None });
+        let (a, ..) = region(&log, "array 1 heap", 0x10_0000_0000, 0xa000_0000, 7, 1);
+        let (b, ..) = region(&log, "array 2 heap", 0x10_1000_0000, 0xb000_0000, 8, 2);
+        let (c, ..) = region(&log, "array 1 second heap", 0x10_2000_0000, 0xc000_0000, 7, 1);
+        regions.open.extend([a, b, c]);
+        assert_eq!(regions.bounds(), (0x3431_0000, 0x10_2000_0000 + 4 * K64));
+        // Nothing over the range: nothing taken.
+        assert_eq!(regions.forget(0x3000_0000, 0x3431_0000), (0, vec![]));
+        // Over port 1's and array 1's first region.
+        let (n, retired) = regions.forget(0x3431_0000 + K64, 0x10_0000_0000 + K64);
+        assert_eq!((n, retired), (2, vec![(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]));
+        assert_eq!(*log.borrow(), ["port 1 heap let go"], "port 1's heap goes at once, as before");
+        assert_eq!(regions.retired.len(), 1, "port 1's view is not retired: it stays mapped for good");
+        // A demotion: array 1's other region, not array 2's.
+        assert_eq!(regions.demoted(1), [(0x10_2000_0000, 0x10_2000_0000 + 4 * K64)]);
+        assert_eq!(regions.open.len(), 1);
+        assert_eq!(regions.open[0].array.as_ref().map(|a| a.array), Some(2));
+        let mut views = Vec::new();
+        assert_eq!(regions.sweep(held, held, |view| {
+            views.push(view);
+            true
+        }), 2);
+        assert_eq!(views, [0xa000_0000, 0xc000_0000]);
+    }
+
+    /// The default adapter under Wine (the card, through vkd3d:
+    /// `scripts/linux/wine-tests.sh` runs these), else the software one; and
+    /// whether it is Wine.
+    fn test_device() -> Option<(ID3D12Device, bool)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows::core::s;
+        // SAFETY: plain lookups in ntdll, always loaded.
+        let wine = unsafe { GetModuleHandleA(s!("ntdll.dll")).is_ok_and(|ntdll| GetProcAddress(ntdll, s!("wine_get_version")).is_some()) };
+        if !wine {
+            return crate::inplace::tests::warp().map(|device| (device, false));
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+        device.map(|device| (device, true))
+    }
+
+    /// The build plan's tier 2 on a device: a page array mapped as `xmem`
+    /// maps it (views of the section's pages in turn, committed; a section
+    /// made committed as under Wine, reserved as on Windows) is opened on a
+    /// second view of ours of its section; a write through the title's view
+    /// is seen by a copy from the heap, and the card's write shows in the
+    /// title's view. The title can then unmap its views; the region retires
+    /// and our view is unmapped once nothing holds the heap.
+    #[test]
+    fn warp_a_page_array_is_used_in_place_through_a_second_view_of_its_section() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some((device, wine)) = test_device() else {
+            eprintln!("no device (the software adapter, or the card under Wine): not run");
+            return;
+        };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            eprintln!("no ID3D12Device13 on this adapter: a view of a section cannot be opened as a heap; not run");
+            return;
+        }
+        const K: usize = 64 << 10;
+        // SAFETY (the whole test): the section, placeholder and views made
+        // here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let kind = if wine { mem::SEC_COMMIT } else { mem::SEC_RESERVE };
+            let section = mem::CreateFileMappingW(windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | kind, 0, 8 * K as u32, std::ptr::null());
+            assert!(!section.is_null());
+            crate::inplace::title_memory_section(section as usize, 8 * K as u64, wine);
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 8 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+                .cast::<u8>();
+            assert!(!hole.is_null());
+            // Two views, pages 0..4 and 4..8 of the section, in turn.
+            mem::VirtualFree(hole.cast(), 4 * K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            let mut views = Vec::new();
+            for (page, n) in [(0usize, 4usize), (4, 4)] {
+                let view = mem::MapViewOfFile3(section, process, hole.add(page * K).cast(), (page * K) as u64, n * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                assert!(!mem::VirtualAlloc(view.Value, n * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                crate::inplace::title_memory_view(view.Value as usize, n * K, section as usize, (page * K) as u64);
+                views.push(view);
+            }
+            let base = hole as u64;
+            let (start, len) = (base + K as u64 + 0x80, 6 * K as u64);
+            let placed = pages_place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x80);
+            {
+                let r = regions();
+                let i = r.holding(base, base + 8 * K as u64).expect("one region for the whole stretch");
+                assert!(r.open[i].array.as_ref().is_some_and(|a| a.section == section as usize && a.placed.len() == 1));
+            }
+            // The title writes through its own view: a copy from the heap sees it.
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = (i * 13 + 5) as u8;
+            }
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == std::slice::from_raw_parts(start as *const u8, len as usize), "a copy from the heap sees the title's writes, across both views");
+            rig.store(&placed.buffer, placed.bias + 4 * K as u64, &[0xc3; 512]).unwrap();
+            assert!(std::slice::from_raw_parts((start + 4 * K as u64) as *const u8, 512).iter().all(|&b| b == 0xc3), "the card's write shows in the title's view");
+            drop(rig);
+            // The title maps other pages there: its views are free to go, the region retires.
+            drop(placed);
+            forget(base as usize, 8 * K);
+            for view in views {
+                assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
+            }
+            crate::inplace::views_gone(base as usize, 8 * K);
+            // Our view goes once nothing holds the heap (the adapter may let
+            // go of it a moment after its last reference).
+            let unmapped = (0..500).any(|_| {
+                let n = regions().sweep(
+                    |heap| crate::host::references(heap) > 1,
+                    |buffer| crate::host::references(buffer) > 1,
+                    |view| mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) != 0,
+                );
+                if n == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                n > 0
+            });
+            assert!(unmapped, "our view of the retired region is unmapped");
+            assert!(regions().retired.is_empty());
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            mem::VirtualFree(hole.add(4 * K).cast(), 0, mem::MEM_RELEASE);
+            crate::inplace::title_memory_section_gone(section as usize);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical
@@ -382,9 +1374,9 @@ mod tests {
             rig.store(&placed.buffer, placed.bias + 3 * K as u64, &[0x5a; 256]).unwrap();
             assert!(std::slice::from_raw_parts((start + 3 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a), "the card's write shows in the title's view");
             // Another buffer in the same stretch: the same region.
-            let regions = REGIONS.lock().unwrap().len();
+            let before = regions().open.len();
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
+            assert_eq!(regions().open.len(), before, "one region for the stretch");
             assert_eq!(second.bias, 0);
             // The title's views may change under the heap.
             drop((placed, second));
