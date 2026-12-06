@@ -37,6 +37,10 @@
 //! Left out of larp's: the texture half (readback buffers the title's water reads directly, the readback items over
 //! textures the card writes, and the read Maps answered with a buffer: `copyback/buffers.rs` and the front end's
 //! water functions), and the diagnostics check of the read points.
+//!
+//! TODO (part B2): an object's card copy is found by address as every buffer's is (`crate::shadow::peek`); once the
+//! address map holds copies (`crate::shadow::hold`, build plan PR #155), hold it there from its creation to its
+//! release, as the pieces and the fed heap are.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;

@@ -928,6 +928,24 @@ fn trim(st: &mut State, t: &dyn Counters, at: usize, size: u64, kept: u16) {
     }
 }
 
+// ----- The stream pool's counter, fed by the layer (build plan part A3) -----
+
+/// The layer streams in `bytes` of mip levels in the title's place: added to the title's stream-pool counter, as the
+/// title's mip code added them when it was the title's (`g_mem_stream_pool_used`, under the title's lock; the peak
+/// kept). Once the title's mip streaming is replaced (the pager's full mode, with larp's mip replacement: not ported),
+/// the title's code no longer counts the levels, and its release (`xmem_stream_pool_release`) still takes each off.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fed_in(t: &dyn Counters, bytes: u64) {
+    t.set_used(t.used().wrapping_add(bytes));
+    t.peak();
+}
+
+/// The layer lets `bytes` of mip levels go in the title's place: taken off the title's counter ([`fed_in`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fed_out(t: &dyn Counters, bytes: u64) {
+    t.set_used(t.used().wrapping_sub(bytes));
+}
+
 /// Something the allocator was asked that does not match what it holds:
 /// said loudly (the first [`SAID`] of them), counted for the line.
 fn breach(what: std::fmt::Arguments) {
@@ -1042,6 +1060,9 @@ pub(crate) fn presented() {
     // while there is anything to say.)
     crate::copyback::presented();
     crate::texevents::presented();
+    crate::slotfree::presented();
+    #[cfg(windows)]
+    crate::cardmem::presented();
     if !open_now() || !(PRESENTS.fetch_add(1, Relaxed) + 1).is_multiple_of(LINE_PRESENTS) {
         return;
     }
@@ -1208,6 +1229,32 @@ mod tests {
         log.lock().unwrap().in_flight.push((BASE, 8));
         free(&mut st, &t, &mut m);
         assert!(log.lock().unwrap().remapped.is_empty(), "resting: still committed, nothing said");
+    }
+
+    /// The plan's row: the layer feeds the title's stream-pool counter for the levels it streams once the title's mip
+    /// code is replaced. A stream-in and its stream-out balance, and so does a stream-in the title's own release takes
+    /// off; negative control: with the feed removed, the title's release drifts the counter below what is held.
+    #[test]
+    fn the_stream_pool_counter_balances_with_the_feed_and_drifts_without_it() {
+        let t = Title::with_budget(64 * PAGE as u64);
+        let held = 5 * PAGE as u64;
+        t.set_used(held);
+        // The title's `xmem_stream_pool_release(bytes)`: the counter less the bytes.
+        let title_release = |t: &Title, bytes: u64| t.set_used(t.used().wrapping_sub(bytes));
+        fed_in(&t, 3 * PAGE as u64);
+        assert_eq!(t.used(), held + 3 * PAGE as u64);
+        assert_eq!(t.peak.get(), t.used(), "the peak kept");
+        fed_out(&t, 3 * PAGE as u64);
+        assert_eq!(t.used(), held, "a stream-in and its stream-out balance");
+        fed_in(&t, PAGE as u64);
+        title_release(&t, PAGE as u64);
+        assert_eq!(t.used(), held, "and so does one the title's own release gives back");
+        // The feed removed: the level streamed in is not counted, and the title's release still takes it off.
+        title_release(&t, PAGE as u64);
+        assert_eq!(t.used(), held - PAGE as u64, "it drifts below what is held");
+        let empty = Title::with_budget(PAGE as u64);
+        title_release(&empty, PAGE as u64);
+        assert_eq!(empty.used(), 0u64.wrapping_sub(PAGE as u64), "past zero it wraps, as the title's u64 would");
     }
 
     #[test]

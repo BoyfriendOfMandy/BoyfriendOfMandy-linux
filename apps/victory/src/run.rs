@@ -674,6 +674,24 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_hle::tables_front::install(image.base(), size) };
     }
+    // Textures and mip levels (VICTORY_TEXTURES, part A3; off without it, and with it only with the pager's group in
+    // place, which it needs): the part's built groups (streamed chunks, the view pool's frees, the band choice, the
+    // video planes), each whole or not at all. The pager's full mode, and the title's mip streaming replaced, are not
+    // ported: the pager's group stays in its own mode above, so the root sizes' and the finals' relations to it are as
+    // they were. The log says which groups went in.
+    #[cfg(windows)]
+    if execute && victory_loader::textures::wanted() {
+        if victory_hle::pager_front::placed() {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image stays mapped and nothing of it has run yet; the pager's group is in place.
+            unsafe { victory_hle::mips_front::install(image.base(), size) };
+        } else {
+            tracing::warn!(
+                "textures (VICTORY_TEXTURES): the pager's group, which the part needs, is not in place; no group of the \
+                 part is placed, textures as before"
+            );
+        }
+    }
     // The copy-backs (VICTORY_COPYBACK, part A4): their readback objects need no hook of their own (the finals
     // group's creation, lock and release tell them, placed above for them if need be); the texture half's hooks are
     // not ported, so its group is not placed. The log says which.

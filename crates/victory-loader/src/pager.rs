@@ -255,6 +255,62 @@ pub fn sites() -> [(&'static str, &'static Site); 13] {
     ]
 }
 
+// ----- The full mode (build plan part A3, `VICTORY_TEXTURES`) -----
+
+/// `xmem_readback_item_alloc_dest_q(item) -> size`: sizes a readback item and says where the processor reads its
+/// texture, deciding between a copy and a read in place by the pager's windows; replaced in the full mode (the arena is
+/// both windows, and the card's memory is apart from the processor's always). Six pushes.
+pub const READBACK_DEST: Site = Site {
+    at: 0x97_99E0,
+    len: 8,
+    hash: "76d1e71ce9e45dedfb57764dcc4c5b9456790bbe482252c548f46052dfdee99a",
+    rip_relative: &[],
+};
+
+/// The title functions the readback's destination calls, by offset in the image: the format substitution, the blocks
+/// of a dimension, the bits per element, the getter's make and set, whether a copy is wanted, `xmem_new16`, the size of
+/// a plain texture.
+pub const READBACK_CALLS: [usize; 8] =
+    [0x248_4B20, 0x515_1F10, 0x4D9_F3C0, 0x97_9BC0, 0x19_C380, 0x4F6_68F0, 0x4F9_7130, 0x97_9820];
+
+/// `g_mem_stream_category_budgets`: ten budgets of eight bytes, set with the pool's.
+pub const CATEGORIES: usize = 0x98D_26E0;
+
+/// The second site table: the full mode of the group, larp's whole `stream_pager` (the larp project's front end,
+/// `apps/larp/src/hooks.rs`, GPL-3.0). `xmem_pager_init` is replaced, not detoured: the arena is published as both of
+/// the pager's windows, and the title's pool of physical pages, its view and its copy queue are not made;
+/// `xmem_pager_span_encode` is replaced (no address has a span of pool pages); the readback's destination is replaced
+/// ([`READBACK_DEST`]); the rest is the group's own mode. The title's mip streaming maps pool pages into its windows,
+/// so the full mode goes with its replacement (larp's mip functions), which is not ported: it is not placed
+/// ([`full_wanted_from`]).
+pub fn full_sites() -> [(&'static str, &'static Site); 14] {
+    [
+        ("xmem_pager_init", &PAGER_INIT),
+        ("xmem_pager_alloc_resource_map", &ALLOC_MAP),
+        ("xmem_pager_free_resource_map", &FREE_MAP),
+        ("xmem_pager_span_encode", &SPAN_ENCODE),
+        ("xmem_readback_item_alloc_dest_q", &READBACK_DEST),
+        ("gbuf_create_resource", &CREATE),
+        ("tex_lock", &LOCK),
+        ("gctx_set_root_srv", &GRAPHICS_ROOT_VIEW),
+        ("cctx_set_root_srv", &COMPUTE_ROOT_VIEW),
+        ("xmem_bvh_title_geometry_from_drawable_q", &BVH_GEOMETRY),
+        ("gbuf_uav_alias_slot_create_q", &UAV_ALIAS),
+        ("gbuf_vertex_copy_fill_q", &FILLS[0]),
+        ("gbuf_vertex_copy_fill_from_editor_q", &FILLS[1]),
+        ("gbuf_vertex_copy_fill_b_q", &FILLS[2]),
+    ]
+}
+
+/// Whether the group goes in its full mode: the textures part on (with the group itself) and the title's mip streaming
+/// replaced by the layer's (`mips_replaced`), without which the title would map pool pages that are not there.
+pub fn full_wanted_from(textures: bool, group: bool, mips_replaced: bool) -> bool {
+    textures && group && mips_replaced
+}
+
+/// Whether the layer's replacement of the title's mip streaming is built: not yet (larp's mip functions).
+pub const MIPS_REPLACED: bool = false;
+
 /// Whether the group is to be placed, from the values of `VICTORY_PAGER`, `VICTORY_LARP` and `VICTORY_ARCH`
 /// (`victory_core::arch::part`: the part's own `1` or `0`, then `VICTORY_LARP=1`, then `VICTORY_ARCH=new`).
 /// Nothing else turns it on (`VICTORY_AB` cannot: the memory's layout is set from the first frame).
@@ -306,6 +362,74 @@ mod tests {
         for patch in &LOADS {
             assert_eq!(patch_well_formed(patch), Ok(()), "{patch:?}");
         }
+    }
+
+    /// The full mode's table: every site can be replaced as written (the init and the span too, which the group's own
+    /// mode detours), with a hash and no bytes; none meets another or a load; it holds the group's own sites at the
+    /// same places, and the readback's destination besides.
+    #[test]
+    fn the_full_modes_site_table_is_well_formed() {
+        for (name, site) in full_sites() {
+            assert_eq!(replaceable(site), Ok(()), "{name}");
+        }
+        let mut spans: Vec<(usize, usize)> = full_sites().iter().map(|(_, s)| (s.at, s.len)).collect();
+        spans.extend(LOADS.iter().map(|p| (p.at, p.len)));
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{:#x} meets {:#x}", pair[0].0, pair[1].0);
+        }
+        for (name, site) in sites() {
+            assert!(full_sites().iter().any(|(n, s)| *n == name && *s == site), "{name}");
+        }
+        assert_eq!(full_sites().iter().filter(|(_, s)| !sites().iter().any(|(_, o)| o == s)).count(), 1);
+        let mut calls = READBACK_CALLS.to_vec();
+        calls.sort_unstable();
+        calls.dedup();
+        assert_eq!(calls.len(), READBACK_CALLS.len());
+        assert!(full_sites().iter().all(|(_, s)| !READBACK_CALLS.contains(&s.at)), "no call is a site");
+    }
+
+    /// The full mode goes in whole or not at all: checked as a group before anything is written, it is refused if any
+    /// one site's bytes differ (an image of zeros, every site's hash the zeros' but one).
+    #[test]
+    fn the_full_mode_refuses_to_place_if_any_site_differs() {
+        use crate::detour::{Hook, check_all};
+        let size = full_sites().iter().map(|(_, s)| s.at + s.len).max().unwrap();
+        let image = vec![0u8; size];
+        let zeros: Vec<Site> = full_sites()
+            .iter()
+            .map(|(_, s)| {
+                let hash: &'static str = Box::leak(blake3::hash(&vec![0u8; s.len]).to_hex().to_string().into_boxed_str());
+                Site { hash, ..**s }
+            })
+            .collect();
+        let named = |sites: &[Site]| -> Vec<(&'static str, Site)> {
+            full_sites().iter().zip(sites).map(|((name, _), s)| (*name, *s)).collect()
+        };
+        let all = named(&zeros);
+        let group: Vec<(&str, Hook)> = all.iter().map(|(n, s)| (*n, Hook::Replace { site: s, handler: 1 })).collect();
+        // SAFETY: `size` bytes of ours.
+        assert!(unsafe { check_all(image.as_ptr() as usize, size, &group) }.is_ok(), "every site as expected");
+        for (i, (name, _)) in full_sites().iter().enumerate() {
+            let mut one = zeros.clone();
+            one[i].hash = full_sites()[i].1.hash;
+            let all = named(&one);
+            let group: Vec<(&str, Hook)> = all.iter().map(|(n, s)| (*n, Hook::Replace { site: s, handler: 1 })).collect();
+            // SAFETY: as above.
+            let refused = unsafe { check_all(image.as_ptr() as usize, size, &group) }.expect_err("one site differs");
+            assert_eq!(refused.name, *name, "named");
+        }
+    }
+
+    /// The full mode is wanted only with the textures part, the group itself, and the mip replacement, which is not
+    /// built: so it is not placed (negative control: the group's own mode is as before).
+    #[test]
+    fn the_full_mode_goes_in_only_with_the_mip_replacement() {
+        assert!(full_wanted_from(true, true, true));
+        assert!(!full_wanted_from(true, true, false), "the title's mip streaming would map pool pages not made");
+        assert!(!full_wanted_from(true, false, true), "the group off");
+        assert!(!full_wanted_from(false, true, true), "the part off");
+        assert!(!full_wanted_from(true, true, MIPS_REPLACED), "not built yet");
     }
 
     /// No two hooks write the same bytes: the group is checked as a whole

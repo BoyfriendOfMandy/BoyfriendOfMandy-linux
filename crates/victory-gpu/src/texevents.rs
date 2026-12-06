@@ -56,6 +56,13 @@ thread_local! {
     static ON_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// For the tests of the classes that follow the part (`crate::streamed`): [`on`] for this thread, whatever the
+/// switches say; `None`: as they say.
+#[cfg(test)]
+pub(crate) fn on_in_test(on: Option<bool>) {
+    ON_IN_TEST.set(on);
+}
+
 /// The class's tier for this run (`crate::tiers`: tier 1 with the part on, else the tracked path's 3).
 pub(crate) fn tier() -> u8 {
     crate::tiers::tier_from(crate::tiers::Class::Textures, on(), false)
