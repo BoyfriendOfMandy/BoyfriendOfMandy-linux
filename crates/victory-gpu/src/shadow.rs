@@ -29,6 +29,12 @@ mod fed;
 #[cfg(test)]
 pub(crate) use fed::fed_unbacked;
 pub(crate) use fed::{fed_copy, heap_title_buffer};
+// The build plan of 2026-12-06, parts B2, A6 and B4 (`VICTORY_ADDR_MAP`, `VICTORY_PERMANENT`): the copies the address
+// map answers for, and the permanent ones.
+mod held;
+#[cfg(test)]
+pub(crate) use held::Table;
+pub(crate) use held::{hold, permanent_buffer, permanent_key, permanent_on};
 
 struct Copied {
     /// Per page of title memory from the copy's start: the write-watch
@@ -4949,7 +4955,8 @@ impl Shadow {
         // nothing to bring up; only kept alive with the list, as the step
         // would have kept it.
         if self.gpu_only || crate::watch::gpu_only(address as usize, (address + len) as usize) {
-            if list.first_use(1 << 62 | Arc::as_ptr(self) as usize) {
+            // (Its key is marked for a permanent copy: `VICTORY_PERMANENT` passes it by, build plan part B4.)
+            if list.first_use(held::list_key(self)) {
                 list.keep(&self.buffer);
             }
             return;
@@ -7458,7 +7465,12 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    let gone = map.remove(&(start, resource));
+    // (Build plan part B2: a copy of it the address map names is named no more. Nothing without the map.)
+    if let Some(Entry { shadow: Some(copy), .. }) = &gone {
+        held::let_go(copy);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -7479,6 +7491,9 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
+    // (Build plan part B2: nor does the address map name anything there; a copy of another tier that it named is
+    // named again at its next answer from today's path. Nothing without the map.)
+    crate::addrmap::remove(at, end);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -7549,6 +7564,12 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // (Build plan parts B2 and A6, `VICTORY_ADDR_MAP`: the address map first, as in `lookup`.)
+    held::map_first(crate::addrmap::on(), || held::mapped(address, len), || peek_today(address, len))
+}
+
+/// [`peek`] by today's path, as it was before the address map.
+fn peek_today(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // (`VICTORY_PAGER`: as in `lookup`.)
     if let Some(shadow) = crate::pieces::answer(address) {
         return Some(shadow);
@@ -7563,14 +7584,28 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // (Build plan parts B2 and A6, `VICTORY_ADDR_MAP`: the address map answers first, by the tier of the range that
+    // holds the ask now: on tier 1 its copy, on tier 2 the title's memory in place, on tier 3 nothing, and today's
+    // path below answers. `loose` is reached only from there, so it is behind the map too. One load without the
+    // switch.)
+    held::map_first(crate::addrmap::on(), || held::mapped(address, len), || lookup_today(address, len, any))
+}
+
+/// [`lookup`] by today's path: as before the address map, but that a copy kept for the run is registered in it
+/// ([`hold`]; nothing unless the map is kept or permanent copies are marked).
+fn lookup_today(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // (`VICTORY_PAGER`: a piece's address is its buffer of pieces' copy, before anything else: `crate::pieces`.
     // One load without it.)
     if let Some(shadow) = crate::pieces::answer(address) {
+        // (A buffer of pieces is kept for the run.)
+        hold(&shadow, crate::tiers::Class::Streamed, true);
         return Some(shadow);
     }
     // heap feed: every range of the graphics heap's title buffer gets the
     // heap's one copy, made at the first ask (one load without the switch).
     if let Some(fed) = crate::heapfeed::lookup(address, len) {
+        // (Made once and kept for the run.)
+        hold(&fed, crate::tiers::Class::GraphicsHeap, true);
         return Some(fed);
     }
     let quick = quick_find();

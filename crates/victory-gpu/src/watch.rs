@@ -1183,8 +1183,9 @@ fn ask_ahead_in(journal: &RwLock<Journal>, ranges: &[(usize, usize)]) {
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs). Nor memory only
-        // the GPU uses ([`gpu_only`]): nothing to ask.
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gpu_only(r.0, r.1))
+        // the GPU uses ([`gpu_only`]), nor memory held off tier 3
+        // ([`tracked`]): nothing to ask.
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gpu_only(r.0, r.1) && tracked(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         // Nor memory whose owner tells its writes.
         .filter(|&(first, last)| !owned(first, last))
@@ -1715,6 +1716,20 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     owned(first, last).then(|| (next_asking(), j.of(first, last)))
 }
 
+/// Whether guards and the write watch are for `[start, end)` (the build plan
+/// of 2026-12-06, part B2): only for memory on today's tracked path, tier 3.
+/// A range the address map holds whole on tier 1 or 2 is neither guarded nor
+/// watched; one it does not hold, or that was demoted, is as before, and so is
+/// everything with the map off ([`crate::addrmap::tier_now`]).
+fn tracked(start: usize, end: usize) -> bool {
+    tracked_tier(crate::addrmap::tier_now(start as u64, end.saturating_sub(start) as u64))
+}
+
+/// Whether memory on `tier` is guarded and watched: tier 3 only.
+fn tracked_tier(tier: u8) -> bool {
+    tier >= 3
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -1725,6 +1740,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Only the GPU uses it: watched, and never written by the title. (No
     // guard is set, nor the kernel asked.)
     if gpu_only(start, end) {
+        return Some((next_asking(), Vec::new()));
+    }
+    // Held on tier 1 or 2 by the address map (the build plan's part B2): its
+    // bytes come where the title states it wrote them, or are read in place.
+    // Nothing to ask, as for memory only the GPU uses.
+    if !tracked(start, end) {
         return Some((next_asking(), Vec::new()));
     }
     // Guarding asks Windows about the pages and protects them: a lazy view
@@ -3799,7 +3820,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     let _doing = crate::view_census::doing(crate::view_census::Doing::Asking);
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gpu_only(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gpu_only(r.0, r.1) && tracked(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !owned(first, last) && (PROTECTED.any(first, last) || !scan_tracks(first, last)))
         .collect();
@@ -5736,6 +5757,27 @@ mod guard_trim_tests {
         }
     }
 
+    /// Build plan part B2, the negative control: a view on tier 3 (as every
+    /// view is with the address map off) is guarded when asked about, as
+    /// before; with the map on, the same view held on tier 1 is neither asked
+    /// about nor guarded.
+    #[test]
+    fn a_tier_3_view_is_still_guarded() {
+        use crate::tiers::Class;
+        let _memory = memory_alone();
+        let view = View::new(true);
+        let (at, end) = (view.at(), view.at() + SIZE);
+        if crate::addrmap::on() && crate::tiers::tier(Class::Streamed) == 1 {
+            let entry = crate::addrmap::Entry { end: end as u64, host: 0, offset: 0, class: Class::Streamed, tier: 1 };
+            crate::addrmap::insert(at as u64, entry);
+            assert_eq!(writes(at, end, true).map(|w| w.1), Some(Vec::new()), "tier 1: nothing asked");
+            assert!(view.held().iter().all(|b| !b.0), "tier 1: nothing guarded: {:?}", view.held());
+            crate::addrmap::remove(at as u64, end as u64);
+        }
+        assert!(writes(at, end, true).is_some(), "a view");
+        assert!(view.held().iter().all(|b| b.0), "tier 3: guarded: {:?}", view.held());
+    }
+
     #[test]
     fn a_write_the_guards_do_not_see_opens_as_before() {
         let _memory = memory_alone();
@@ -6238,6 +6280,58 @@ mod tests {
             )
             .is_none()
         );
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Build plan part B2: guards and the write watch are for ranges on
+    /// tier 3 only. A range the address map holds whole on tier 1 or 2 is
+    /// neither; one it does not hold, holds in part, or that was demoted is.
+    #[test]
+    fn guards_and_the_watch_are_for_tier_3_ranges_only() {
+        use crate::addrmap::{Entry, Pages, tier_with};
+        use crate::tiers::{Book, Class};
+        let map = Pages::new();
+        map.insert(0x10_0000, Entry { end: 0x20_0000, host: 1, offset: 0, class: Class::WriteCombined, tier: 1 });
+        map.insert(0x30_0000, Entry { end: 0x40_0000, host: 2, offset: 0, class: Class::PageArrays, tier: 2 });
+        let run = |c: Class| if c == Class::PageArrays { 2 } else { 1 };
+        let tier = |book: &Book, at: u64, len: u64| {
+            map.find(at, len).map_or(3, |(s, e)| tier_with(s, &e, |c, k| book.tier_of(c, run(c), k)))
+        };
+        let mut book = Book::default();
+        assert!(!tracked_tier(tier(&book, 0x10_0000, 0x1000)), "tier 1: neither guarded nor watched");
+        assert!(!tracked_tier(tier(&book, 0x30_8000, 0x1000)), "tier 2: neither");
+        assert!(tracked_tier(tier(&book, 0x50_0000, 0x1000)), "not held: tier 3, guarded and watched");
+        assert!(tracked_tier(tier(&book, 0x1f_f000, 0x2000)), "held in part: tier 3");
+        assert!(book.demote(Class::PageArrays, 2, 0x30_0000));
+        assert!(tracked_tier(tier(&book, 0x30_8000, 0x1000)), "demoted: guarded and watched again");
+    }
+
+    /// Build plan part B2, through [`writes`]: write-watched memory on
+    /// tier 3 (as all memory is with the address map off) has its writes
+    /// reported, as before; with the map on, the same memory held on tier 1
+    /// is not asked about, whatever the title wrote.
+    #[test]
+    fn a_tier_3_range_is_still_watched() {
+        use crate::tiers::Class;
+        let _memory = memory_alone();
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + 4 * PAGE);
+        let (none, _) = writes(start, end, false).expect("watched");
+        // SAFETY: committed pages of ours.
+        unsafe { ((p + 2 * PAGE + 8) as *mut u8).write(1) };
+        if crate::addrmap::on() && crate::tiers::tier(Class::Streamed) == 1 {
+            let entry = crate::addrmap::Entry { end: end as u64, host: 0, offset: 0, class: Class::Streamed, tier: 1 };
+            crate::addrmap::insert(start as u64, entry);
+            assert_eq!(writes(start, end, false).map(|w| w.1), Some(Vec::new()), "tier 1: nothing asked");
+            crate::addrmap::remove(start as u64, end as u64);
+        }
+        let (now, after) = writes(start, end, false).expect("watched");
+        let new: Vec<(usize, u64)> = after.into_iter().filter(|w| w.1 > none).collect();
+        assert_eq!(new, [(p / PAGE + 2, now)], "tier 3: the write is reported");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
