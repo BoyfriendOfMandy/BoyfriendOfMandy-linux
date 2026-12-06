@@ -5145,8 +5145,13 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        let data = resource(this).data();
+        // (`VICTORY_PAGER`: a buffer at a piece's address is mapped at its system copy, `crate::pieces`. One load
+        // without it.)
+        #[cfg(windows)]
+        let data = if crate::pieces::holds(data as u64) { crate::pieces::readable(data as u64) as *mut u8 } else { data };
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(data) };
     }
     S_OK
 }

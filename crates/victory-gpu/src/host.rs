@@ -12956,6 +12956,11 @@ fn copy_mapped_here(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     if len == 0 {
         return;
     }
+    // (`VICTORY_PAGER`: a piece's address is no memory to write: refused, counted. One load without it.)
+    if title_dst && crate::pieces::holds(dst as u64) {
+        crate::pieces::refused(dst as u64, len as u64);
+        return;
+    }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -13138,6 +13143,9 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // (`VICTORY_PAGER`: a piece's address is no memory; its bytes are its system copy's, `crate::pieces`. One load
+    // without it.)
+    let src = if crate::pieces::holds(src as u64) { crate::pieces::readable(src as u64) as *const u8 } else { src };
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.

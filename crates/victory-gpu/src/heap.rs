@@ -431,7 +431,12 @@ pub(crate) mod tests {
                 let layout = Layout::from_size_align(size, 16).unwrap();
                 // SAFETY: a layout of a non-zero size; each block released once, to its heap.
                 let different = unsafe { addresses(rounds, || heap.alloc(layout), |at| heap.dealloc(at, layout)) };
-                assert!(different <= rounds / 2, "{heap:?} {size}: {different} addresses for {rounds} blocks");
+                // A block of megabytes is the system's own reservation, placed wherever the address space is free
+                // at that moment: other tests reserving and releasing at the same time (the pager's arena tests)
+                // move some of them (34 of 64 seen on CI). A release that never reached its heap would give every
+                // block a new address; three quarters still tells the two apart.
+                let most = if size >= 1 << 20 { rounds * 3 / 4 } else { rounds / 2 };
+                assert!(different <= most, "{heap:?} {size}: {different} addresses for {rounds} blocks");
             }
         }
     }
