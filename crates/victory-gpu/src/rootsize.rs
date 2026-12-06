@@ -106,6 +106,7 @@ unsafe fn learn(compute: bool, context: usize, address: u64, size: u64) -> u64 {
         UNCONSUMED.fetch_add(1, Relaxed);
     }
     LEARNED.fetch_add(1, Relaxed);
+    report();
     out
 }
 
@@ -126,6 +127,7 @@ pub(crate) fn take(compute: bool, address: u64) -> u64 {
             None
         }
     });
+    report();
     match size {
         Some(size) => {
             SIZED.fetch_add(1, Relaxed);
@@ -147,7 +149,6 @@ pub(crate) fn cut(left: u64, size: u64) -> u64 {
     let len = left.min(size);
     SPARED.fetch_add(left - len, Relaxed);
     ASKED.fetch_add(len, Relaxed);
-    report();
     len
 }
 
