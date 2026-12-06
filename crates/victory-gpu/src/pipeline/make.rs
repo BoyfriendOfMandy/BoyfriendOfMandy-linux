@@ -59,6 +59,10 @@ pub(crate) struct Pending {
     /// The worker that was making it ended in the middle ([`worker_ended`]):
     /// it will never be made, and nothing waits for it.
     lost: AtomicBool,
+    /// A draw or dispatch with it was dropped once while it was being made:
+    /// the next one waits until it is made ([`dropped_once_waits`]), so a
+    /// one-time pass is lost at most once per pipeline, not every time.
+    dropped_once: AtomicBool,
 }
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
@@ -341,6 +345,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             lost: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: (Mutex::new(()), Condvar::new()),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -489,13 +494,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+        if p.dropped_once.load(Ordering::Relaxed) && dropped_once_waits() {
+            // Dropped once already: this one waits until it is made.
+            let began = Instant::now();
+            make_or_wait(p);
+            if began.elapsed() > Duration::from_secs(1) {
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    shaders = ?p.shaders,
+                    "a pipeline dropped once was waited for until made (VICTORY_PIPELINE_DROPPED_ONCE=0: dropped again)"
+                );
+            }
+        } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
             // Made here, or waited for while a worker makes it.
             let began = Instant::now();
             make_or_wait(p);
             compute_spent(frame, began.elapsed());
         } else {
             wait(p, crate::frame::current());
+        }
+        if p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
+            p.dropped_once.store(true, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
@@ -557,22 +576,50 @@ static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::Z
 /// `+0x23cf683`, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    if spent.0 != frame {
+    compute_room_at(&mut spent, frame, compute_waits_most())
+}
+
+/// [`compute_room`] on `spent`. A thread with an older frame than the
+/// count's gets no room and leaves the count alone: recording threads sample
+/// neighbouring frames, and each reset the other's count, so the 3 s cap never
+/// held (one prologue frame waited 117 s, 2026-12-05). As
+/// [`reserve_frame_wait`] for the draws' budget.
+fn compute_room_at(spent: &mut (u64, Duration), frame: u64, most: Duration) -> bool {
+    if spent.0 == u64::MAX || frame > spent.0 {
         *spent = (frame, Duration::ZERO);
+    } else if frame < spent.0 {
+        return false;
     }
-    spent.1 < compute_waits_most()
+    spent.1 < most
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
 fn compute_spent(frame: u64, took: Duration) {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    if spent.0 != frame {
-        *spent = (frame, Duration::ZERO);
-    }
-    spent.1 += took;
-    if spent.1 >= compute_waits_most() && spent.1 - took < compute_waits_most() {
+    if compute_spent_at(&mut spent, frame, took, compute_waits_most()) {
         tracing::info!(frame, waited_ms = spent.1.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
     }
+}
+
+/// [`compute_spent`] on `spent`; whether this wait used up the frame's room.
+/// A wait of an older frame is not counted against a newer one.
+fn compute_spent_at(spent: &mut (u64, Duration), frame: u64, took: Duration, most: Duration) -> bool {
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    } else if frame < spent.0 {
+        return false;
+    }
+    spent.1 += took;
+    spent.1 >= most && spent.1 - took < most
+}
+
+/// Whether a draw or dispatch whose pipeline was dropped once waits for it
+/// until it is made ([`Pending::dropped_once`]). From larp's #335
+/// (gamingwithhomie/larp c048b3a). On by default;
+/// `VICTORY_PIPELINE_DROPPED_ONCE=0`: dropped as often as the budget runs out.
+fn dropped_once_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_DROPPED_ONCE").is_none_or(|v| v != "0"))
 }
 
 fn compute_waits() -> bool {
@@ -605,6 +652,9 @@ fn make_or_wait(p: &Arc<Pending>) {
         return;
     }
     start(p, REQUESTED);
+    // Waited for until made: before the others asked for, not behind every
+    // pipeline queued ahead of it (as [`wait`] does).
+    promote(p);
     let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
@@ -1507,6 +1557,26 @@ mod tests {
             assert_eq!((delayed, same_frame), (Duration::ZERO, Duration::ZERO));
             assert_eq!(reserve(&mut spent, 43), budget);
         }
+    }
+
+    /// Neighbouring frames from different threads cannot reopen a frame's
+    /// compute wait room (the 117 s prologue frame of 2026-12-05).
+    #[test]
+    fn older_frames_cannot_reopen_compute_wait_room() {
+        let most = Duration::from_millis(3000);
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert!(compute_room_at(&mut spent, 42, most));
+        assert!(!compute_spent_at(&mut spent, 42, Duration::from_millis(2000), most));
+        assert!(compute_spent_at(&mut spent, 42, Duration::from_millis(1500), most));
+        assert!(!compute_room_at(&mut spent, 42, most));
+        // An older frame gets no room and does not reset the newer count.
+        assert!(!compute_room_at(&mut spent, 41, most));
+        assert!(!compute_spent_at(&mut spent, 41, Duration::from_millis(9000), most));
+        assert_eq!(spent, (42, Duration::from_millis(3500)));
+        assert!(!compute_room_at(&mut spent, 42, most));
+        // A newer frame starts its own.
+        assert!(compute_room_at(&mut spent, 43, most));
+        assert_eq!(spent, (43, Duration::ZERO));
     }
 
     #[test]
