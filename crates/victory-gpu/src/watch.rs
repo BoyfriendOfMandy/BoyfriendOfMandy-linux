@@ -1053,7 +1053,8 @@ pub(crate) struct Peeked {
 /// the pages an asking numbered after `since` found written. `None` for a
 /// range a submission's asking does not ask the kernel about
 /// ([`ask_ahead`]: view memory known by its bits, memory only the GPU uses,
-/// memory whose owner tells its writes; and view memory the host's scan
+/// memory held off tier 3 ([`tracked`]), memory whose owner tells its
+/// writes; and view memory the host's scan
 /// answers for, [`scanned`]), or that the kernel refuses. With them, the
 /// number of the latest asking.
 ///
@@ -1065,7 +1066,7 @@ pub(crate) fn peek(ranges: &[(usize, usize)], since: Option<u64>) -> (u64, Vec<O
     let pieces: Vec<Option<(usize, usize)>> = ranges
         .iter()
         .map(|&(start, end)| {
-            (start < end && !published(start, end) && !gpu_only(start, end))
+            (start < end && !published(start, end) && !gpu_only(start, end) && tracked(start, end))
                 .then(|| (start / PAGE, end.div_ceil(PAGE)))
                 .filter(|&(first, last)| !owned(first, last) && !scan_tracks(first, last))
         })
@@ -1538,7 +1539,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // answers are in the journal.
     let alone: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|&&(start, end)| start < end && !published(start, end) && !gpu_only(start, end))
+        .filter(|&&(start, end)| start < end && !published(start, end) && !gpu_only(start, end) && tracked(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !ahead.iter().any(|&(a, b)| a <= first && last <= b))
         .collect();
