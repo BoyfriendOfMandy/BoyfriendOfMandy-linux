@@ -29,7 +29,9 @@ TITLE="$(realpath -m -- "$1")"
 RUN_LOG="$(realpath -m -- "$2")"
 [ -d "$TITLE" ] || re_fail "no folder $1"
 [ -f "$RUN_LOG" ] || re_fail "no file $2"
-grep -q 'card time by command' "$RUN_LOG" || re_fail "$2 has no card time by command: the play log of a run with VICTORY_GPU_TIMING=1 (playtest.sh's gputiming row) is wanted"
+# (The play log's own line, the one census_join.py reads: "the card's time by command (timing run), all N kinds
+# together: ... ms a frame". The report's "card time by command" is frames.py's wording, not the log's.)
+grep -q 'kinds together: [0-9.]* ms a frame' "$RUN_LOG" || re_fail "$2 has no card time by command: the play log of a run with VICTORY_GPU_TIMING=1 (playtest.sh's gputiming row) is wanted"
 
 OUT_DIR="$VL_RE/census"
 re_outside_checkout "$OUT_DIR"

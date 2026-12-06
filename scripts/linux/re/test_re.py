@@ -374,8 +374,8 @@ class CensusSh(unittest.TestCase):
         os.chmod(os.path.join(fake, "victory.sh"), 0o755)
         os.makedirs(os.path.join(d, "title"))
         log = write(d, "run.log",
-                    "2026-12-06T00:00:00Z INFO victory_gpu::host: card time by command (the last): 1 kinds together: "
-                    "2.0 ms a frame; by first word: dispatch 2.0 ms in 1\n"
+                    "2026-12-06T00:00:00Z INFO victory_gpu::copystat:   the card's time by command (timing run), all 1 "
+                    "kinds together: 2.0 ms a frame; by first word: dispatch 2.0 ms in 1\n"
                     "  2.00 ms in 1.0 a frame (longest 2.00): dispatch [compute 1111111111111111]\n")
         vl = os.path.join(d, "vl")
         done = run(["bash", os.path.join(tree, "scripts", "linux", "re", "census.sh"), os.path.join(d, "title"), log],
