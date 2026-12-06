@@ -83,6 +83,11 @@
 //! and a drain does the copies: ahead of each submission, on a worker of
 //! ours in between, and before the card's own ranges change ([`notes`]).
 //! A full ring copies in place, as before. Read once, as the feed is.
+//!
+//! **What lists touch** (part A2, `VICTORY_COPY_SEND`, `crate::host`'s
+//! `upq`): what each list reads or writes of the fed copy, by 64 KiB block
+//! ([`touched`]), so that a send goes straight into the card buffer on the
+//! copy queue only where no submission still in the air touches it.
 
 mod notes;
 
@@ -622,6 +627,38 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     }
 }
 
+/// Bytes per block in which what lists touch of the fed copy is noted
+/// (part A2, [`touched`]).
+const BLOCK: u64 = 1 << 16;
+/// A touch of more blocks at once is a touch of the whole copy (a view over
+/// a pool).
+const WIDE_BLOCKS: u64 = 256;
+/// The block that stands for the whole copy.
+const WHOLE: u32 = u32::MAX;
+
+/// The blocks of a copy that starts at `start` holding `[from, to)` (inside
+/// it, not empty): [`WHOLE`] for more than [`WIDE_BLOCKS`] of them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn blocks_of(from: u64, to: u64, start: u64) -> Vec<u32> {
+    let (first, last) = ((from - start) / BLOCK, (to - 1 - start) / BLOCK);
+    if last - first >= WIDE_BLOCKS { vec![WHOLE] } else { (first..=last).map(|b| b as u32).collect() }
+}
+
+/// `blocks` of the copy of title memory `[start, end)` as title ranges,
+/// sorted and apart (cut at its end); [`WHOLE`] is all of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn blocks_to_ranges(blocks: impl Iterator<Item = u32>, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for block in blocks {
+        if block == WHOLE {
+            return vec![(start, end)];
+        }
+        let from = start + block as usize * BLOCK as usize;
+        ranges.push((from, (from + BLOCK as usize).min(end)));
+    }
+    joined(&ranges)
+}
+
 #[cfg(windows)]
 pub(crate) use card::*;
 
@@ -871,6 +908,71 @@ mod card {
         drain(Drained::Submission);
     }
 
+    // -----------------------------------------------------------------------------------------------------------
+    // What lists touch (part A2).
+
+    /// A list's key for [`crate::host::HostList::first_use`]: it touched
+    /// this block (below), or the whole copy ([`WHOLE`]).
+    const TOUCH_KEY: usize = 1 << 60;
+
+    /// The blocks of the fed copy each list touched since its reset, by the
+    /// list's address ([`WHOLE`]: all of it).
+    static TOUCHED: Mutex<Option<std::collections::HashMap<usize, Vec<u32>>>> = Mutex::new(None);
+
+    fn list_key(list: &crate::host::HostList) -> usize {
+        std::ptr::from_ref(list) as usize
+    }
+
+    /// `list` reads or writes `[address, address + len)` of the fed copy:
+    /// noted by block while the copy sends' rule needs it
+    /// (`crate::host::copy_sends_tracked`). A block is noted once per list.
+    fn touch(list: &crate::host::HostList, address: u64, len: u64) {
+        if !crate::host::copy_sends_tracked() {
+            return;
+        }
+        let (start, end) = (RANGE[0].load(Acquire), RANGE[1].load(Acquire));
+        let (from, to) = (address.max(start), address.saturating_add(len.max(1)).min(end));
+        if end == 0 || from >= to {
+            return;
+        }
+        let new: Vec<u32> =
+            blocks_of(from, to, start).into_iter().filter(|&b| list.first_use(TOUCH_KEY | b as usize)).collect();
+        if !new.is_empty() {
+            let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+            touched.get_or_insert_with(Default::default).entry(list_key(list)).or_default().extend(new);
+        }
+    }
+
+    /// What the lists `runs` touched of the fed copy since their reset
+    /// ([`touch`]): title ranges, by whole blocks, sorted and apart.
+    pub(crate) fn touched(runs: &[&crate::host::HostList]) -> Vec<(usize, usize)> {
+        let (start, end) = (RANGE[0].load(Acquire) as usize, RANGE[1].load(Acquire) as usize);
+        if end == 0 {
+            return Vec::new();
+        }
+        let touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(touched) = touched.as_ref() else { return Vec::new() };
+        let blocks = runs.iter().filter_map(|list| touched.get(&list_key(list))).flatten();
+        blocks_to_ranges(blocks.copied(), start, end)
+    }
+
+    /// The fed copy's key in the copy sends' rule (its address), once made.
+    pub(crate) fn copy_key() -> Option<usize> {
+        FED.get().map(|fed| Arc::as_ptr(fed) as usize)
+    }
+
+    /// `list` is reset: what it touched goes (and, with the check, what it
+    /// asked for).
+    pub(crate) fn list_reset(list: &crate::host::HostList) {
+        if crate::host::copy_sends_tracked()
+            && let Some(touched) = TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            touched.remove(&list_key(list));
+        }
+        #[cfg(feature = "diagnostics")]
+        super::check::list_reset(list);
+    }
+
     /// The fed heap's copy once made, with no lock: made once and kept for
     /// the run.
     static FED: OnceLock<Arc<Shadow>> = OnceLock::new();
@@ -958,23 +1060,24 @@ mod card {
         FED.get()
     }
 
-    /// A shader write of `bytes` declared on the fed copy, left on the card
-    /// (`Shadow::gpu_writes`).
-    pub(crate) fn writes_left(bytes: u64) {
+    /// A shader write of `bytes` at `address` declared on the fed copy by
+    /// `list`, left on the card (`Shadow::gpu_writes`); noted as touched
+    /// ([`touch`]).
+    pub(crate) fn writes_left(list: &crate::host::HostList, address: u64, bytes: u64) {
         COUNTS.add(WRITES_LEFT, 1);
         COUNTS.add(WRITES_LEFT_BYTES, bytes);
+        touch(list, address, bytes);
     }
 
     /// `list` asked for `[address, address + len)` of the fed copy to be up
     /// to date (`Shadow::refresh`): nothing to copy, what went up at the
     /// statements is there. With the check, the range is noted for the
-    /// list's submission.
+    /// list's submission; for the copy sends' rule, as touched ([`touch`]).
     pub(crate) fn refreshed(list: &crate::host::HostList, address: u64, len: u64) {
         COUNTS.add(REFRESHES, 1);
         #[cfg(feature = "diagnostics")]
         super::check::read(list, address, len);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (list, address, len);
+        touch(list, address, len);
     }
 
     /// Whether a constant view of `size` bytes at `offset` of a copy whose
@@ -989,8 +1092,13 @@ mod card {
     /// the card buffer and its address there if it lies in the fed heap and
     /// can be bound where it is ([`in_place_at`]); unless
     /// `VICTORY_HEAP_FEED_FILLS=1`, and then only for the card's own ranges.
-    /// `None`: filled from title memory as before (counted).
-    pub(crate) fn constants_in_place(address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
+    /// `None`: filled from title memory as before (counted). One bound so is
+    /// read by `list` ([`touch`]).
+    pub(crate) fn constants_in_place(
+        list: &crate::host::HostList,
+        address: u64,
+        size: u32,
+    ) -> Option<(ID3D12Resource, u64)> {
         let fed = copy_holding(address, u64::from(size))?;
         let own = touches(
             &CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()),
@@ -1000,6 +1108,7 @@ mod card {
         let gpu = fed.gpu(address);
         if (own || !fills()) && in_place_at(gpu, fed.offset(address), size, fed.width()) {
             COUNTS.add(IN_PLACE, 1);
+            touch(list, address, u64::from(size));
             return Some((fed.buffer.clone(), gpu));
         }
         COUNTS.add(FILLED, 1);
@@ -1230,7 +1339,7 @@ mod check {
     }
 
     /// `list` is reset: what it asked for goes.
-    pub(crate) fn list_reset(list: &crate::host::HostList) {
+    pub(super) fn list_reset(list: &crate::host::HostList) {
         if noting()
             && let Some(reads) = READS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
@@ -1343,7 +1452,7 @@ mod check {
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use check::{list_reset, submitted};
+pub(crate) use check::submitted;
 
 #[cfg(test)]
 mod tests {
@@ -1516,6 +1625,21 @@ mod tests {
         assert_eq!((noted.get(), placed.get()), (1, 1), "on: noted");
         statement(true, note(false), place);
         assert_eq!((noted.get(), placed.get()), (2, 2), "on, the ring full: in place");
+    }
+
+    #[test]
+    fn what_a_list_touches_is_kept_by_block() {
+        let start = 0x10_0000u64;
+        assert_eq!(blocks_of(start, start + 1, start), [0]);
+        assert_eq!(blocks_of(start + BLOCK - 1, start + 2 * BLOCK + 1, start), [0, 1, 2]);
+        let pool = start + (WIDE_BLOCKS + 1) * BLOCK;
+        assert_eq!(blocks_of(start, pool, start), [WHOLE], "a view over a pool: all of it");
+        let start = start as usize;
+        let end = start + 0x5_8000;
+        let ranges = blocks_to_ranges([2, 0, 1, 5].into_iter(), start, end);
+        assert_eq!(ranges, [(start, start + 0x3_0000), (start + 0x5_0000, end)]);
+        assert_eq!(blocks_to_ranges([3, WHOLE].into_iter(), start, end), [(start, end)]);
+        assert!(blocks_to_ranges(std::iter::empty(), start, end).is_empty());
     }
 
     #[test]

@@ -18,6 +18,11 @@
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
+//!
+//! With copy sends (`VICTORY_COPY_SEND`, build plan part A2, `super::upq`)
+//! some runs of bytes a title event made final go from that memory straight
+//! into their card buffers on the copy queue ([`Own::straight`]), in the
+//! same numbered send; [`Own::record`] leaves them out.
 
 use super::*;
 use crate::shadow::Shadow;
@@ -263,6 +268,9 @@ pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
     used: u64,
+    /// Per copy, which of its runs went straight into its card buffer on the
+    /// copy queue ([`Own::straight`]); empty: none did.
+    straight: std::cell::RefCell<Vec<Vec<bool>>>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -475,7 +483,7 @@ fn prepare<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(usize, usi
     let memory = memory(host, at)?;
     let sources = dirty.iter().map(|(shadow, ranges)| (shadow.card_data() as usize, ranges.as_slice()));
     let fill = Fill::new(sources, &copies, memory.data, total_run_bytes, total_pair_words);
-    Some((Own { memory, copies, used: at }, fill))
+    Some((Own { memory, copies, used: at, straight: Default::default() }, fill))
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
@@ -525,6 +533,77 @@ impl Own {
         (&self.memory.buffer, self.used)
     }
 
+    /// Copy sends (part A2): the runs `go` lets go straight into their
+    /// copies' card buffers on the copy queue (`go` is asked with the copy
+    /// and the run's offsets in it), as copies for `upq::send`;
+    /// [`Own::record`] leaves them out. Pairs never go so: a copy queue runs
+    /// no shader. `dirty` is what the memory was taken for ([`take`]).
+    pub(super) fn straight(
+        &self,
+        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        go: impl Fn(&Shadow, usize, usize) -> bool,
+    ) -> Vec<upq::Straight> {
+        let mut out = Vec::new();
+        let marks = dirty
+            .iter()
+            .zip(&self.copies)
+            .map(|((shadow, _), copy)| {
+                copy.runs
+                    .iter()
+                    .map(|&(a, from, n)| {
+                        let straight = go(shadow, a, a + n);
+                        if straight {
+                            out.push(upq::Straight { to: shadow.buffer.clone(), at: a as u64, from, len: n as u64 });
+                        }
+                        straight
+                    })
+                    .collect()
+            })
+            .collect();
+        *self.straight.borrow_mut() = marks;
+        out
+    }
+
+    /// Whether run `run` of copy `copy` went straight in ([`Own::straight`]).
+    fn went_straight(&self, copy: usize, run: usize) -> bool {
+        self.straight.borrow().get(copy).and_then(|c| c.get(run)).copied().unwrap_or(false)
+    }
+
+    /// Whether anything is left for the direct queue: a run that did not go
+    /// straight in, or pairs.
+    pub(super) fn staged_left(&self) -> bool {
+        let left = |(i, c): (usize, &Copy)| c.pairs.1 > 0 || (0..c.runs.len()).any(|j| !self.went_straight(i, j));
+        self.copies.iter().enumerate().any(left)
+    }
+
+    /// The copy queue did not take the runs that were to go straight in:
+    /// they are recorded with the rest.
+    pub(super) fn unstraight(&self) {
+        self.straight.borrow_mut().clear();
+    }
+
+    /// What the sends write at the submission's place on the direct queue,
+    /// all but what went straight in ([`Own::straight`]): as (the copy's
+    /// address, title from, title to), for the copy sends' rule.
+    pub(super) fn staged(&self, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for (i, (shadow, ranges)) in dirty.iter().enumerate() {
+            let (key, start) = (std::sync::Arc::as_ptr(shadow) as usize, shadow.span().0 as usize);
+            // (The runs are the ranges that are no pairs, in order: [`place`].)
+            let mut run = 0;
+            for &(a, b) in ranges {
+                if !short(a, b - a) {
+                    run += 1;
+                    if self.went_straight(i, run - 1) {
+                        continue;
+                    }
+                }
+                out.push((key, start + a, start + b));
+            }
+        }
+        out
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -544,12 +623,18 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(&self.copies).enumerate() {
+            // (Those that went straight in are on the card already.)
+            let mut runs = 0;
+            for (j, &(a, from, n)) in copy.runs.iter().enumerate() {
+                if self.went_straight(i, j) {
+                    continue;
+                }
+                runs += 1;
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
+            let mut state = (looked(shadow) || runs > 0).then_some(dest);
             if copy.pairs.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
@@ -559,7 +644,7 @@ impl Own {
             let hashed = shadow.card_has_before();
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (runs > 0 || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
