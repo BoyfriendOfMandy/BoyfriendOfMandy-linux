@@ -29,6 +29,13 @@ mod round16;
 /// a child module so it shares the emitter's state.
 mod paired;
 pub(super) use paired::{accesses_lds, supports_paired_lds};
+/// Which programs the paired form is tried for (`VICTORY_PAIRED_FOR`: hashes, `all` and its classifier), a
+/// child module so its classifier asks what the lowering asks of a program.
+mod paired_switch;
+pub use paired_switch::{Paired, paired_for};
+pub(super) use paired_switch::{PairedClass, paired_class, paired_named};
+#[cfg(test)]
+pub(super) use paired_switch::{NAMED_BEFORE, PairedFor, TEST_PAIRED_FOR, names_program, parse_paired_for};
 #[cfg(test)]
 mod dxil_tests;
 /// Float compares and NaN tests by the bits ([`nan_exact`]), a child module so it shares the
@@ -141,7 +148,7 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_counted(parts, counted_in_threads(parts.native))
 }
 
 /// `VICTORY_NAN_SCRUB=1` (off by default; the launcher sets it): see `Lower::scrub_nan`. Ported
@@ -203,13 +210,13 @@ const HALF_MAX: u32 = 0x477F_E000;
 /// block keeps threads together, lanes past the count leave at entry;
 /// otherwise they stay (`partial_active`) with memory, LDS, ballot, and
 /// wave-op effects masked out.
-fn counted_in_threads(parts: &Parts) -> bool {
-    let crate::native::StageIo::Cs(cs) = &parts.native.io else {
+fn counted_in_threads(native: &NativeProgram) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else {
         return false;
     };
     cs.threads[0] > 1
         && cs.threads[1..] == [1, 1]
-        && crate::spill::is_spilled(parts.native)
+        && crate::spill::is_spilled(native)
 }
 
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
@@ -1013,89 +1020,6 @@ pub(super) fn wide_fallback_skipped() -> bool {
     })
 }
 
-/// Whether the program being translated ([`with_program`]) is one of
-/// `VICTORY_PAIRED_FOR=<hash prefix>,...`: a console wave64 compute program on a host of 32-lane
-/// waves named there is tried in the paired form ([`with_paired_lanes`], `emit::paired`) before
-/// any other form. Unset or empty: none, and every translation is as before. A name is the start
-/// of the 16 hex digits run logs give a shader by (`hash=`), from 8 digits on; anything else is
-/// left out with a warning (a stray `1` would otherwise name a sixteenth of the title's
-/// programs).
-pub(super) fn paired_named() -> bool {
-    #[cfg(test)]
-    if let Some(list) = TEST_PAIRED_FOR.get() {
-        return PROGRAM.with(|p| names_program(list, &p.borrow()));
-    }
-    let list = paired_list();
-    !list.is_empty() && PROGRAM.with(|p| names_program(list, &p.borrow()))
-}
-
-/// `VICTORY_PAIRED_FOR`'s names ([`parse_paired_for`]), read once.
-fn paired_list() -> &'static [String] {
-    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        // (`victory_core::arch::level`: its own value, else `all` under `VICTORY_ARCH=new`.)
-        let (value, all) = before_all(victory_core::arch::level("VICTORY_PAIRED_FOR"));
-        if all {
-            eprintln!(
-                "VICTORY_PAIRED_FOR=all: the paired form for every program that reaches the wave-wide or exchange forms \
-                 is not built yet; no program is named"
-            );
-        }
-        let (names, left_out) = parse_paired_for(value.as_deref());
-        for name in left_out {
-            eprintln!("VICTORY_PAIRED_FOR: {name:?} is no shader hash (8 to 16 hex digits): left out");
-        }
-        names
-    })
-}
-
-/// Whether `VICTORY_PAIRED_FOR` names the program `program` gives the name of (the 16 hex
-/// digits run logs give a shader by, asked for only while the switch names any): the shader
-/// cache keys the translation of such a program apart, and only of such a program, so that a
-/// change to the list translates again the programs it names or named, not every program.
-/// (ProjectLeonida/mandy 804280d80, `forms_for` and `key_for` in its shader cache.)
-pub fn paired_for(program: impl FnOnce() -> String) -> bool {
-    let list = paired_list();
-    !list.is_empty() && names_program(list, &program())
-}
-
-/// `VICTORY_PAIRED_FOR`'s value as the parser takes it until `all` is built (build plan D4): `all`, which
-/// `VICTORY_ARCH=new` asks for, names nothing yet (the value and whether it was `all`). Pure, for testing.
-pub(super) fn before_all(value: Option<String>) -> (Option<String>, bool) {
-    match value {
-        Some(v) if v.trim() == "all" => (None, true),
-        other => (other, false),
-    }
-}
-
-/// `VICTORY_PAIRED_FOR`'s value: the hash prefixes it names (lower case), and what it holds that
-/// is none. Pure, for testing.
-pub(super) fn parse_paired_for(value: Option<&str>) -> (Vec<String>, Vec<String>) {
-    let mut names = Vec::new();
-    let mut left_out = Vec::new();
-    for h in value.unwrap_or("").split([',', '+']).map(str::trim).filter(|h| !h.is_empty()) {
-        if (8..=16).contains(&h.len()) && h.bytes().all(|c| c.is_ascii_hexdigit()) {
-            names.push(h.to_ascii_lowercase());
-        } else {
-            left_out.push(h.to_owned());
-        }
-    }
-    (names, left_out)
-}
-
-/// Whether one of `list` (hash prefixes) is the start of `program` (a container's 16 hex
-/// digits; empty when no program is named on this thread).
-pub(super) fn names_program<S: AsRef<str>>(list: &[S], program: &str) -> bool {
-    !program.is_empty() && list.iter().any(|h| program.starts_with(h.as_ref()))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's `VICTORY_PAIRED_FOR` ([`paired_named`]), for its thread only.
-    pub(super) static TEST_PAIRED_FOR: std::cell::Cell<Option<&'static [&'static str]>> =
-        const { std::cell::Cell::new(None) };
-}
-
 fn lds_bounds_exempt() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT") {
@@ -1755,6 +1679,21 @@ fn log_wave64_why(
     eprintln!("WAVE64-WHY group={group} lds={has_lds} [{}]", why.join(", "));
 }
 
+/// Whether a console wave64 program's cross-lane code crosses the 32-lane halves of its wave
+/// (`v_mbcnt`, lane reads and writes, `ds_permute`, masks read as numbers or lane-constant
+/// masks, branches the wave takes together): on 32-lane host waves the two then exchange
+/// ([`Lower::new`]). The paired form's classifier asks the same ([`paired_class`]).
+fn crosses_halves(p: &Program, st: &Structured) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        n.starts_with("v_mbcnt")
+            || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+            || n.starts_with("ds_permute")
+            || reads_mask_as_data(st, i)
+    }) || lane_constant_masks(st)
+        || !st.wide.is_empty()
+}
+
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
 /// own bit by its console lane.
 fn lane_constant_masks(st: &Structured) -> bool {
@@ -2294,6 +2233,11 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The wave size the last lowering of a compute program outside the paired form asked for
+    /// (none: the host's), and whether its two host waves exchange ([`Lower::new`]): what the
+    /// paired form's classifier is checked against ([`paired_class`]).
+    pub(super) static TEST_FIRST_FORM: std::cell::Cell<Option<(Option<u32>, bool)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether `native` was made from loose pieces ([`Lower::made_from_pieces`]),
@@ -2699,14 +2643,7 @@ impl<'a> Lower<'a> {
             // lane-constant masks), nor when LDS may be shared within the console wave without
             // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
-                    let n = i.name();
-                    n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                let crosses = crosses_halves(p, x.st);
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -2804,6 +2741,8 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            #[cfg(test)]
+            TEST_FIRST_FORM.set(Some((s.wave_size, exchange.is_some())));
         }
         // Room for one dword pair per console wave per meet, behind the program's LDS.
         // A site that does not fit is refused rather than declared past the host's 32 KiB.

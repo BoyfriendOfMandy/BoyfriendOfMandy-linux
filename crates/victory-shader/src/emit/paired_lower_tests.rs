@@ -824,7 +824,7 @@ pub(super) fn waves_meeting(after_join: bool, lds: bool) -> NativeProgram {
 }
 
 /// Every fixture above, by name.
-fn fixtures() -> Vec<(&'static str, NativeProgram)> {
+pub(super) fn fixtures() -> Vec<(&'static str, NativeProgram)> {
     let mut all = vec![
         ("shared LDS in a lane loop", super::lds_loop_tests::tile(true)),
         ("the tile without LDS", super::lds_loop_tests::tile(false)),
@@ -869,22 +869,16 @@ fn fixtures() -> Vec<(&'static str, NativeProgram)> {
 
 #[test]
 fn the_switch_names_programs_by_their_hash() {
-    let (names, left_out) = lower::parse_paired_for(Some(" 71883E40620A567A, 34992f2b+7168dd78 ,,"));
-    assert_eq!(names, ["71883e40620a567a", "34992f2b", "7168dd78"]);
-    assert!(left_out.is_empty());
+    let read = lower::parse_paired_for(Some(" 71883E40620A567A, 34992f2b+7168dd78 ,,"));
+    assert_eq!(read.names, ["71883e40620a567a", "34992f2b", "7168dd78"]);
+    assert!(read.junk.is_empty() && read.except.is_empty() && !read.all);
     // (a short or odd name would take programs no one meant)
-    let (names, left_out) = lower::parse_paired_for(Some("1,7188,71883e40620a567a00,not-a-hash,71883e40"));
-    assert_eq!(names, ["71883e40"]);
-    assert_eq!(left_out, ["1", "7188", "71883e40620a567a00", "not-a-hash"]);
-    assert_eq!(lower::parse_paired_for(None), (Vec::new(), Vec::new()));
-    assert_eq!(lower::parse_paired_for(Some("")), (Vec::new(), Vec::new()));
-    // Until `all` is built (build plan D4), the value `VICTORY_ARCH=new` asks for names nothing, and says so; a
-    // list of hashes is read as before.
-    use victory_core::arch::{Arch, level_from};
-    let read = |v: Option<&str>, arch| lower::before_all(level_from(v.map(std::ffi::OsStr::new), arch, "VICTORY_PAIRED_FOR"));
-    assert_eq!(read(None, Arch::Old), (None, false));
-    assert_eq!(read(None, Arch::New), (None, true));
-    assert_eq!(read(Some("71883e40"), Arch::New), (Some("71883e40".to_owned()), false), "its own value wins");
+    let read = lower::parse_paired_for(Some("1,7188,71883e40620a567a00,not-a-hash,71883e40"));
+    assert_eq!(read.names, ["71883e40"]);
+    assert_eq!(read.junk, ["1", "7188", "71883e40620a567a00", "not-a-hash"]);
+    assert_eq!(lower::parse_paired_for(None), lower::PairedFor::default());
+    assert_eq!(lower::parse_paired_for(Some("")), lower::PairedFor::default());
+    // (`all` and `-<hash>`: `paired_all_tests`)
     assert!(lower::names_program(&["71883e40"], "71883e40620a567a"));
     assert!(!lower::names_program(&["71883e40"], "34992f2b65a789a5"));
     // (a translation with no program named on its thread is no one's)

@@ -41,6 +41,7 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 fn test_only_files_are_told_apart() {
     for path in [
         "emit/wave64_tests.rs",
+        "emit/paired_all_tests.rs",
         "tests.rs",
         "emit/tests.rs",
         "emit/lower_tests/case.rs",

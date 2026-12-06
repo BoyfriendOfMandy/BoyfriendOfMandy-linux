@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, Paired, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -279,27 +279,34 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     Ok(shader)
 }
 
-/// Whether `VICTORY_PAIRED_FOR` names `container`, by the first 16 hex digits
+/// What `VICTORY_PAIRED_FOR` asks for `container`, by the first 16 hex digits
 /// of its BLAKE3 as run logs name shaders (`victory_shader::emit::paired_for`;
 /// hashed only while the switch names any program).
-fn paired_for(container: &[u8]) -> bool {
+fn paired_for(container: &[u8]) -> Paired {
     victory_shader::emit::paired_for(|| blake3::hash(container).to_hex()[..16].to_owned())
 }
 
 /// The key of a program's translations ([`build`] being the translator's):
-/// `build` itself for a program `VICTORY_PAIRED_FOR` does not name, so that
-/// a change to that list leaves every other program's translation where it
-/// was; one of its own for a program it names (`named`), whose translation
-/// may be the paired form. The list is not in [`KEYED`]: there, every change
-/// to it translated every program again. (ProjectLeonida/mandy 804280d80,
-/// `key_for`: the forms asked for a program by name key it alone.)
-fn program_key(build: [u8; 32], named: bool) -> [u8; 32] {
-    if !named {
-        return build;
-    }
+/// `build` itself for a program `VICTORY_PAIRED_FOR` does not name, or leaves
+/// out with `-<hash>`, so that a change to that list leaves every other
+/// program's translation where it was; one of its own for a program it names
+/// by its hash, whose translation may be the paired form; and another for a
+/// program `all` names (the build plan's part D4, the value under its `new`),
+/// which takes the paired form where the translator's classifier finds it
+/// reaches the exchange or wave-wide forms. Under `all` that is every program
+/// not left out, so the entries made without it are not served: one preload.
+/// The list is not in [`KEYED`]: there, every change to it translated every
+/// program again. (ProjectLeonida/mandy 804280d80, `key_for`: the forms asked
+/// for a program by name key it alone.)
+fn program_key(build: [u8; 32], paired: Paired) -> [u8; 32] {
+    let mark: &[u8] = match paired {
+        Paired::No => return build,
+        Paired::Named => b"VICTORY_PAIRED_FOR names this program",
+        Paired::All => b"VICTORY_PAIRED_FOR=all names this program where the classifier does",
+    };
     let mut hash = blake3::Hasher::new();
     hash.update(&build);
-    hash.update(b"VICTORY_PAIRED_FOR names this program");
+    hash.update(mark);
     *hash.finalize().as_bytes()
 }
 
@@ -667,6 +674,50 @@ mod tests {
         assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
     }
 
+    /// The child processes of the paired form's key tests: set, a test prints
+    /// [`PAIRED_CONTAINER`]'s key and ends.
+    const PAIRED_CHILD: &str = "VICTORY_CACHE_PAIRED_FOR_KEY_CHILD";
+    /// The container whose key they make.
+    const PAIRED_CONTAINER: &[u8] = b"a console container";
+
+    /// In a child process (`PAIRED_CHILD` set): print [`PAIRED_CONTAINER`]'s
+    /// key, and say so.
+    fn print_paired_key() -> bool {
+        if std::env::var_os(PAIRED_CHILD).is_none() {
+            return false;
+        }
+        let key = program_key(build(), paired_for(PAIRED_CONTAINER));
+        println!("\npaired-cache-key={}", blake3::Hash::from_bytes(key));
+        true
+    }
+
+    /// [`PAIRED_CONTAINER`]'s key in a child process running `test`, with
+    /// `VICTORY_PAIRED_FOR` as `list` and `VICTORY_ARCH` as `arch` (None:
+    /// unset, whatever this process has): the switch is read once a process.
+    fn paired_key(test: &str, list: Option<&str>, arch: Option<&str>) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--nocapture", "--test-threads=1"])
+            .env(PAIRED_CHILD, "1")
+            .env_remove("VICTORY_PAIRED_FOR")
+            .env_remove("VICTORY_ARCH");
+        if let Some(list) = list {
+            cmd.env("VICTORY_PAIRED_FOR", list);
+        }
+        if let Some(arch) = arch {
+            cmd.env("VICTORY_ARCH", arch);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                line.split_once("paired-cache-key=")
+                    .map(|(_, k)| k.to_owned())
+            })
+            .expect("child printed its cache key")
+    }
+
     /// `VICTORY_PAIRED_FOR` keys the programs it names alone ([`program_key`]):
     /// a program it does not name keeps the key it has with the switch unset
     /// whatever the list holds, so a change to the list translates no other
@@ -677,37 +728,11 @@ mod tests {
     /// once a process.
     #[test]
     fn the_paired_forms_list_keys_the_programs_it_names_alone() {
-        const CHILD: &str = "VICTORY_CACHE_PAIRED_FOR_KEY_CHILD";
-        const CONTAINER: &[u8] = b"a console container";
-        if std::env::var_os(CHILD).is_some() {
-            let key = program_key(build(), paired_for(CONTAINER));
-            println!("\npaired-cache-key={}", blake3::Hash::from_bytes(key));
+        if print_paired_key() {
             return;
         }
-        let key = |list: Option<&str>| {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args([
-                "the_paired_forms_list_keys_the_programs_it_names_alone",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env_remove("VICTORY_PAIRED_FOR");
-            if let Some(list) = list {
-                cmd.env("VICTORY_PAIRED_FOR", list);
-            }
-            let output = cmd.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .find_map(|line| {
-                    line.split_once("paired-cache-key=")
-                        .map(|(_, k)| k.to_owned())
-                })
-                .expect("child printed its cache key")
-        };
-        let name = blake3::hash(CONTAINER).to_hex()[..16].to_owned();
+        let key = |list: Option<&str>| paired_key("the_paired_forms_list_keys_the_programs_it_names_alone", list, None);
+        let name = blake3::hash(PAIRED_CONTAINER).to_hex()[..16].to_owned();
         let unset = key(None);
         assert_eq!(unset, key(Some("")), "an empty list names nothing");
         assert_eq!(
@@ -723,8 +748,42 @@ mod tests {
             "named whole and among others"
         );
         // (pure: the key of a program not named is the translator's)
-        assert_eq!(program_key([7; 32], false), [7; 32]);
-        assert_ne!(program_key([7; 32], true), [7; 32]);
+        assert_eq!(program_key([7; 32], Paired::No), [7; 32]);
+        assert_ne!(program_key([7; 32], Paired::Named), [7; 32]);
+    }
+
+    /// `VICTORY_PAIRED_FOR=all` (the build plan's part D4, its value under
+    /// `VICTORY_ARCH=new`) keys every program its own way, apart from the
+    /// translations made without it and from a program named by its hash
+    /// (which takes the paired form whatever the classifier says): those are
+    /// not served under `all`. A program `-<hash>` leaves out keeps the key
+    /// it has with the switch unset, and one `all` names by its hash beside
+    /// has the key of a program named so. Made in child processes.
+    #[test]
+    fn all_keys_every_program_but_those_it_leaves_out() {
+        if print_paired_key() {
+            return;
+        }
+        let key = |list: Option<&str>, arch: Option<&str>| {
+            paired_key("all_keys_every_program_but_those_it_leaves_out", list, arch)
+        };
+        let name = blake3::hash(PAIRED_CONTAINER).to_hex()[..16].to_owned();
+        let unset = key(None, None);
+        let named = key(Some(&name), None);
+        let all = key(Some("all"), None);
+        assert_ne!(all, unset, "all and a program not named");
+        assert_ne!(all, named, "all and a program named by its hash");
+        assert_eq!(unset, key(Some(&format!("all,-{}", &name[..8])), None), "left out: the key of before");
+        assert_eq!(all, key(Some("all,-fedcba98"), None), "another program left out");
+        assert_eq!(named, key(Some(&format!("all,{name}")), None), "named by its hash beside all");
+        // `all` is the value under `new`; its own value first.
+        assert_eq!(all, key(None, Some("new")));
+        assert_eq!(unset, key(None, Some("old")));
+        assert_eq!(unset, key(Some("71883e40620a567a,34992f2b65a789a5"), Some("new")), "play.sh's two hashes");
+        assert_eq!(unset, key(Some(&format!("all,-{name}")), Some("new")));
+        // (pure: three keys)
+        assert_ne!(program_key([7; 32], Paired::All), [7; 32]);
+        assert_ne!(program_key([7; 32], Paired::All), program_key([7; 32], Paired::Named));
     }
 
     /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
