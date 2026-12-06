@@ -38,6 +38,9 @@ pub use victory_gpu::save_share;
 /// layer's side of it.
 #[cfg(windows)]
 pub use victory_gpu::flush as title_flush;
+/// The sizes of root views from the engine's setters (victory-loader `root_sizes`): where the loader's hooks
+/// hand them, and the layer's side.
+pub use victory_gpu::rootsize as root_sizes;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 /// A thread of ours kept off the frame's cores (the reverse-engineering harness's writer).

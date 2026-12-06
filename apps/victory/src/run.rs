@@ -544,6 +544,17 @@ pub fn run(
             _ => victory_hle::title_flush::not_hooked(),
         }
     }
+    // The sizes of root views from the engine's own setters (on wherever the build's bytes match;
+    // VICTORY_ROOT_SIZES_OFF=1 leaves them alone): the two setters detoured, each run as it was and what it
+    // stored handed to the layer. The log says hooked, or why not.
+    #[cfg(windows)]
+    if execute && victory_loader::root_sizes::wanted() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        if unsafe { victory_loader::root_sizes::install(image.base(), size, victory_hle::root_sizes::learned) }.is_ok() {
+            victory_hle::root_sizes::hooked();
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
