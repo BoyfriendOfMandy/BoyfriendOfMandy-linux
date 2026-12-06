@@ -388,6 +388,7 @@ archnochunked|VICTORY_ARCH=new VICTORY_CHUNKED_SEND=0|no|arch without one part (
 archnoelide|VICTORY_ARCH=new VICTORY_BARRIER_ELIDE=0|no|arch without one part (VICTORY_BARRIER_ELIDE=0): what that part gives inside the whole|arch
 archnomerge2|VICTORY_ARCH=new VICTORY_INDIRECT_MERGE=0|no|arch with VICTORY_INDIRECT_MERGE at the value of today (0): what that part gives inside the whole|arch
 archnoclamp2|VICTORY_ARCH=new VICTORY_CLAMP_ONCE=0|no|arch with VICTORY_CLAMP_ONCE at the value of today (0): what that part gives inside the whole|arch
+archnopairedall|VICTORY_ARCH=new VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|arch with VICTORY_PAIRED_FOR at the value of today (the two programs play.sh names without the build plan, which it leaves out under new): what the paired form for every program that reaches the wave-wide or exchange forms gives inside the whole (needs a preload; card busy, the picture)|arch
 archnocomputeq|VICTORY_ARCH=new VICTORY_ASYNC_QUEUE=off|no|arch with VICTORY_ASYNC_QUEUE at the value of today (off): what that part gives inside the whole|arch
 archnothreads16|VICTORY_ARCH=new VICTORY_THIN_THREADS=8|no|arch with VICTORY_THIN_THREADS at the value of today (8): what that part gives inside the whole|arch
 abarchcopysend|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_COPY_SEND|no|inside one arch run, VICTORY_COPY_SEND on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
