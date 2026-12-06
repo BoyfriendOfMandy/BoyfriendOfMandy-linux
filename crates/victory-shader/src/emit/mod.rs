@@ -107,6 +107,8 @@ mod lower;
 #[cfg(test)]
 mod paired_lower_tests;
 #[cfg(test)]
+mod paired_all_tests;
+#[cfg(test)]
 mod census_tests;
 #[cfg(all(test, windows))]
 mod paired_tests;
@@ -142,8 +144,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_settings, paired_for, root_reach_on, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna,
-    with_pixel_mask, with_program,
+    Paired, host_settings, paired_for, root_reach_on, sampled_marks_on, set_host_max_wave, set_host_nvidia,
+    set_host_rdna, with_pixel_mask, with_program,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -693,7 +695,7 @@ pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
 ///
 /// A console wave64 compute program on a host of 32-lane waves that `VICTORY_PAIRED_FOR` names
-/// ([`lower::paired_named`]) is tried in the paired form first ([`paired`]): before every other
+/// ([`paired_asked`]) is tried in the paired form first ([`paired`]): before every other
 /// form, the wave-wide last resort included, so a program its skip list holds gets it too. A
 /// translation of 32-lane waves is the one given; otherwise everything below runs as for any
 /// other program. A program no one names never comes near it.
@@ -705,7 +707,11 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    if native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 && lower::paired_named() {
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && paired_asked(native, p, st, io, res)
+    {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         match paired(c, native, p, why) {
             Ok((shader, Some(32))) => return Ok(shader),
@@ -735,6 +741,32 @@ pub fn emit(
             Ok(shader)
         }
         Err(_) => first,
+    }
+}
+
+/// Whether [`emit`] tries the paired form first for `native`, a console wave64 compute program on
+/// 32-lane host waves: `VICTORY_PAIRED_FOR` names it by its hash, or holds `all` (the build plan's
+/// part D4) and the classifier finds it reaches the exchange or wave-wide forms today
+/// ([`lower::paired_class`]; what it found is said under `VICTORY_WAVE_WHY`). The forms
+/// themselves do not change: a program the paired form refuses goes through the chain below.
+fn paired_asked(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> bool {
+    match lower::paired_named() {
+        lower::Paired::No => false,
+        lower::Paired::Named => true,
+        lower::Paired::All => {
+            let name = lower::program_name();
+            let class = lower::paired_class(native, p, st, io, res, &name);
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!("WAVE64-PAIRED {name} under all: {class:?}");
+            }
+            class == lower::PairedClass::Reaches
+        }
     }
 }
 
