@@ -24,12 +24,14 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod detour;
 pub mod frame_rate;
 pub mod flush_hook;
 pub mod glass_ssr;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
+pub mod root_sizes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

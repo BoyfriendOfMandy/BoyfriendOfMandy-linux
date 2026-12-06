@@ -68,9 +68,47 @@ macro_rules! asked_for {
     }};
 }
 
+/// `VICTORY_LARP=1`: every part of the memory redesign ported from the larp project on at once (each part also has
+/// its own switch, [`larp_part!`]). Off by default: the layer works as before.
+pub fn larp_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_all_from(std::env::var_os("VICTORY_LARP").as_deref()))
+}
+
+/// [`larp_all`] for a value of `VICTORY_LARP`.
+pub fn larp_all_from(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// A part of the memory redesign ported from the larp project: off unless its variable is `1` or `VICTORY_LARP=1`
+/// ([`larp_all`]), read once; with `VICTORY_AB` naming it (diagnostics builds), on and off while the title runs,
+/// whatever `VICTORY_LARP` says.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! larp_part {
+    ($name:literal) => {{
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok(std::env::var_os($name).is_some_and(|v| v == "1") || $crate::switch::larp_all()),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(all(windows, feature = "diagnostics")))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os($name).is_some_and(|v| v == "1") || $crate::switch::larp_all())
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
-    use super::value_is_on;
+    use super::{larp_all_from, value_is_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -94,5 +132,13 @@ mod tests {
         for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
             assert!(value_is_on(Some(OsStr::new(value))), "{value:?}");
         }
+    }
+
+    #[test]
+    fn the_larp_switch_is_on_only_with_1() {
+        assert!(!larp_all_from(None));
+        assert!(!larp_all_from(Some(OsStr::new("0"))));
+        assert!(!larp_all_from(Some(OsStr::new("yes"))));
+        assert!(larp_all_from(Some(OsStr::new("1"))));
     }
 }

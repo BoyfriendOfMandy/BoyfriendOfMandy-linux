@@ -1942,12 +1942,26 @@ mod state {
         // (`VICTORY_ROOT_CALLERS=1`: which title function binds it, sampled; one load without it.)
         #[cfg(feature = "diagnostics")]
         crate::root_callers::bound(true, slot);
-        with_binding(this, |s| s.set_view(true, slot, address));
+        with_binding(this, |s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         #[cfg(feature = "diagnostics")]
         crate::root_callers::bound(false, slot);
-        with_binding(this, |s| s.set_view(false, slot, address));
+        with_binding(this, |s| s.set_view(false, slot, address, 0));
+    }
+    /// Root shader resource views: with the size the engine's setter stored for the address on this thread, if
+    /// one did (`crate::rootsize`; 0 for none).
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::root_callers::bound(true, slot);
+        let size = crate::rootsize::bound(true, address);
+        with_binding(this, |s| s.set_view(true, slot, address, size));
+    }
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::root_callers::bound(false, slot);
+        let size = crate::rootsize::bound(false, address);
+        with_binding(this, |s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
@@ -2104,10 +2118,12 @@ mod state {
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
     pub(super) use super::ignored_state as compute_view;
+    pub(super) use super::ignored_state as compute_srv;
     pub(super) use super::ignored_state as graphics_constant;
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as graphics_srv;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -2686,8 +2702,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
+    (43, state::compute_srv as *const ()),        // 0x158 SRV
+    (44, state::graphics_srv as *const ()),       // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178

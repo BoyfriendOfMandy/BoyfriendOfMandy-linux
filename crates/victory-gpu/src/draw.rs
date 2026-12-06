@@ -161,8 +161,9 @@ enum Root {
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
     Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
+    /// A root view's GPU address, and the size the engine's setter stored for it (`crate::rootsize`; 0: none,
+    /// all that is left of its copy is read).
+    View(u64, u64),
 }
 
 #[repr(C)]
@@ -2062,13 +2063,18 @@ thread_local! {
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
-/// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+/// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.) A shader resource
+/// view with the engine's `size` (`crate::rootsize`; 0: none) brings up to
+/// date that many bytes.
+fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64> {
     let limit = root_view_limit();
     let shadow = crate::shadow::find(address, 1)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
+    let left = shadow.left(address);
+    let len = if srv {
+        crate::rootsize::refresh_len(size, left).min(limit)
+    } else {
+        left.min(1 << 16)
+    };
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -2440,8 +2446,8 @@ impl State {
         self.rebound(OTHERS, changed);
     }
 
-    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        let changed = set(self.roots(compute), slot, Root::View(address));
+    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        let changed = set(self.roots(compute), slot, Root::View(address, size));
         self.rebound(OTHERS, changed);
     }
 
@@ -2736,8 +2742,8 @@ impl State {
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
-                Some(&Root::View(address)) => (address >> 32) as u32,
+                Some(&Root::View(address, _)) if kind == USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address, _)) => (address >> 32) as u32,
                 _ => 0,
             };
         }
@@ -2746,7 +2752,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address, _)) => crate::shadow::find(address, 1).map_or(0, |s| {
                     let base = s.buffer_address();
                     ((s.gpu(address) - base) & 15) as u32
                 }),
@@ -2832,7 +2838,7 @@ impl State {
             used.iter()
                 .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
                 .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                    Some(&Root::View(address)) => Some(address),
+                    Some(&Root::View(address, _)) => Some(address),
                     _ => None,
                 }),
         );
@@ -2840,7 +2846,7 @@ impl State {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                Root::View(address, _) if use_ != crate::memory::Use::Reads => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
@@ -3233,15 +3239,15 @@ impl State {
                         // (`VICTORY_ROOT_REACH=1`: the window refreshed for the view)
                         let limit = if tabled { u64::MAX } else { root_view_limit() };
                         crate::reach::bound(stage.reach, slot, || match root {
-                            Some(&Root::View(address)) => crate::reach::window(address, limit),
+                            Some(&Root::View(address, _)) => crate::reach::window(address, limit),
                             _ => 0,
                         });
                     }
-                    let Some(&Root::View(address)) = root
+                    let Some(&Root::View(address, size)) = root
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, 0) {
                             return false;
                         }
                         continue;
@@ -3253,12 +3259,12 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, size) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, size) else {
                         continue;
                     };
                     if biased {
@@ -3344,7 +3350,7 @@ impl State {
                     continue;
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address)) => Some(address),
+                    Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
                         None
@@ -3479,7 +3485,10 @@ impl State {
     /// title buffer's host copy from `address` to the copy's end, or a null
     /// view (no address, no host copy, or an address not on 16 bytes). One
     /// dynamic slot per address per list, given back with the list's
-    /// others. False if no slot could be had or no view heap is bound.
+    /// others. False if no slot could be had or no view heap is bound. With
+    /// the engine's `size` (`crate::rootsize`; 0: none) that many bytes are
+    /// brought up to date, not all that is left; the view still runs to the
+    /// copy's end.
     fn root_srv_table(
         &mut self,
         list: &HostList,
@@ -3487,6 +3496,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        size: u64,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -3507,7 +3517,7 @@ impl State {
             // buffer is brought up to date. The first 1 MiB only left what lay
             // past it stale (most mesh vertex streams reach further).
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
-                s.refresh(list, a, s.left(a));
+                s.refresh(list, a, crate::rootsize::refresh_len(size, s.left(a)));
             }
             index
         } else {
@@ -3535,7 +3545,7 @@ impl State {
                         );
                         host.null_raw_at(index);
                     }
-                    s.refresh(list, *a, s.left(*a));
+                    s.refresh(list, *a, crate::rootsize::refresh_len(size, s.left(*a)));
                 }
                 None => host.null_raw_at(index),
             }
@@ -5086,8 +5096,11 @@ impl State {
                     Root::Constants(v) => {
                         let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
                     }
-                    Root::View(a) => {
+                    Root::View(a, size) => {
                         let _ = write!(text, " {slot}=view {a:#x}");
+                        if *size != 0 {
+                            let _ = write!(text, " ({size:#x} bytes by the engine)");
+                        }
                         match crate::shadow::extent(*a) {
                             Some((start, len)) => {
                                 let _ = write!(text, " in buffer {start:#x}+{len:#x}");
@@ -5642,7 +5655,7 @@ impl State {
                 }
             }
             for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
-                if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
+                if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
@@ -8707,7 +8720,7 @@ mod allocation_tests {
             .iter()
             .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
             .filter_map(|u| match state.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
+                Some(&Root::View(address, _)) => Some(address),
                 _ => None,
             })
             .collect();
@@ -8715,7 +8728,7 @@ mod allocation_tests {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                Root::View(address, _) if use_ != crate::memory::Use::Reads => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
@@ -8751,7 +8764,7 @@ mod allocation_tests {
                             .map(|k| (r >> 16) as u32 ^ k as u32)
                             .collect(),
                     ),
-                    _ => Root::View(r >> 8),
+                    _ => Root::View(r >> 8, (r >> 40) & 0xfff),
                 };
                 if r >> 62 == 0 {
                     state.graphics.push(root);
