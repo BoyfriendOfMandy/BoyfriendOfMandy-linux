@@ -188,11 +188,16 @@ fn book() -> std::sync::MutexGuard<'static, Book> {
     BOOK.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether a key of each class was ever demoted: until one is, [`tier_of`] answers without the book's lock (binds ask
+/// it, through the address map: `crate::addrmap::tier_now`).
+static DEMOTED: [std::sync::atomic::AtomicBool; 8] = [const { std::sync::atomic::AtomicBool::new(false) }; 8];
+
 /// Demotes `key` of `class` for the rest of the run, if its class may be demoted from its tier, saying why once per
 /// key: whether it was demoted now.
 pub(crate) fn demote(class: Class, key: u64, why: &str) -> bool {
     let now = book().demote(class, tier(class), key);
     if now {
+        DEMOTED[class.index()].store(true, std::sync::atomic::Ordering::Release);
         tracing::warn!("{} memory at {key:#x} leaves tier {} for the tracked path: {why}", class.name(), tier(class));
     }
     now
@@ -201,7 +206,8 @@ pub(crate) fn demote(class: Class, key: u64, why: &str) -> bool {
 /// The tier of `key` of `class` now ([`tier`], or 3 once demoted).
 pub(crate) fn tier_of(class: Class, key: u64) -> u8 {
     let tier = tier(class);
-    if tier == 3 || class.demotion() == Demotion::Never {
+    let any = || DEMOTED[class.index()].load(std::sync::atomic::Ordering::Acquire);
+    if tier == 3 || class.demotion() == Demotion::Never || !any() {
         return tier;
     }
     book().tier_of(class, tier, key)

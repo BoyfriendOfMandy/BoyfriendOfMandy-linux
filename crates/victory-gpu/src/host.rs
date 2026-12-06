@@ -690,6 +690,38 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Whether a list passes by what it would keep ([`HostList::keep`]) or
+/// note the first use of ([`HostList::first_use`]), and retirement a
+/// resource it would retire ([`retire_resource`]), because it is a permanent
+/// copy's (build plan of 2026-12-06, part B4, `VICTORY_PERMANENT`): one its
+/// part keeps for the whole process (`crate::shadow::hold`). `permanent` is
+/// asked only with the switch `on`; off, everything is kept and retired as
+/// before.
+fn passed_by(on: bool, permanent: impl FnOnce() -> bool) -> bool {
+    on && permanent()
+}
+
+#[cfg(test)]
+mod permanent_tests {
+    use super::passed_by;
+
+    /// Build plan part B4: with the switch on, a permanent copy's buffer or
+    /// key is passed by (no list keeps it or notes its first use, and it is
+    /// not retired); a transient copy's is kept and retired as before; with
+    /// the switch off, everything is, and nothing asks whether it is
+    /// permanent.
+    #[test]
+    fn only_permanent_copies_are_passed_by_and_only_with_the_switch() {
+        let marks: crate::shadow::Table<(), 64> = crate::shadow::Table::new();
+        let (permanent, transient) = (0x1000_u64, 0x2000_u64);
+        marks.put(permanent, ());
+        let marked = |key: u64| marks.get(key).is_some();
+        assert!(passed_by(true, || marked(permanent)), "permanent: passed by");
+        assert!(!passed_by(true, || marked(transient)), "transient: kept and retired as before");
+        assert!(!passed_by(false, || panic!("asked with the switch off")), "off: as before");
+    }
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -708,8 +740,14 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push_back((started, Retired::Any(Box::new(object))));
 }
 
-/// [`retire`] for a resource.
+/// [`retire`] for a resource. A permanent copy's buffer under
+/// `VICTORY_PERMANENT` is not retired ([`passed_by`]): what holds it for the
+/// process outlives every submission, so this reference goes at once.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
+    if passed_by(crate::shadow::permanent_on(), || crate::shadow::permanent_buffer(object.as_raw() as usize)) {
+        drop(object);
+        return;
+    }
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
@@ -11596,16 +11634,25 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
-    /// Keeps `object` alive until the list is reset.
+    /// Keeps `object` alive until the list is reset (but a permanent copy's
+    /// buffer under `VICTORY_PERMANENT`: [`passed_by`]).
     pub(crate) fn keep(&self, object: &impl Interface) {
+        if passed_by(crate::shadow::permanent_on(), || crate::shadow::permanent_buffer(object.as_raw() as usize)) {
+            return;
+        }
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
     }
 
     /// Whether this is the first time since the reset that the list asks
-    /// about `key` (a texture to bring up to date).
+    /// about `key` (a texture to bring up to date). Never for a permanent
+    /// copy's key under `VICTORY_PERMANENT` ([`passed_by`]): there is
+    /// nothing to bring up or keep for it.
     pub(crate) fn first_use(&self, key: usize) -> bool {
+        if passed_by(crate::shadow::permanent_on(), || crate::shadow::permanent_key(key)) {
+            return false;
+        }
         self.deferred().textures.insert(key)
     }
 
