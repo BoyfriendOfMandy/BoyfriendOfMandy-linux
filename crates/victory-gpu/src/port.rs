@@ -664,7 +664,7 @@ fn pages_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let host = crate::host::host()?;
-    let placed = pages_place_in(&host.device, start, len).ok()?;
+    let placed = pages_place_in(&host.device, start, len, |array| crate::tiers::tier_of(Class::PageArrays, array) == 2).ok()?;
     crate::inplace::counted(window, len);
     let n = PAGES[P_PLACED].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 32 || n.is_power_of_two() {
@@ -690,12 +690,13 @@ enum Unplaced {
 }
 
 /// [`pages_for`]'s work: the region holding the pages of `[start, start +
-/// len)`, opened if none does ([`decide`]), and a buffer placed in it. A
-/// refusal demotes the array there and then, under the regions' lock, so
-/// that no region of it is opened after its demotion.
-fn pages_place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Unplaced> {
+/// len)`, opened if none does ([`decide`]), and a buffer placed in it.
+/// `on_tier_2`: whether an array (by its number) is on tier 2 now, asked under
+/// the regions' lock. A refusal demotes the array there and then, under the
+/// same lock, so that no region of it is opened after its demotion.
+fn pages_place_in(device: &ID3D12Device, start: u64, len: u64, on_tier_2: impl Fn(u64) -> bool) -> Result<Placed, Unplaced> {
     let mut regions = regions();
-    let placed = place_locked(&mut regions, device, start, len);
+    let placed = place_locked(&mut regions, device, start, len, on_tier_2);
     if let Err(Unplaced::Refused { array, section, stat, why }) = &placed {
         PAGES[*stat].fetch_add(1, Ordering::Relaxed);
         demote(&mut regions, *array, &format!("{start:#x}+{len:#x} of the array of section {section:#x}: {why}"));
@@ -704,7 +705,7 @@ fn pages_place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed,
 }
 
 /// [`pages_place_in`] with the regions locked.
-fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Unplaced> {
+fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64, on_tier_2: impl Fn(u64) -> bool) -> Result<Placed, Unplaced> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
     // The views are read under the regions' lock: the title's remap takes
@@ -714,7 +715,7 @@ fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64
         Some(i) => i,
         None => {
             let (array, cover, stretch) = crate::inplace::page_array(at as usize, (end - at) as usize).ok_or(Unplaced::NotOurs)?;
-            if crate::tiers::tier_of(Class::PageArrays, array.id) != 2 {
+            if !on_tier_2(array.id) {
                 return Err(Unplaced::NotOurs);
             }
             let second_view = |s: &Stretch| match open_view(device, s.section, s.offset, s.bytes) {
@@ -1276,7 +1277,8 @@ mod tests {
             }
             let base = hole as u64;
             let (start, len) = (base + K as u64 + 0x80, 6 * K as u64);
-            let placed = pages_place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            // (On tier 2 whatever the switch: the test is of the path, not of the run's tiers.)
+            let placed = pages_place_in(&device, start, len, |_| true).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.bias, 0x80);
             {
                 let r = regions();
