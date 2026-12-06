@@ -544,6 +544,21 @@ pub fn run(
             _ => victory_hle::title_flush::not_hooked(),
         }
     }
+    // The engine's root view setters detoured so the layer learns each root view's size
+    // (VICTORY_ROOT_SIZE=<sites file>, kept outside the repository; off without it).
+    #[cfg(windows)]
+    if execute {
+        use victory_hle::rootsize;
+        let size = image.info().size_of_image as usize;
+        let handlers = victory_loader::root_size_hook::Handlers {
+            handler: [rootsize::handler(false), rootsize::handler(true)],
+            original: [&rootsize::ORIGINAL[0], &rootsize::ORIGINAL[1]],
+            placed: &rootsize::placed,
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet; the handlers have the setters'
+        // signature and are part of this program.
+        unsafe { victory_loader::root_size_hook::apply_asked(image.base(), size, &handlers) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

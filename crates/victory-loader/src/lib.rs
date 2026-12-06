@@ -26,6 +26,9 @@ mod console_insn;
 mod crash;
 pub mod frame_rate;
 pub mod flush_hook;
+pub mod root_size_hook;
+#[cfg(windows)]
+mod detour;
 pub mod glass_ssr;
 pub mod prepare;
 pub(crate) mod publish;

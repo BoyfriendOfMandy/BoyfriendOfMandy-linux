@@ -38,6 +38,7 @@ pub use victory_gpu::save_share;
 /// layer's side of it.
 #[cfg(windows)]
 pub use victory_gpu::flush as title_flush;
+pub use victory_gpu::rootsize;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 /// A thread of ours kept off the frame's cores (the reverse-engineering harness's writer).
