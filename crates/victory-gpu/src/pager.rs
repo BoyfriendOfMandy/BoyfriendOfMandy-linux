@@ -201,6 +201,11 @@ pub(crate) trait System: Send {
     /// The memory `[at, at + len)` was handed out and is given back now
     /// (what lies in it of the layer's ends: the pieces of buffers there).
     fn given_back(&mut self, at: usize, len: usize);
+    /// The committed pages `[at, at + len)` are about to be decommitted: what
+    /// the layer noted of them goes first (the texture copy-back's
+    /// `crate::texback::remapped`, the texture events' `crate::texevents`),
+    /// for they are other memory's at their next hand-out.
+    fn remapped(&mut self, at: usize, len: usize);
 }
 
 /// The title's lock, held while this lives.
@@ -277,14 +282,14 @@ impl System for Host {
             return false;
         }
         crate::watch::title_memory_allocated(at, len);
+        // (Build plan part A3: fresh pages, an event of the textures placed there; one load without the part.)
+        crate::texevents::written(at, len, crate::texevents::Event::HandedOut);
         true
     }
 
     fn decommit(&mut self, at: usize, len: usize) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-        // What the layer noted of the memory goes first: the address is
-        // other memory's at its next hand-out.
-        crate::texback::remapped(at, len);
+        // (What the layer noted of the memory went first: `State::decommit`.)
         crate::watch::title_memory_freed(at, len);
         let started = std::time::Instant::now();
         // SAFETY: pages of the arena's reservation that nothing is handed
@@ -310,6 +315,12 @@ impl System for Host {
 
     fn given_back(&mut self, at: usize, len: usize) {
         crate::pieces::released(at, len);
+    }
+
+    fn remapped(&mut self, at: usize, len: usize) {
+        crate::texback::remapped(at, len);
+        // (Build plan part A3: the arena gave it back, an event of the textures there; one load without the part.)
+        crate::texevents::unmapped(at, len);
     }
 }
 
@@ -541,6 +552,9 @@ impl State {
     /// committed, and a later hand-out's commit finds them so.
     fn decommit(&mut self, page: u32, pages: u32) {
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        // What the layer noted of the memory goes first: the address is
+        // other memory's at its next hand-out.
+        self.sys.remapped(at, len);
         if self.sys.decommit(at, len) {
             add(DECOMMITS, 1);
             add(DECOMMITTED_BYTES, len as u64);
@@ -1024,8 +1038,10 @@ fn line(c: &[u64; COUNTS], now: Now, used: u64, budget: u64, breaches: u64) -> S
 /// The title presented: a line every [`LINE_PRESENTS`] presents while the
 /// arena is open (the allocator's, then the pieces').
 pub(crate) fn presented() {
-    // (The build plan's readback objects, part A4: their line every 300 presents while there are any.)
+    // (The build plan's readback objects, part A4, and textures by events, part A3: their lines every 300 presents
+    // while there is anything to say.)
     crate::copyback::presented();
+    crate::texevents::presented();
     if !open_now() || !(PRESENTS.fetch_add(1, Relaxed) + 1).is_multiple_of(LINE_PRESENTS) {
         return;
     }
@@ -1092,6 +1108,8 @@ mod tests {
         commits: Vec<(usize, usize)>,
         decommits: Vec<(usize, usize)>,
         given_back: Vec<(usize, usize)>,
+        /// What was said remapped, in order with the decommits: (at, len, whether it was decommitted before).
+        remapped: Vec<(usize, usize, bool)>,
         /// Ranges a storage read still writes.
         in_flight: Vec<(usize, usize)>,
         /// Commits refused from this many on (none by default).
@@ -1125,6 +1143,11 @@ mod tests {
         }
         fn given_back(&mut self, at: usize, len: usize) {
             self.0.lock().unwrap().given_back.push((at, len));
+        }
+        fn remapped(&mut self, at: usize, len: usize) {
+            let mut log = self.0.lock().unwrap();
+            let before = log.decommits.iter().any(|&(a, n)| a < at + len && at < a + n);
+            log.remapped.push((at, len, before));
         }
     }
 
@@ -1161,6 +1184,30 @@ mod tests {
     fn free(st: &mut State, t: &Title, m: &mut [u8]) {
         // SAFETY: as above.
         unsafe { free_map_in(st, t, m.as_mut_ptr()) }
+    }
+
+    /// A decommit says the pages remapped first (`crate::texback::remapped` in the host's system), before they go:
+    /// every decommitted range, none twice (the plan's row: decommit calls it, with a fake).
+    #[test]
+    fn a_decommit_says_the_pages_remapped_before_they_go() {
+        let (mut st, log) = arena(64);
+        let t = Title::with_budget(64 * PAGE as u64);
+        let mut m = map(&[3 * PAGE as u64], &[100], 0);
+        assert!(alloc(&mut st, &t, &mut m));
+        assert!(log.lock().unwrap().remapped.is_empty(), "nothing at a hand-out");
+        free(&mut st, &t, &mut m);
+        let log = log.lock().unwrap();
+        let said: Vec<(usize, usize)> = log.remapped.iter().map(|&(a, n, _)| (a, n)).collect();
+        assert_eq!(said, log.decommits, "every decommitted range, in order");
+        assert!(log.remapped.iter().all(|&(_, _, before)| !before), "said before the decommit");
+        // Negative control: a block that rests under a read is not decommitted, and not said remapped yet.
+        drop(log);
+        let (mut st, log) = arena(8);
+        let mut m = map(&[2 * PAGE as u64], &[], 0);
+        assert!(alloc(&mut st, &t, &mut m));
+        log.lock().unwrap().in_flight.push((BASE, 8));
+        free(&mut st, &t, &mut m);
+        assert!(log.lock().unwrap().remapped.is_empty(), "resting: still committed, nothing said");
     }
 
     #[test]

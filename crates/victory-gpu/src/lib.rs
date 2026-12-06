@@ -216,8 +216,8 @@ mod texheap;
 mod slotfree;
 /// The budget of the card's memory (part A3; larp port).
 mod cardmem;
-/// Textures' state from the title's events only (part A3; larp port).
-mod texevents;
+/// Textures' state from the title's events only (part A3; larp port): where the front end tells the events it hears.
+pub mod texevents;
 /// Mip levels on the card under handles (part A3; larp port).
 mod mips;
 /// Readback objects and copy-backs at the title's read locks (part A4, `VICTORY_COPYBACK`; larp port).

@@ -694,6 +694,13 @@ fn unlocking_with(lock: Lock, s: Switches) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    // (Build plan part A3: a lock that may write a texture closes, an event of its memory, `crate::texevents`.)
+    if lock.mode != 1
+        && let Some(r) = lock.resource
+        && r.texture()
+    {
+        crate::texevents::written(lock.ptr, lock.size, crate::texevents::Event::LockClosed);
+    }
     // (Build plan part A4: a processor write into a readback object under its read lock goes up, `crate::copyback`.)
     if lock.mode == 1
         && let Some(r) = lock.resource

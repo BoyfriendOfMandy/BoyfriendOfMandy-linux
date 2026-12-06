@@ -4971,6 +4971,26 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// How a title texture's host copy is brought up to date (build plan part A3, `VICTORY_TEXTURES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TexturePath {
+    /// At the title's events only, with no write watch and no hash of the whole texture (`crate::texevents`).
+    Events,
+    /// Today's path: the write watch, the guards and the hash (`crate::texture`).
+    Tracked,
+}
+
+/// [`texture_path`] for the class's tier and whether the texture's memory lies in the layer's arena: the event path
+/// on tier 1 for the arena's textures (the ones whose events the layer hears), today's path for every other.
+pub(crate) fn texture_path_for(tier: u8, in_arena: bool) -> TexturePath {
+    if tier == 1 && in_arena { TexturePath::Events } else { TexturePath::Tracked }
+}
+
+/// How the title texture at `[address, address + len)` is brought up to date.
+pub(crate) fn texture_path(address: usize, len: usize) -> TexturePath {
+    texture_path_for(crate::texevents::tier(), crate::pager::in_arena(address, len.max(1)))
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).

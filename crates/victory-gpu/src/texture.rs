@@ -175,6 +175,10 @@ struct Last {
     /// Looks behind the guard in a row (no write seen) that found the
     /// texture as it was ([`hash_backoff`]).
     quiet: u32,
+    /// On the event path (build plan part A3): the count of the title's
+    /// events its last detiling saw (`crate::texevents::epoch`; `None`:
+    /// never detiled).
+    event: Option<u64>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -2454,6 +2458,25 @@ impl Staging {
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
+        // (Build plan part A3, `VICTORY_TEXTURES`: a texture of the layer's
+        // arena is detiled at the title's events only, nothing asked or
+        // hashed, `crate::texevents`; today's path for every other.)
+        let path = crate::resource::texture_path(start, size);
+        if path == crate::resource::TexturePath::Events {
+            let now = crate::texevents::epoch();
+            let changed = last.event.is_some_and(|seen| crate::texevents::since(start, size, seen));
+            let r = crate::texevents::refresh(path, last.event, changed, exact);
+            crate::texevents::refreshed(start, size, r);
+            if r == crate::texevents::Refresh::Unchanged {
+                return 0;
+            }
+            last.event = Some(now);
+            with_read(size, |read| {
+                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                self.detile(read);
+            });
+            return size;
+        }
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
             return 0;
