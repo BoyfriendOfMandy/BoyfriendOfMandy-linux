@@ -115,6 +115,14 @@ With `VICTORY_PLACE` unset each is one relaxed load and a branch.
   written through the moved mapping (a readback in the probe). `VK_EXT_map_memory_placed` is the sanctioned
   form of the same thing, but the layer speaks Direct3D to vkd3d-proton and has no handle to ask it with.
 
+**The probe under Wine** (`VICTORY_PLACE_PROBE=1`, playtest row `placeprobe`; `crates/victory-gpu/src/place_probe.rs`).
+The collaborator's standalone probe moved the driver's mapping natively, card and processor coherent up to 4 GiB
+(its note of 2026-12-04 23:55). This asks the same inside the game's process, through vkd3d-proton's device and
+Wine's books: a buffer in card memory the processor maps, memory Wine commits for us, the driver's mapping moved onto
+it with the host's `mremap` (`victory_core::linux_abi::Sys::relocate`, reached as `wine_map` reaches `mmap`), the card
+reading what the processor writes there and the reverse, `VirtualQuery` and a protection change on the address, and
+the mapping moved back before the buffer goes. For 64 MiB and 1 GiB; PASS or FAIL a step in the log.
+
 **Class 3** needs the section's pages themselves to be card memory. No such mapping exists on either system.
 
 **In the layer, once memory can be given:** a placed area's copies are `Shadow`'s in-place form (as

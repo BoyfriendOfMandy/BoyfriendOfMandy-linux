@@ -33,6 +33,7 @@ pub struct Sys {
 const SYS_CLOSE: i64 = 3;
 const SYS_MMAP: i64 = 9;
 const SYS_MUNMAP: i64 = 11;
+const SYS_MREMAP: i64 = 25;
 const SYS_IOCTL: i64 = 16;
 const SYS_MADVISE: i64 = 28;
 const SYS_FTRUNCATE: i64 = 77;
@@ -131,6 +132,24 @@ impl Sys {
         let got = unsafe { (self.syscall)(number, a, b, c, d, e, f) };
         // SAFETY: the C library's `errno` of this thread.
         if got == -1 { Err(unsafe { *(self.errno)() }) } else { Ok(got as usize) }
+    }
+
+    /// The host's `mremap` to a fixed address (`MREMAP_MAYMOVE | MREMAP_FIXED`): the pages of `[from, from + len)`
+    /// moved to `to`, whatever was mapped there replaced, and `from` left a hole. Where they went, or the
+    /// C library's `errno`. The placement probe (victory-gpu `place_probe`) moves the driver's mapping of card
+    /// memory with it, to an address Wine gave the process, and back.
+    pub fn relocate(&self, from: usize, len: usize, to: usize) -> Result<usize, i32> {
+        const MREMAP_MAYMOVE: usize = 1;
+        const MREMAP_FIXED: usize = 2;
+        self.call(SYS_MREMAP, [from, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, to, 0])
+    }
+
+    /// Private zeroed memory, readable and writable, at `[at, at + len)` (an anonymous mapping at a fixed address):
+    /// what was mapped there goes. A range [`Sys::relocate`] moved pages out of gets pages again this way.
+    pub fn fill_anonymous(&self, at: usize, len: usize) -> Result<usize, i32> {
+        const PROT_READ_WRITE: usize = 3;
+        const MAP_PRIVATE_ANONYMOUS_FIXED: usize = 2 | 0x20 | 0x10;
+        self.call(SYS_MMAP, [at, len, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS_FIXED, usize::MAX, 0])
     }
 }
 
@@ -753,6 +772,64 @@ mod tests {
 
     const MAP_PRIVATE_ANONYMOUS_FIXED: usize = 2 | 0x20 | 0x10;
     const MAP_FIXED: usize = 0x10;
+
+    /// What the placement probe does with a mapping, on plain memory: the bytes move with the pages to the address
+    /// asked for, over what was there; the old address is a hole until it is filled again, zeroed; and the pages
+    /// move back the same way. In a child process of its own: in this one, other tests' threads map memory at the
+    /// same time and may take the hole (as they did on CI). The child allocates nothing and says which check failed
+    /// by its exit status.
+    #[test]
+    fn a_mapping_moves_to_a_fixed_address_and_back() {
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        let sys = sys();
+        let len = 4 * PAGE;
+        // SAFETY: the child makes system calls on memory of its own and leaves with `_exit`.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let fail = |n: i32| -> ! { unsafe { _exit(n) } };
+            let anywhere = || sys.call(SYS_MMAP, [0, len, 3, 2 | 0x20, usize::MAX, 0]).unwrap_or_else(|_| fail(10));
+            let (from, to) = (anywhere(), anywhere());
+            // SAFETY: both ranges were just mapped readable and writable, `len` bytes each.
+            unsafe {
+                for i in 0..len {
+                    (from as *mut u8).add(i).write((i * 7 + 1) as u8);
+                    (to as *mut u8).add(i).write(0xee);
+                }
+            }
+            let moved_right = |at: usize| (0..len).all(|i| unsafe { (at as *const u8).add(i).read() } == (i * 7 + 1) as u8);
+            if sys.relocate(from, len, to) != Ok(to) {
+                fail(11);
+            }
+            if !moved_right(to) {
+                fail(12); // the bytes did not go with the pages
+            }
+            // The old address is a hole: a mapping that must not replace anything finds it free.
+            if sys.call(SYS_MMAP, [from, len, 3, 2 | 0x20 | 0x10_0000, usize::MAX, 0]) != Ok(from) {
+                fail(13);
+            }
+            if sys.relocate(to, len, from) != Ok(from) || !moved_right(from) {
+                fail(14); // back, over what was put there
+            }
+            if sys.fill_anonymous(to, len) != Ok(to) || !(0..len).all(|i| unsafe { (to as *const u8).add(i).read() } == 0) {
+                fail(15); // the range they left, filled again and zeroed
+            }
+            if sys.relocate(from + 1, len, to) != Err(22) {
+                fail(16); // a move the kernel refuses says why (not page-aligned: EINVAL)
+            }
+            fail(0);
+        }
+        let mut status = 0;
+        // SAFETY: the child just made.
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        // A normal exit puts its code in bits 8-15.
+        assert_eq!(status & 0x7f, 0, "the child ended by a signal: {status:#x}");
+        assert_eq!((status >> 8) & 0xff, 0, "the child's failed check (see its numbers above)");
+    }
 
     /// A tracker, files of sixteen blocks and room for 256 blocks of views of
     /// them: a reservation, as the title's spaces are under Wine.

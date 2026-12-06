@@ -65,6 +65,10 @@ mod fence_path;
 /// `VICTORY_FLUSH_CHECK=1` in a diagnostics build, compared with what the write tracking finds changed.
 #[cfg(windows)]
 pub mod flush;
+/// `VICTORY_PLACE_PROBE=1`: once, whether card memory the processor maps can be moved to an address Wine gave the
+/// process and still be card memory there (tracker row 64).
+#[cfg(windows)]
+pub mod place_probe;
 pub mod frame;
 /// `VICTORY_FRAMETIME` and `VICTORY_FRAMELOG`: CSV logs for benchmarks (the meter in `host.rs` feeds them).
 #[cfg_attr(not(windows), allow(dead_code))]

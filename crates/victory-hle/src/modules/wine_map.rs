@@ -89,6 +89,8 @@ static DIRECT: LazyLock<Option<Direct>> = LazyLock::new(|| {
         Ok(mut direct) => {
             tracing::info!(ms, "title pages are shown with the host's mmap, beside Wine's server (VICTORY_WINE_MAP=1)");
             direct.track = track(direct.sys);
+            // (The placement probe moves card memory with the host's `mremap`: victory-gpu `place_probe`.)
+            victory_gpu::place_probe::set_mover(relocate, refill);
             Some(direct)
         }
         Err(why) => {
@@ -97,6 +99,16 @@ static DIRECT: LazyLock<Option<Direct>> = LazyLock::new(|| {
         }
     }
 });
+
+/// The host's `mremap` to a fixed address, for the placement probe (`VICTORY_PLACE_PROBE=1`).
+fn relocate(from: usize, len: usize, to: usize) -> Result<usize, i32> {
+    DIRECT.as_ref().ok_or(0)?.sys.relocate(from, len, to)
+}
+
+/// Private zeroed pages at a fixed address, for the placement probe: a range it moved card memory out of.
+fn refill(at: usize, len: usize) -> Result<usize, i32> {
+    DIRECT.as_ref().ok_or(0)?.sys.fill_anonymous(at, len)
+}
 
 /// Whether the switch's value asks for pages shown this way: `1` only.
 fn asked(value: Option<&std::ffi::OsStr>) -> bool {
