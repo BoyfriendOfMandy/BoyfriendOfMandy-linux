@@ -118,6 +118,9 @@
 #             first and last together); smallbatch runs the fixes each under a
 #             millisecond together; rootreach records how far each program reads
 #             each root view, and translates every shader again
+#   barwin12, barwin16: windows of title memory in card memory through the
+#             resizable BAR up to 12 and 16 GiB, not play.sh's 6 GiB, each with
+#             the card stamps on and compared with cardspans (run cardspans first)
 #   gpurocheck, gpuroskip, lazycompare, lazynarrow, pagesbeside, abbeside: the
 #             memory-tracking switches of notes/TRACKING-COSTS.md, all off unless
 #             asked for. gpurocheck first: gpuroskip is only safe where it finds
@@ -307,6 +310,8 @@ askgroupcheck|VICTORY_ASK_GROUP=check|no|stage 4a of the submit restructure: one
 smallbatch|VICTORY_HOST_QUERIES_KEPT=1 VICTORY_TARGET_VIEWS_KEPT=1 VICTORY_STAGING_IN_RECORD=1 VICTORY_ASK_INDEX=1 VICTORY_SCAN_BUFFER=1 VICTORY_RELAY_WALK=1 VICTORY_FENCE_WAITERS=1|no|the audit fixes each under a millisecond by its own pull request, all at once (a single run cannot show one of them against the swing between bases): the list threads ms and the submitting thread time in the report against base, then fps; any that loses goes to its own A/B row
 auditcounts|VICTORY_EVENT_CHECK=1 VICTORY_ASK_GROUP=check|no|eventcheck and askgroupcheck in one long run on a diagnostics build: several minutes at the boat, then driving on the street; their census lines; not timed|-
 rootreach|VICTORY_ROOT_REACH=1|no|on a diagnostics build every load through a root view records how far it reads (tracker row 63, audit 4.2 and open question 9): the root-view reach line once a second names the heaviest program and root parameter pairs with their reach, the windows the layer refreshes, reads past a view (a correctness finding, also warned once a pair) and how much of the windows was never read; its first start translates every shader again (a preload with the same switch first, PRELOAD=1); one long run at the boat, then driving on the street; not timed|-
+barwin12|VICTORY_WINDOWS_BAR_MB=12288 VICTORY_CARD_SPANS=1|no|windows of title memory kept in card memory the processor writes through the resizable BAR up to 12 GiB, not the 6 GiB play.sh sets, with the card stamps on (Session S on the street: the 6 GiB were full, vram_bar_windows_mb 6144 with 11 GB of the card budget free; a replay with every buffer in card memory had the submissions 19 % shorter on the card; the 6 GiB themselves gave +23 % in session G): the card stamps line against cardspans, vram_bar_windows_mb and shared_used_mb in the frame log, fps; windows still go there only while a fifth of the budget is free|cardspans
+barwin16|VICTORY_WINDOWS_BAR_MB=16384 VICTORY_CARD_SPANS=1|no|as barwin12 with 16 GiB: whether more helps, or the fifth of the budget kept free stops it first|cardspans
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
