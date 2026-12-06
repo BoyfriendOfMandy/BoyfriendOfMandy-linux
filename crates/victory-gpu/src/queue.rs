@@ -1016,6 +1016,9 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::place_probe::presented();
     crate::rootsize::presented();
+    // (The larp port's final copy classes, a line every 300 presents while the loader's hooks are placed.)
+    #[cfg(windows)]
+    crate::finals::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::root_callers::presented();
     // (The event census's frame, before the memory hooks' too.)

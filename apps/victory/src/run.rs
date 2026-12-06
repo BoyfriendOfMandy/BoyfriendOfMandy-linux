@@ -555,6 +555,29 @@ pub fn run(
             victory_hle::root_sizes::hooked();
         }
     }
+    // The final copy classes of the larp port (VICTORY_FINALS=1, VICTORY_BUFOBJ=1, VICTORY_TAKEN_RINGS=1,
+    // VICTORY_LARP=1, or the A/B turning VICTORY_FINALS or VICTORY_BUFOBJ; off without them): the title's buffer
+    // creation, lock, unlock, releases and ring makers detoured where the build's bytes match, each run as it was and
+    // what it says handed to the layer. The log says hooked, or why not.
+    #[cfg(windows)]
+    if execute && victory_loader::finals::wanted() {
+        use victory_hle::finals as layer;
+        let size = image.info().size_of_image as usize;
+        let sinks = victory_loader::finals::Sinks {
+            create: layer::create,
+            locked: layer::locked,
+            unlocking: layer::unlocking,
+            parts_released: layer::parts_released,
+            buffer_releasing: layer::buffer_releasing,
+            ring_filling: layer::ring_filling,
+            taken_rings_making: layer::taken_rings_making,
+            object_rings_making: layer::object_rings_making,
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        if unsafe { victory_loader::finals::install(image.base(), size, sinks) }.is_ok() {
+            layer::hooked();
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

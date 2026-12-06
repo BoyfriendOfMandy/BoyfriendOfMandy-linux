@@ -25,6 +25,7 @@
 mod console_insn;
 mod crash;
 pub mod detour;
+pub mod finals;
 pub mod frame_rate;
 pub mod flush_hook;
 pub mod glass_ssr;

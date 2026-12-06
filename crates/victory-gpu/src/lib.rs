@@ -158,6 +158,16 @@ mod reach;
 /// The sizes of root views from the engine's own setters (victory-loader `root_sizes`; `VICTORY_ROOT_SIZES=1` or
 /// `VICTORY_LARP=1`).
 pub mod rootsize;
+/// Final ranges of title memory: copied once per generation, never asked about (larp port; `VICTORY_FINALS=1`,
+/// `VICTORY_BUFOBJ=1`, `VICTORY_TAKEN_RINGS=1` or `VICTORY_LARP=1`).
+#[cfg(windows)]
+mod finals;
+/// Buffer objects the CPU writes and the GPU only reads (larp port, `VICTORY_BUFOBJ=1`).
+#[cfg(windows)]
+mod bufobj;
+/// The title's write-combined heap and its buffers' write windows, from the loader's hooks (victory-loader `finals`).
+#[cfg(windows)]
+pub mod wcheap;
 /// `VICTORY_ROOT_CALLERS=1`: which of the title's functions bind root views (diagnostics builds).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod root_callers;

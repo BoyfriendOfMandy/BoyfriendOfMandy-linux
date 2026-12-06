@@ -3444,6 +3444,8 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // (larp port: not final any longer, and buffer objects there leave their class, `crate::finals`.)
+    crate::finals::written(at, len, true);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3478,6 +3480,10 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    // (larp port: what shaders wrote, put back: not final any longer, `crate::finals`.)
+    for &(at, len) in spans {
+        crate::finals::written(at, len, true);
+    }
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -4194,6 +4200,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
+    // (larp port: not final any longer, `crate::finals`; one load while no range was ever final.)
+    crate::finals::written(at, len, false);
     // (The harness's read watch: its closed pages in the range are opened, or the kernel's write would fail.)
     #[cfg(feature = "diagnostics")]
     crate::re_read::kernel_writing(at, len);
@@ -4236,6 +4244,8 @@ pub struct KernelWrite {
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
+    // (larp port: not final any longer, `crate::finals`.)
+    crate::finals::written(at, len, false);
     // (The harness's read watch: its closed pages in the range are opened, or the kernel's write would fail.)
     #[cfg(feature = "diagnostics")]
     crate::re_read::kernel_writing(at, len);
@@ -4405,6 +4415,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    // (larp port: not final any longer, `crate::finals`.)
+    crate::finals::written(at, len, false);
     let _doing = crate::view_census::doing(crate::view_census::Doing::Told);
     let mode = page_writes();
     let end = at.saturating_add(len);
