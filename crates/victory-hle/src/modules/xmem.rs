@@ -2305,7 +2305,7 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
             }
             return false;
         };
-        let shown = counted(Call::Map, || wine_map::show(base, len, fd, (slice.index * PAGE) as u64));
+        let shown = counted(Call::Map, || host_show(base, len, fd, (slice.index * PAGE) as u64));
         if !shown && !quiet {
             tracing::warn!(address = format_args!("{base:#x}"), len, "mapping physical pages with the host's mmap failed (VICTORY_WINE_MAP)");
         }
@@ -2356,6 +2356,17 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         return false;
     }
     true
+}
+
+/// [`wine_map::show`]; in a test, the stand-in it set (`tests::HOST_SHOW`),
+/// so that what the Wine-map path tells the GPU side can be tried where
+/// there is no host kernel.
+fn host_show(base: usize, len: usize, fd: i32, offset: u64) -> bool {
+    #[cfg(test)]
+    if let Some(show) = tests::HOST_SHOW.get() {
+        return show(base, len, fd, offset);
+    }
+    wine_map::show(base, len, fd, offset)
 }
 
 /// Takes the view (or what [`wine_map`] put in its stead) at
@@ -3292,6 +3303,12 @@ pub(crate) fn module() -> HleModule {
 pub(crate) mod tests {
     use super::*;
 
+    thread_local! {
+        /// A stand-in for the host's mmap of the Wine-map path ([`host_show`]),
+        /// for this thread's test.
+        pub(super) static HOST_SHOW: std::cell::Cell<Option<fn(usize, usize, i32, u64) -> bool>> = const { std::cell::Cell::new(None) };
+    }
+
     /// The console's GPU protections: read-only to the GPU only with a read
     /// bit and no read-write one; a protection with neither says nothing.
     #[test]
@@ -3589,6 +3606,152 @@ pub(crate) mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
+    /// The build plan's part A5, through the runtime's own mapping calls: the
+    /// GPU side is told the section and offset of every page shown, and a
+    /// page array is aliased (`victory_gpu`'s alias tracker, which tier 2's
+    /// plain fallback needs) only once a page of it is shown at two
+    /// addresses: not by pages mapped once, in order, nor by a scatter of
+    /// each page once; by a scatter that repeats a page, and by the GPU's
+    /// page-mapping copy of one.
+    #[test]
+    fn an_array_is_aliased_once_a_page_of_it_is_shown_twice() {
+        let _pages = pages_shared();
+        let alloc = || {
+            let (mut pages, mut n) = ([0usize; 4], 4);
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+            pages
+        };
+        let (a, b, c) = (alloc(), alloc(), alloc());
+        let section = |pages: &[usize; 4]| page_table().pages.get(&pages[0]).map(|s| s.section.handle as usize);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (x, y, z) = (reserve(), reserve(), reserve());
+        assert!(!x.is_null() && !y.is_null() && !z.is_null());
+        let at = |p: *mut c_void, k: usize| p.wrapping_byte_add(k * PAGE);
+        let aliased = |p: *mut c_void| victory_gpu::title_memory_told(p as usize).map(|told| told.2);
+        // In order: unaliased, and the section and offset told.
+        assert_eq!(XMemMapPhysicalPages(x, 4, a.as_ptr()), x);
+        let told = victory_gpu::title_memory_told(at(x, 2) as usize + 7);
+        assert_eq!(told, section(&a).map(|s| (s, 2 * PAGE as u64 + 7, false)));
+        // A scatter of three of b's pages, each once: unaliased.
+        let addresses = [at(y, 0), at(y, 1), at(y, 2)];
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, [b[3], b[0], b[2]].as_ptr()), 1);
+        assert_eq!(aliased(y), Some(false));
+        // A scatter that repeats one.
+        assert_eq!(XMemMapPhysicalPagesScatter([at(y, 3)].as_ptr(), 1, [b[0]].as_ptr()), 1);
+        assert_eq!(aliased(y), Some(true));
+        // The GPU's page-mapping copy: one of c's pages at a second address.
+        assert_eq!(XMemMapPhysicalPages(z, 2, c.as_ptr()), z);
+        assert_eq!(aliased(z), Some(false));
+        assert!(map_alias(at(z, 3) as u64, at(z, 1) as u64, PAGE as u64));
+        assert_eq!(aliased(z), Some(true));
+        assert_eq!(aliased(x), Some(false), "another array is not");
+        for p in [x, y, z] {
+            assert_eq!(XMemMapPhysicalPages(p, 4, std::ptr::null()), p);
+        }
+        for pages in [a, b, c] {
+            assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        }
+    }
+
+    /// The build plan's part A5 under Wine: the Wine-map path
+    /// (`VICTORY_WINE_MAP=1`) adds no view of ours, and tells the GPU side
+    /// the section and offset of every page it shows, as a view does (what
+    /// tier 2's heap on a second view of the section needs): through
+    /// [`map`] and through [`map_lazy`]. The host's mmap is a stand-in here,
+    /// so that this runs on Windows too; `scripts/linux/wine-tests.sh` runs
+    /// the real one on the tester's machine.
+    #[test]
+    fn the_wine_map_path_tells_the_section_and_offset_of_each_page_it_shows() {
+        thread_local! {
+            static SHOWN: std::cell::RefCell<Vec<(usize, usize, i32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn show(base: usize, len: usize, fd: i32, offset: u64) -> bool {
+            SHOWN.with(|shown| shown.borrow_mut().push((base, len, fd, offset)));
+            true
+        }
+        let _pages = pages_shared();
+        // A plain reservation where the host would have a placeholder, as
+        // the Wine-map path makes it.
+        // SAFETY: a reservation of the test's own, released below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        wine_map::spaces().made(at, 8 * PAGE);
+        // A committed section, as under Wine, with a stand-in descriptor.
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, (8 * PAGE) as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null());
+        victory_gpu::title_memory_section(handle as usize, (8 * PAGE) as u64, true);
+        let section = Arc::new(Section {
+            handle,
+            pages: 8,
+            window: std::sync::OnceLock::new(),
+            committed: (0..1).map(|_| AtomicU64::new(0)).collect(),
+            fd: Some(77),
+        });
+        HOST_SHOW.set(Some(show));
+        let mut physical = Physical::default();
+        let slice = |index: usize| Slice { section: section.clone(), index };
+        // Two runs, out of order, then one in the books alone.
+        assert!(map(&mut physical, at, 2 * PAGE, slice(5)));
+        assert!(map(&mut physical, at + 2 * PAGE, PAGE, slice(1)));
+        assert!(map_lazy(&mut physical, at + 4 * PAGE, 2 * PAGE, slice(2), None));
+        let told = |k: usize| victory_gpu::title_memory_told(at + k * PAGE).map(|told| (told.0, told.1));
+        for (k, page) in [(0, 5), (1, 6), (2, 1), (4, 2), (5, 3)] {
+            assert_eq!(told(k), Some((handle as usize, (page * PAGE) as u64)), "the page at {k}");
+        }
+        assert_eq!(told(3), None, "nothing shown there");
+        let shown = SHOWN.with(|shown| shown.take());
+        assert_eq!(shown, [(at, 2 * PAGE, 77, 5 * PAGE as u64), (at + 2 * PAGE, PAGE, 77, PAGE as u64)], "the host's mmap, for the two it shows now");
+        unmap(&mut physical, at, 8 * PAGE);
+        HOST_SHOW.set(None);
+        assert_eq!(told(0), None);
+        assert_eq!(wine_map::spaces().released(at), Some(8 * PAGE));
+        // SAFETY: the test's own reservation.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// The build plan's part A5, in each pass of `scripts/linux/wine-tests.sh`
+    /// on the tester's machine as on Windows: what the title writes in a page
+    /// the runtime shows is in a view of ours of the page's section, at the
+    /// offset the GPU side is told (what tier 2 opens its heap on, `victory_gpu`'s
+    /// `port`), and what is written there is in the page. With
+    /// `VICTORY_WINE_MAP=1` the page is shown by the host's mmap of the
+    /// section's file and ours is a view of Wine's; otherwise both are views.
+    #[test]
+    fn a_view_of_ours_of_the_section_shows_the_bytes_the_title_sees() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let _pages = pages_shared();
+        let (mut pages, mut n) = ([0usize; 4], 4);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let x = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!x.is_null());
+        // Out of order: the reservation's second page shows the array's fourth.
+        assert_eq!(XMemMapPhysicalPages(x, 4, [pages[0], pages[3], pages[2], pages[1]].as_ptr()), x);
+        let title = x.wrapping_byte_add(PAGE).cast::<u8>();
+        let (section, offset, _) = victory_gpu::title_memory_told(title as usize).expect("the view is told");
+        assert_eq!(offset, 3 * PAGE as u64);
+        // SAFETY: a view of ours of the section the runtime made, which its pages keep.
+        let ours = unsafe { MapViewOfFile(section as HANDLE, FILE_MAP_WRITE, 0, offset as u32, PAGE) };
+        assert!(!ours.Value.is_null(), "{}", std::io::Error::last_os_error());
+        let at = ours.Value.cast::<u8>();
+        // SAFETY: both are mapped read-write, a page each.
+        unsafe {
+            for i in [0, 1, 4095, PAGE - 1] {
+                title.add(i).write((i * 7 + 1) as u8);
+            }
+            for i in [0, 1, 4095, PAGE - 1] {
+                assert_eq!(at.add(i).read(), (i * 7 + 1) as u8, "the title's write at {i}, in our view");
+            }
+            at.add(100).write(0xa5);
+            assert_eq!(title.add(100).read(), 0xa5, "our write, in the title's page");
+            UnmapViewOfFile(ours);
+        }
+        assert_eq!(XMemMapPhysicalPages(x, 4, std::ptr::null()), x);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     #[test]
