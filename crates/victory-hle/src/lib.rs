@@ -18,8 +18,14 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+/// The layer's allocator in the streaming pager's place (`VICTORY_PAGER=1`): the hooks' handlers and their placing.
+#[cfg(windows)]
+pub mod pager_front;
 mod registry;
 pub mod runtime;
+/// The storage reads' address destinations in flight, for the allocator in the pager's place.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod stream_dest;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

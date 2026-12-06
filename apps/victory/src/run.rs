@@ -593,6 +593,15 @@ pub fn run(
             );
         }
     }
+    // The streaming pager's resource maps from an arena of the layer's (VICTORY_PAGER=1 or VICTORY_LARP=1; off
+    // without them, and never turned by the A/B: the memory's layout is set from the first frame): the group placed
+    // whole where every byte of it matches this build, nothing of it otherwise. The log says placed, or why not.
+    #[cfg(windows)]
+    if execute && victory_loader::pager::wanted() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::pager_front::install(image.base(), size) };
+    }
     // The sizes of root views from the engine's own setters (VICTORY_ROOT_SIZES=1, VICTORY_LARP=1, or the A/B
     // turning VICTORY_ROOT_SIZES; off without them): the two setters detoured where the build's bytes match, each
     // run as it was and what it stored handed to the layer. The log says hooked, or why not.

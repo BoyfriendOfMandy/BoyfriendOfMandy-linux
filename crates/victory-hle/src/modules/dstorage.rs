@@ -1187,6 +1187,9 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        if let Some((at, len)) = address_destination(&job.request) {
+            crate::stream_dest::ended(at, len);
+        }
         #[cfg(feature = "diagnostics")]
         victory_gpu::re_mem::storage_finished(
             job.seq,
@@ -1384,6 +1387,17 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    // (Reads dropped unrun hold their destinations no more: `crate::stream_dest`.)
+    for request in lane
+        .unsubmitted
+        .iter()
+        .filter_map(|c| if let Command::Read(read) = c { Some(&read.request) } else { None })
+        .chain(lane.reads.iter().map(|(_, read)| &read.request))
+    {
+        if let Some((at, len)) = address_destination(request) {
+            crate::stream_dest::ended(at, len);
+        }
+    }
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
@@ -1431,6 +1445,13 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 // The title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
+
+/// A read's destination when it names an address (not physical pages):
+/// start and bytes.
+fn address_destination(request: &Request) -> Option<(usize, usize)> {
+    (request.options & PAGE_DESTINATION == 0 && !request.destination.is_null())
+        .then_some((request.destination as usize, request.destination_size as usize))
+}
 
 enum Command {
     Read(Read),
@@ -1758,6 +1779,13 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    // (`VICTORY_PAGER`: a read's address destination is held from here to its end, `crate::stream_dest`; one
+    // load without it.)
+    if let Command::Read(read) = &command
+        && let Some((at, len)) = address_destination(&read.request)
+    {
+        crate::stream_dest::enqueued(at, len);
+    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let reads = lane.unsubmitted.len();

@@ -1028,6 +1028,8 @@ extern "system" fn present(
     crate::finals::presented();
     // (`VICTORY_HEAP_FEED=1`: the fed graphics heap's line every 300 presents; one load without it.)
     crate::heapfeed::presented();
+    // (`VICTORY_PAGER=1`: the arena's line every 300 presents; one load without it.)
+    crate::pager::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::root_callers::presented();
     // (The event census's frame, before the memory hooks' too.)
