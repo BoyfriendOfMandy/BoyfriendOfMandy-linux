@@ -1,0 +1,402 @@
+//! The streaming pager's hand-outs from an arena of the layer's, and
+//! streamed buffers as pieces of the layer's own buffers (`VICTORY_PAGER=1`,
+//! or `VICTORY_LARP=1` for every part of the redesign; off without them:
+//! the title as it is): the build's table, and the switch.
+//!
+//! What the hooks do is said where their handlers are (victory-hle
+//! `pager_front`), and what the layer does with what they hand on in
+//! victory-gpu `pager` and `pieces`. This module holds where they go: each
+//! site an offset, a length and a BLAKE3 hash of the title's bytes there
+//! (never the bytes), each patch's new bytes (our own instructions, the
+//! same length as the title's), and the numbers the handlers read (offsets
+//! of the title's globals and of the functions they call, offsets of fields
+//! in the title's objects). Offsets, lengths and numbers from the larp
+//! project's table of this build (`larp-game/src/hooks.rs`, `Pieces`,
+//! `StreamPager`, `StreamedChunks`; GPL-3.0, as this program is); the hashes
+//! are of the bytes that table names.
+//!
+//! The group goes in whole or not at all (`crate::detour::place_all`): a
+//! pager half replaced would have two allocators hand out the same memory,
+//! and half of the pieces' hooks would bind a piece's address where the
+//! title reads memory. Its switch is read once, before the title runs, and
+//! is not turned by `VICTORY_AB`: the memory's layout changes from the first
+//! frame on, and cannot change back.
+
+use crate::detour::{Patch, Site};
+
+/// The build the table is for (1.0.2.1, by the first half of the BLAKE3 of
+/// its executable).
+pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27b";
+
+/// Four pushes (r15, r14, r13, r12).
+const FOUR_PUSHES: &str = "e1eb1ca684404cc7b0f3385d7725c2675f6f0af8917f757a7fdd72b02d6777b5";
+/// Three pushes (r15, r14, r13).
+const THREE_PUSHES: &str = "3d55bbeaa91b99fa1f77dc3760e16341f2c05e8b8fa53ad4b9eae157f11b439a";
+/// Four pushes (r14, rsi, rdi, rbx).
+const FOUR_SHORT_PUSHES: &str = "5fd475451c47f0c5acf3fc5659256478e10ff502a00080a91812511445c5038a";
+/// Three pushes (r15, r14, rsi).
+const THREE_SHORT_PUSHES: &str = "d3054988057827112789262b7a10bc61c8c6ed72a3f6ef7ae7f4bfab90de3b1a";
+
+/// `xmem_pager_init(window size, pool size) -> bool`, detoured: it runs as
+/// it was (the windows, the pool of physical pages, the copy queue: the
+/// title's mip streaming keeps them), then the arena and the pieces'
+/// address range are reserved beside its windows.
+pub const PAGER_INIT: Site = Site { at: 0x1E6_C110, len: 8, hash: FOUR_PUSHES, rip_relative: &[] };
+/// `xmem_pager_alloc_resource_map(commands, map) -> bool`, replaced.
+pub const ALLOC_MAP: Site = Site { at: 0x14_C640, len: 5, hash: FOUR_SHORT_PUSHES, rip_relative: &[] };
+/// `xmem_pager_free_resource_map(commands, map)`, replaced.
+pub const FREE_MAP: Site = Site { at: 0x4F8_ED40, len: 6, hash: THREE_PUSHES, rip_relative: &[] };
+/// `xmem_pager_span_encode(address, size) -> span`, detoured: an address
+/// of the arena or of a piece has no span of pool pages (0: the read names
+/// its destination by address); others are the title's.
+pub const SPAN_ENCODE: Site = Site { at: 0x4FF_D920, len: 5, hash: FOUR_SHORT_PUSHES, rip_relative: &[] };
+
+/// `gbuf_create_resource(buffer, init) -> byte`, replaced.
+pub const CREATE: Site = Site { at: 0x6_DC20, len: 5, hash: THREE_SHORT_PUSHES, rip_relative: &[] };
+/// `tex_lock(lock) -> byte`, replaced.
+pub const LOCK: Site = Site { at: 0x512_1690, len: 6, hash: THREE_PUSHES, rip_relative: &[] };
+/// The graphics and compute root view setters, replaced (the same sites
+/// `crate::root_sizes` detours otherwise: never both).
+pub const GRAPHICS_ROOT_VIEW: Site = crate::root_sizes::GRAPHICS.site;
+pub const COMPUTE_ROOT_VIEW: Site = crate::root_sizes::COMPUTE.site;
+/// `xmem_bvh_title_geometry_from_drawable_q(out, geometry, opaque, own
+/// format)`, replaced.
+pub const BVH_GEOMETRY: Site = Site { at: 0x4EE_0430, len: 5, hash: THREE_SHORT_PUSHES, rip_relative: &[] };
+/// `gbuf_uav_alias_slot_create_q(slot, key, source) -> byte`, replaced.
+pub const UAV_ALIAS: Site = Site { at: 0x6E_B570, len: 5, hash: FOUR_SHORT_PUSHES, rip_relative: &[] };
+/// The three functions that write a vertex-buffer editor copy's vertices
+/// (`gbuf_vertex_copy_fill_q`, `gbuf_vertex_copy_fill_from_editor_q`,
+/// `gbuf_vertex_copy_fill_b_q`), detoured: after each, the copy's bytes go
+/// up into its piece again.
+pub const FILLS: [Site; 3] = [
+    Site { at: 0x9B_1CC0, len: 8, hash: FOUR_PUSHES, rip_relative: &[] },
+    Site { at: 0xF8_33E0, len: 8, hash: FOUR_PUSHES, rip_relative: &[] },
+    Site { at: 0x336_1680, len: 8, hash: FOUR_PUSHES, rip_relative: &[] },
+];
+
+/// `mov rdx, [rax+18h]`, read as `[rax+38h]`.
+const RAX: &str = "68be128b835f298ec8e661cac49819fed4eeaddd1f23fd5608b10301aa6024c4";
+/// `mov rdx, [r9+18h]`.
+const R9: &str = "336f504d4d63f32711cd4f280759bbdb4708bf58055cbd4664700d6a42f047bc";
+/// `mov rdx, [rsi+18h]`.
+const RSI: &str = "e80021e4866f6dc0d10d8bba4930bf47227330fcfb7e0d6cb130a6c3af67c93d";
+/// `mov rdx, [r15+18h]`.
+const R15: &str = "65df3699478d059e36a147aa2c01424fbabbecb0b66d00c4ded0a2f8f83e0d8a";
+/// `mov rdx, [rdi+18h]`.
+const RDI: &str = "e20b58dc3cb9404f857f2c219904a94b45e9b23370273d37a52d52eb200b7c74";
+/// `mov rdx, [r12+18h]` (a SIB byte: the displacement at +4).
+const R12: &str = "a1462f2d03f8b8b347202740110649dea58cdf7aea940c9c2ffa05a126582437";
+
+/// The thirteen loads of a buffer object's memory (+0x18) as the address
+/// handed to a root view setter, each made to load its GPU address (+0x38)
+/// instead: the same instruction with the displacement 0x38.
+pub const LOADS: [Patch; 13] = [
+    Patch { at: 0x3_3EF9, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+    Patch { at: 0x3_433E, len: 4, hash: R9, new: &[0x49, 0x8B, 0x51, 0x38] },
+    Patch { at: 0x9D_3995, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+    Patch { at: 0xEF_5F6F, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+    Patch { at: 0x142_01C5, len: 4, hash: RSI, new: &[0x48, 0x8B, 0x56, 0x38] },
+    Patch { at: 0x39D_B069, len: 4, hash: R15, new: &[0x49, 0x8B, 0x57, 0x38] },
+    Patch { at: 0x39D_B2F6, len: 4, hash: RDI, new: &[0x48, 0x8B, 0x57, 0x38] },
+    Patch { at: 0x3A0_0EFC, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+    Patch { at: 0x43C_5937, len: 5, hash: R12, new: &[0x49, 0x8B, 0x54, 0x24, 0x38] },
+    Patch { at: 0x4B9_5C27, len: 4, hash: RDI, new: &[0x48, 0x8B, 0x57, 0x38] },
+    Patch { at: 0x4E9_6CBB, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+    Patch { at: 0x4F8_01C6, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+    Patch { at: 0x325_A33B, len: 4, hash: RAX, new: &[0x48, 0x8B, 0x50, 0x38] },
+];
+
+/// Where the title keeps the pager's lock and counters and its windows,
+/// by offset in the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pager {
+    /// `g_xmem_pager_lock` and the functions that take and give it
+    /// (`fn(&lock)`).
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// `g_mem_stream_pool_used`, `g_mem_stream_pool_budget` (eight bytes
+    /// each), `g_mem_stream_starved` (a byte), the used count's peak (eight
+    /// bytes).
+    pub used: usize,
+    pub budget: usize,
+    pub starved: usize,
+    pub peak: usize,
+    /// The windows the boot reserved and their size (`xmem_init_memtype_heaps`).
+    pub prereserved: usize,
+    pub prereserved_size: usize,
+    /// Window A's base (the processor's), the windows' size, window B's
+    /// base (the card's).
+    pub window_a: usize,
+    pub window_size: usize,
+    pub window_b: usize,
+}
+
+pub const PAGER: Pager = Pager {
+    lock: 0x71B_FAD8,
+    lock_fn: 0x4B40,
+    unlock_fn: 0x4D9_DAB0,
+    used: 0x98D_26D8,
+    budget: 0x9C3_E060,
+    starved: 0x98D_26D0,
+    peak: 0x75D_DB98,
+    prereserved: 0x71B_F970,
+    prereserved_size: 0x71B_F980,
+    window_a: 0x9E1_DAC0,
+    window_size: 0x9E1_DAC8,
+    window_b: 0x9E1_DAD0,
+};
+
+/// The title functions the pieces' replacements call, by offset in the
+/// image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Calls {
+    /// `xmem_alloc_gpu_memory(gpu kind, cpu kind, size, align) -> memory`.
+    pub alloc_gpu_memory: usize,
+    /// `xmem_free_gpu_memory(cpu kind, memory)`.
+    pub free_gpu_memory: usize,
+    /// `gbuf_wants_d3d_resource(buffer) -> byte`.
+    pub wants_d3d_resource: usize,
+    /// `rdev_check_hresult_fatal_q(hr)`.
+    pub check_hresult: usize,
+    /// `desc_view_pool_alloc_thunk(out)`: a slot of the view pool.
+    pub view_pool_alloc: usize,
+    /// `gctx_transient_page_release_ref(context, page) -> byte`.
+    pub transient_page_release: usize,
+    /// `tex_get_plane_layout_cached(out, desc, bind, swizzle, plane)`.
+    pub plane_layout: usize,
+    /// `d3dx_format_bits_per_element_q(format) -> bits`.
+    pub bits_per_element: usize,
+    /// `gbuf_new_rw(count, stride, cpu kind, init, bind, gpu kind, format,
+    /// format2, owner) -> buffer`.
+    pub new_rw: usize,
+    /// `gbuf_uav_alias_slot_make_views_q(views, buffer)`, the views'
+    /// release, `gbuf_release_q(buffer)`.
+    pub alias_make_views: usize,
+    pub alias_views_release: usize,
+    pub buffer_release: usize,
+}
+
+/// The pieces' numbers: the calls, the globals and the recording contexts'
+/// fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pieces {
+    pub calls: Calls,
+    /// `g_rdev_device` (its method +0x428 makes a resource at an address),
+    /// `g_rdev_device_main` (byte +0x18: its method +0x88 writes a constant
+    /// view record), the resource interface's identifier, the buffer
+    /// description's shape qword.
+    pub device: usize,
+    pub device_main: usize,
+    pub resource_iid: usize,
+    pub buffer_desc: usize,
+    /// The vtables of a buffer placed in a streamed resource and of a
+    /// vertex buffer (for the counts by kind).
+    pub placed_vtable: usize,
+    pub vertex_vtable: usize,
+    /// In the graphics context: the root view's address and size, the dirty
+    /// byte (bit 0x10), the transient page whose reference the setter lets
+    /// go. In the compute context: the address, the size, the dirty byte.
+    pub graphics_address_at: usize,
+    pub graphics_size_at: usize,
+    pub graphics_dirty_at: usize,
+    pub graphics_page_at: usize,
+    pub compute_address_at: usize,
+    pub compute_size_at: usize,
+    pub compute_dirty_at: usize,
+}
+
+pub const PIECES: Pieces = Pieces {
+    calls: Calls {
+        alloc_gpu_memory: 0x247_4690,
+        free_gpu_memory: 0x10_86B0,
+        wants_d3d_resource: 0x55A_C2B0,
+        check_hresult: 0x4E9_B660,
+        view_pool_alloc: 0x6_DE60,
+        transient_page_release: 0x4DA_9F50,
+        plane_layout: 0x512_1980,
+        bits_per_element: 0x4D9_F3C0,
+        new_rw: 0x6E_BAA0,
+        alias_make_views: 0x6E_B6B0,
+        alias_views_release: 0x119_0230,
+        buffer_release: 0x4FA_F600,
+    },
+    device: 0x75D_F048,
+    device_main: 0x875_9D00,
+    resource_iid: 0x63F_A690,
+    buffer_desc: 0x615_C080,
+    placed_vtable: 0x61E_0350,
+    vertex_vtable: 0x65F_6FB0,
+    graphics_address_at: crate::root_sizes::GRAPHICS.address_at,
+    graphics_size_at: crate::root_sizes::GRAPHICS.size_at,
+    graphics_dirty_at: 0x24,
+    graphics_page_at: 0x4_7A00,
+    compute_address_at: crate::root_sizes::COMPUTE.address_at,
+    compute_size_at: crate::root_sizes::COMPUTE.size_at,
+    compute_dirty_at: 0x1_252C,
+};
+
+/// Every function site of the group, named (the patches are [`LOADS`]).
+pub fn sites() -> [(&'static str, &'static Site); 13] {
+    [
+        ("xmem_pager_init", &PAGER_INIT),
+        ("xmem_pager_alloc_resource_map", &ALLOC_MAP),
+        ("xmem_pager_free_resource_map", &FREE_MAP),
+        ("xmem_pager_span_encode", &SPAN_ENCODE),
+        ("gbuf_create_resource", &CREATE),
+        ("tex_lock", &LOCK),
+        ("gctx_set_root_srv", &GRAPHICS_ROOT_VIEW),
+        ("cctx_set_root_srv", &COMPUTE_ROOT_VIEW),
+        ("xmem_bvh_title_geometry_from_drawable_q", &BVH_GEOMETRY),
+        ("gbuf_uav_alias_slot_create_q", &UAV_ALIAS),
+        ("gbuf_vertex_copy_fill_q", &FILLS[0]),
+        ("gbuf_vertex_copy_fill_from_editor_q", &FILLS[1]),
+        ("gbuf_vertex_copy_fill_b_q", &FILLS[2]),
+    ]
+}
+
+/// Whether the group is to be placed, from the values of `VICTORY_PAGER`
+/// and `VICTORY_LARP`: either `1`. Nothing else turns it on (`VICTORY_AB`
+/// cannot: the memory's layout is set from the first frame).
+pub fn wanted_from(pager: Option<&str>, larp: Option<&str>) -> bool {
+    let one = |v: Option<&str>| v.map(str::trim) == Some("1");
+    one(pager) || one(larp)
+}
+
+/// Whether the group is to be placed (the switches read once).
+pub fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        wanted_from(var("VICTORY_PAGER").as_deref(), var("VICTORY_LARP").as_deref())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detour::{patch_well_formed, replaceable, well_formed};
+
+    #[test]
+    fn the_group_goes_in_only_with_its_switch_or_every_part_and_never_by_the_ab() {
+        assert!(!wanted_from(None, None), "off by default: the title as it is");
+        for v in ["", "0", "yes", "2", "10,VICTORY_PAGER"] {
+            assert!(!wanted_from(Some(v), Some(v)), "{v:?}");
+        }
+        assert!(wanted_from(Some("1"), None));
+        assert!(wanted_from(Some(" 1 "), None));
+        assert!(wanted_from(None, Some("1")), "VICTORY_LARP=1: every part");
+        // `wanted` reads no other variable: an A/B naming the switch is no
+        // value of it (the test above passes it as one and is refused).
+    }
+
+    /// The detoured sites can be detoured, the replaced ones replaced, the
+    /// patches placed: each as it is written, with a hash and no bytes.
+    #[test]
+    fn every_site_and_patch_is_well_formed() {
+        for site in [&PAGER_INIT, &SPAN_ENCODE, &FILLS[0], &FILLS[1], &FILLS[2]] {
+            assert_eq!(well_formed(site), Ok(()), "{site:?}");
+        }
+        for (name, site) in sites() {
+            assert_eq!(replaceable(site), Ok(()), "{name}");
+        }
+        for patch in &LOADS {
+            assert_eq!(patch_well_formed(patch), Ok(()), "{patch:?}");
+        }
+    }
+
+    /// No two hooks write the same bytes: the group is checked as a whole
+    /// before anything is written (`crate::detour::check_all` refuses an
+    /// overlap), and this table must never be refused for that.
+    #[test]
+    fn no_two_hooks_of_the_group_meet() {
+        let mut spans: Vec<(usize, usize)> = sites().iter().map(|(_, s)| (s.at, s.len)).collect();
+        spans.extend(LOADS.iter().map(|p| (p.at, p.len)));
+        spans.sort_unstable();
+        assert_eq!(spans.len(), 26);
+        for pair in spans.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{:#x} meets {:#x}", pair[0].0, pair[1].0);
+        }
+    }
+
+    /// Each load is rewritten to the same instruction with the displacement
+    /// 0x38 for 0x18, its last byte: the new bytes differ from the title's
+    /// in that byte alone, so their hash is not the site's (negative
+    /// control: a patch that wrote the title's own bytes would hash the
+    /// same).
+    #[test]
+    fn each_load_becomes_the_same_load_of_the_gpu_address() {
+        for patch in &LOADS {
+            let mut old = patch.new.to_vec();
+            assert_eq!(old.last(), Some(&0x38), "{patch:?}");
+            *old.last_mut().unwrap() = 0x18;
+            assert_eq!(blake3::hash(&old).to_hex().as_str(), patch.hash, "the title's bytes are the new ones with 0x18");
+            assert_ne!(blake3::hash(patch.new).to_hex().as_str(), patch.hash);
+            assert_eq!(patch.new[1], 0x8B, "a load");
+        }
+    }
+
+    /// The root view setters are the ones `crate::root_sizes` would detour,
+    /// so the two can be told apart at install (never both).
+    #[test]
+    fn the_root_view_setters_are_the_root_sizes_sites() {
+        assert_eq!(GRAPHICS_ROOT_VIEW, crate::root_sizes::GRAPHICS.site);
+        assert_eq!(COMPUTE_ROOT_VIEW, crate::root_sizes::COMPUTE.site);
+        assert_eq!(PIECES.graphics_address_at, 0xDA40);
+        assert_eq!(PIECES.compute_size_at, 0xDAE0);
+    }
+
+    /// The windows' globals are three qwords side by side (A, size, B), and
+    /// no two of the numbers the handlers read name the same global.
+    #[test]
+    fn the_numbers_are_apart() {
+        assert_eq!((PAGER.window_size, PAGER.window_b), (PAGER.window_a + 8, PAGER.window_a + 16));
+        let mut globals = vec![
+            PAGER.lock,
+            PAGER.used,
+            PAGER.budget,
+            PAGER.starved,
+            PAGER.peak,
+            PAGER.prereserved,
+            PAGER.prereserved_size,
+            PAGER.window_a,
+            PAGER.window_size,
+            PAGER.window_b,
+            PIECES.device,
+            PIECES.device_main,
+            PIECES.resource_iid,
+            PIECES.buffer_desc,
+            PIECES.placed_vtable,
+            PIECES.vertex_vtable,
+        ];
+        let n = globals.len();
+        globals.sort_unstable();
+        globals.dedup();
+        assert_eq!(globals.len(), n);
+        let c = PIECES.calls;
+        let mut calls = vec![
+            PAGER.lock_fn,
+            PAGER.unlock_fn,
+            c.alloc_gpu_memory,
+            c.free_gpu_memory,
+            c.wants_d3d_resource,
+            c.check_hresult,
+            c.view_pool_alloc,
+            c.transient_page_release,
+            c.plane_layout,
+            c.bits_per_element,
+            c.new_rw,
+            c.alias_make_views,
+            c.alias_views_release,
+            c.buffer_release,
+        ];
+        let n = calls.len();
+        calls.sort_unstable();
+        calls.dedup();
+        assert_eq!(calls.len(), n);
+        // No function the handlers call is one the group hooks.
+        for (name, site) in sites() {
+            assert!(!calls.contains(&site.at), "{name}");
+        }
+    }
+}
