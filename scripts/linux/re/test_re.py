@@ -277,6 +277,8 @@ class VictorySh(unittest.TestCase):
         self.assertEqual(
             self.command("replay", os.path.join(self.d, "captures"), "--prune-check"),
             f"command  {self.d}/proton/files/bin/wine {self.exe} replay {z}\\captures --prune-check")
+        self.assertEqual(self.command("translate", os.path.join(self.d, "title"), "--jobs", "8"),
+                         f"command  {self.d}/proton/files/bin/wine {self.exe} translate {z}\\title --jobs 8")
         self.assertEqual(self.command("re", "hazards", "C:\\s\\a.vre", "--frame", "300"),
                          f"command  {self.d}/proton/files/bin/wine {self.exe} re hazards C:\\s\\a.vre --frame 300")
 
@@ -284,7 +286,7 @@ class VictorySh(unittest.TestCase):
         for args in ([], ["run", "/some/title.exe"], ["play"], ["--execute"]):
             with self.subTest(args=args):
                 done = run(["bash", VICTORY_SH, "--dry-run", *args], self.env, 2)
-                self.assertIn("re or replay", done.stderr)
+                self.assertIn("re, replay or translate", done.stderr)
         env = dict(self.env)
         del env["PROTON"]
         self.assertNotEqual(run(["bash", VICTORY_SH, "--dry-run", "re", "info", "a.vre"], env).returncode, 0)

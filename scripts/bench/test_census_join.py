@@ -153,6 +153,28 @@ class Report(unittest.TestCase):
         self.assertEqual([r["stage"] for r in rows if r["rank"] == "2"], ["Vs", "Ps"])
         self.assertEqual(rows[-1]["form"], "(no form: an older census)")
 
+    def test_no_names_keeps_hashes_and_forms_and_leaves_out_every_name(self):
+        named = census_join.report(CENSUS, LOG, LIST)
+        bare = census_join.report(CENSUS, LOG, LIST, names=False)
+        self.assertEqual(len(bare), len(named))
+        self.assertEqual(bare[2], "       Cs 22222222: wide fallback+wave-wide branches, wave 32, 2400 insts, 24 "
+                                  "barriers, 40 wave ops, exact: fcmp 10 minmax 6")
+        text = "\n".join(bare)
+        for name in ("CS_Light_Tiles", "VS_Mesh", "PS_Mesh"):
+            self.assertIn(name, "\n".join(named))
+            self.assertNotIn(name, text)
+        self.assertEqual(bare[bare.index("card time by form:"):], named[named.index("card time by form:"):])
+        rows = census_join.report(CENSUS, LOG, LIST, tsv=True, names=False)
+        head = rows[0].split("\t")
+        self.assertEqual({dict(zip(head, r.split("\t")))["name"] for r in rows[1:]}, {""})
+
+    def test_main_without_names(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            census_join.main([CENSUS, LOG, "--list", LIST, "--no-names"])
+        self.assertIn("Cs 22222222: wide fallback+wave-wide branches", out.getvalue())
+        self.assertNotIn("CS_Light_Tiles", out.getvalue())
+
     def test_a_log_without_timing(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "run.log")

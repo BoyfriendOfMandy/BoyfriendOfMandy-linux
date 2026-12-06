@@ -204,8 +204,8 @@ def find(stage, h, by_hash, by_code, duplicates):
     return p
 
 
-def program_text(stage, h, p):
-    """A program's part of a pipeline's line."""
+def program_text(stage, h, p, names=True):
+    """A program's part of a pipeline's line (`names`: with the program's name from its census label)."""
     if p is None:
         return f"{stage} {h[:8]}: no census line"
     n = p.number
@@ -217,7 +217,7 @@ def program_text(stage, h, p):
         f"{n('barrier')} barriers" if n("barrier") else "",
         f"{n('wave_op')} wave ops" if n("wave_op") else "",
         f"exact: {exact}" if exact else "",
-        p.name,
+        p.name if names else "",
     ]
     return ", ".join(x for x in parts if x)
 
@@ -231,8 +231,9 @@ def form_key(programs):
     return "graphics: " + " / ".join(f"{stage} {p.form() if p else 'no census line'}" for stage, _, p in programs)
 
 
-def report(census_path, log_path, list_path=None, batches=1, top=40, tsv=False):
-    """The report's lines."""
+def report(census_path, log_path, list_path=None, batches=1, top=40, tsv=False, names=True):
+    """The report's lines. `names`: False leaves out each program's name (its census label names the title's
+    file it came from, which is not to leave the PC); the hashes stay."""
     by_hash, by_code = read_census(census_path)
     duplicates = read_list(list_path) if list_path else {}
     timing = read_timing(log_path)
@@ -266,13 +267,13 @@ def report(census_path, log_path, list_path=None, batches=1, top=40, tsv=False):
                 out.append("\t".join([str(rank), f"{r.ms:.3f}", f"{share:.1f}", f"{r.commands:.1f}", f"{each:.0f}",
                                       f"{r.longest:.3f}", f"{r.batches}/{len(taken)}", "+".join(sorted(r.words)),
                                       r.pipeline, stage, h, p.form() if p else "", f("wave"), f("total"), f("barrier"),
-                                      f("wave_op"), f("guard_select"), *(f(k) for k in EXACT), p.name if p else ""]))
+                                      f("wave_op"), f("guard_select"), *(f(k) for k in EXACT), p.name if p and names else ""]))
             continue
         named = f", named in {r.batches} of {len(taken)}" if len(taken) > 1 else ""
         out.append(f"{rank:>3}. {r.ms:6.2f} ms ({share:4.1f}%) in {r.commands:.1f} commands ({each:.0f} us each, "
                    f"the longest {r.longest:.2f} ms{named}): {'+'.join(sorted(r.words))} [{r.pipeline}]")
         for stage, h, p in programs:
-            out.append("       " + program_text(stage, h, p))
+            out.append("       " + program_text(stage, h, p, names))
     if not tsv:
         out.append("card time by form:")
         for key, (ms, n) in sorted(by_form.items(), key=lambda kv: (-kv[1][0], kv[0])):
@@ -289,10 +290,12 @@ def main(argv=None):
     p.add_argument("--batches", type=int, default=1, help="the last N timing batches (default 1)")
     p.add_argument("--top", type=int, default=40, help="pipelines shown (default 40; the by-form sums take all)")
     p.add_argument("--tsv", action="store_true", help="the rows tab-separated, a program a row")
+    p.add_argument("--no-names", action="store_true",
+                   help="leave out the programs' names (they name the title's files): what may be sent off the PC")
     args = p.parse_args(argv)
     if args.batches < 1:
         p.error("--batches is at least 1")
-    sys.stdout.write("\n".join(report(args.census, args.log, args.list, args.batches, args.top, args.tsv)) + "\n")
+    sys.stdout.write("\n".join(report(args.census, args.log, args.list, args.batches, args.top, args.tsv, not args.no_names)) + "\n")
 
 
 if __name__ == "__main__":
