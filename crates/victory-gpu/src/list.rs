@@ -1939,9 +1939,14 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        // (`VICTORY_ROOT_CALLERS=1`: which title function binds it, sampled; one load without it.)
+        #[cfg(feature = "diagnostics")]
+        crate::root_callers::bound(true, slot);
         with_binding(this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::root_callers::bound(false, slot);
         with_binding(this, |s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
