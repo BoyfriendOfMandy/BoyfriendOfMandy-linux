@@ -513,6 +513,12 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
+            // `VICTORY_HOST_NVIDIA=1`: translate as for an NVIDIA card, as a run on one does once it has seen the
+            // adapter (`VICTORY_HOST_FLOAT`'s forms are written only for such a card). The census join
+            // (`scripts/linux/re/census.sh`) needs it, or the forms it reports are not the ones the run drew with.
+            if std::env::var_os("VICTORY_HOST_NVIDIA").is_some_and(|v| v == "1") {
+                victory_shader::emit::set_host_nvidia(true);
+            }
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }

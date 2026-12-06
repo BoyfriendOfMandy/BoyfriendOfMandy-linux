@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Runs a subcommand of victory.exe that needs no title under the Proton build's Wine: `victory re ...` (the
-# harness's reports, docs/reverse-engineering.md) and `victory replay ...` (a captured frame run again,
-# docs/replay.md). victory.exe is a Windows program; this is how its command line is reached on Linux.
+# Runs a subcommand of victory.exe that needs no title running under the Proton build's Wine: `victory re ...`
+# (the harness's reports, docs/reverse-engineering.md), `victory replay ...` (a captured frame run again,
+# docs/replay.md) and `victory translate ...` (the title's shaders through the translator, with no game started:
+# census.sh beside this). victory.exe is a Windows program; this is how its command line is reached on Linux.
 #
 #   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-15 \
 #   scripts/linux/re/victory.sh [--dry-run] re report /path/to/re-*.vre -o /path/to/reports/first
 #   scripts/linux/re/victory.sh replay /path/to/captures --prune-check
+#   scripts/linux/re/victory.sh translate /path/to/the/title/folder
 #
 # Every argument that is an absolute Linux path is handed over as Wine's name for it (Z:\...), as play.sh does
 # for its own. It runs in play.sh's prefix (made by play.sh's first run) with play.sh's Wine and driver
@@ -25,8 +27,8 @@ case "${1:-}" in
     --dry-run) DRY=1; shift ;;
 esac
 case "${1:-}" in
-    re|replay) ;;
-    *) echo "ERROR: a subcommand that needs no title: re or replay (see --help)" >&2; exit 2 ;;
+    re|replay|translate) ;;
+    *) echo "ERROR: a subcommand that needs no title running: re, replay or translate (see --help)" >&2; exit 2 ;;
 esac
 
 : "${PROTON:?set PROTON to a Proton or GE-Proton folder}"

@@ -277,6 +277,8 @@ class VictorySh(unittest.TestCase):
         self.assertEqual(
             self.command("replay", os.path.join(self.d, "captures"), "--prune-check"),
             f"command  {self.d}/proton/files/bin/wine {self.exe} replay {z}\\captures --prune-check")
+        self.assertEqual(self.command("translate", os.path.join(self.d, "title"), "--jobs", "8"),
+                         f"command  {self.d}/proton/files/bin/wine {self.exe} translate {z}\\title --jobs 8")
         self.assertEqual(self.command("re", "hazards", "C:\\s\\a.vre", "--frame", "300"),
                          f"command  {self.d}/proton/files/bin/wine {self.exe} re hazards C:\\s\\a.vre --frame 300")
 
@@ -284,7 +286,7 @@ class VictorySh(unittest.TestCase):
         for args in ([], ["run", "/some/title.exe"], ["play"], ["--execute"]):
             with self.subTest(args=args):
                 done = run(["bash", VICTORY_SH, "--dry-run", *args], self.env, 2)
-                self.assertIn("re or replay", done.stderr)
+                self.assertIn("re, replay or translate", done.stderr)
         env = dict(self.env)
         del env["PROTON"]
         self.assertNotEqual(run(["bash", VICTORY_SH, "--dry-run", "re", "info", "a.vre"], env).returncode, 0)
@@ -305,6 +307,83 @@ class VictorySh(unittest.TestCase):
         run(["bash", VICTORY_SH, "re", "info", "a.vre"], dict(self.env, NET="1"), 7)
         with open(seen) as f:
             self.assertEqual(f.read(), f"{self.exe} re info a.vre\n")
+
+
+# -- census.sh -----------------------------------------------------------------------------------------------------
+
+CENSUS_SH = os.path.join(HERE, "census.sh")
+REPO = os.path.join(HERE, "..", "..", "..")
+
+
+def census_switches():
+    """What census.sh sets of the switches the shader cache keys on (`KEYED`), as `NAME=value`."""
+    import re as _re
+    with open(CENSUS_SH) as f:
+        text = f.read()
+    with open(os.path.join(REPO, "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
+        keyed = set(_re.findall(r'"(VICTORY_[A-Z0-9_]+)"', _re.search(r"KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), _re.S).group(1)))
+    exported = dict(_re.findall(r"\b(VICTORY_[A-Z0-9_]+)=(\S+)", " ".join(l for l in text.splitlines() if l.startswith("export "))))
+    return keyed, exported
+
+
+class CensusSh(unittest.TestCase):
+    def test_the_translation_switches_are_those_a_run_has(self):
+        # Every switch the shader cache keys on that play.sh or the launcher sets is set here to the same value,
+        # and nothing else of the keyed ones: a census taken otherwise reports forms the run did not draw with.
+        import re as _re
+        keyed, exported = census_switches()
+        with open(os.path.join(REPO, "scripts", "linux", "play.sh")) as f:
+            play_sh = dict(_re.findall(r'^\s*default (VICTORY_[A-Z0-9_]+) "?([^"\s]*)"?', f.read(), _re.M))
+        with open(os.path.join(REPO, "apps", "victory", "src", "play.rs")) as f:
+            launcher = dict(_re.findall(r'\("(VICTORY_[A-Z0-9_]+)",\s*"([^"]*)"\)', f.read()))
+        wanted = {k: v for k, v in {**launcher, **play_sh}.items() if k in keyed}
+        self.assertTrue(wanted, "the launcher and play.sh set some keyed switches")
+        self.assertEqual({k: v for k, v in exported.items() if k in keyed}, wanted)
+        # The host as an NVIDIA card with 32-lane waves (the run learns both from the adapter).
+        self.assertEqual((exported.get("VICTORY_HOST_WAVE"), exported.get("VICTORY_HOST_NVIDIA")), ("32", "1"))
+
+    def test_it_wants_a_folder_and_a_timing_log(self):
+        d = tmpdir(self)
+        env = clean_env(VL_HOME=os.path.join(d, "vl"), PROTON=os.path.join(d, "proton"))
+        self.assertIn("usage", run(["bash", CENSUS_SH], env, 2).stderr)
+        self.assertIn("no folder", run(["bash", CENSUS_SH, os.path.join(d, "none"), os.path.join(d, "x.log")], env, 1).stderr)
+        os.makedirs(os.path.join(d, "title"))
+        log = write(d, "run.log", "a play log without timing\n")
+        done = run(["bash", CENSUS_SH, os.path.join(d, "title"), log], env, 1)
+        self.assertIn("VICTORY_GPU_TIMING=1", done.stderr)
+
+    def test_the_join_is_printed_without_names_and_the_rest_stays(self):
+        # A stand-in for victory.sh: it writes a census line where VICTORY_SHADER_CENSUS (Wine's name) points and a
+        # list line naming a title file; the join printed holds the hash and the form, never the file's name.
+        d = tmpdir(self)
+        fake = os.path.join(d, "re")
+        os.makedirs(fake)
+        for name in ("census.sh", "lib.sh"):
+            with open(os.path.join(HERE, name)) as f:
+                write(fake, name, f.read())
+        os.symlink(os.path.join(REPO, "scripts"), os.path.join(d, "scripts"))
+        tree = os.path.join(d, "tree")
+        os.makedirs(os.path.join(tree, "scripts", "linux"))
+        os.symlink(fake, os.path.join(tree, "scripts", "linux", "re"))
+        os.symlink(os.path.join(REPO, "scripts", "bench"), os.path.join(tree, "scripts", "bench"))
+        write(fake, "victory.sh",
+              "#!/bin/sh\n"
+              "out=$(printf '%s' \"${VICTORY_SHADER_CENSUS#Z:}\" | tr '\\\\' /)\n"
+              "printf 'title/secret_name.bin #1111111111111111 ~2222222222222222 Cs\\twave64=1\\tform=paired\\twave=32\\ttotal=900\\n' >> \"$out\"\n"
+              "echo 'ok title/secret_name.bin'\n")
+        os.chmod(os.path.join(fake, "victory.sh"), 0o755)
+        os.makedirs(os.path.join(d, "title"))
+        log = write(d, "run.log",
+                    "2026-12-06T00:00:00Z INFO victory_gpu::host: card time by command (the last): 1 kinds together: "
+                    "2.0 ms a frame; by first word: dispatch 2.0 ms in 1\n"
+                    "  2.00 ms in 1.0 a frame (longest 2.00): dispatch [compute 1111111111111111]\n")
+        vl = os.path.join(d, "vl")
+        done = run(["bash", os.path.join(tree, "scripts", "linux", "re", "census.sh"), os.path.join(d, "title"), log],
+                   clean_env(VL_HOME=vl, PROTON=os.path.join(d, "proton")), 0)
+        self.assertIn("census: 1 programs", done.stdout)
+        self.assertNotIn("secret_name", done.stdout + done.stderr)
+        kept = os.listdir(os.path.join(vl, "re", "census"))
+        self.assertEqual(sorted(k.split("-", 1)[0] for k in kept), ["census", "list", "translate"])
 
 
 # -- kb-init.sh ----------------------------------------------------------------------------------------------------

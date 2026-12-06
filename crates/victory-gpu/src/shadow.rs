@@ -3072,19 +3072,26 @@ fn gpu_readonly_bounds(all: &[(u64, u64)]) {
 /// memory (`VICTORY_GPU_RO_SKIP=1`; off by default: all of the declared
 /// range, as before). Off with [`gpu_ro_check`], which needs the whole range
 /// compared.
+///
+/// `VICTORY_AB` can turn it while the title runs (diagnostics builds): each
+/// declaration asks it again ([`Shadow::shader_writes`]), and a range declared
+/// whole while it is off is only more to compare, never less.
 pub(crate) fn gpu_ro_skip() -> bool {
     #[cfg(test)]
     if let Some(on) = GPU_RO_SKIP_IN_TEST.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("GPU-read-only title memory is left out of what shaders are declared to write (VICTORY_GPU_RO_SKIP)");
-        }
-        on
-    })
+    if gpu_ro_check() {
+        return false;
+    }
+    let on = crate::asked_for!("VICTORY_GPU_RO_SKIP");
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("GPU-read-only title memory is left out of what shaders are declared to write (VICTORY_GPU_RO_SKIP)")
+        });
+    }
+    on
 }
 
 #[cfg(test)]
