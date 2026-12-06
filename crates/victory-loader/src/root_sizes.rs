@@ -63,14 +63,19 @@ static ORIGINAL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Where what a setter stored goes: `fn(compute, address, size)`.
 static SINK: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the setters are to be hooked, from the values of
-/// `VICTORY_ROOT_SIZES`, `VICTORY_LARP` and `VICTORY_AB`: either switch `1`,
-/// or the A/B turning `VICTORY_ROOT_SIZES` (it needs the hooks in place to
-/// turn the sizes on and off).
-pub fn wanted_from(root_sizes: Option<&str>, larp: Option<&str>, ab: Option<&str>) -> bool {
-    let one = |v: Option<&str>| v.map(str::trim) == Some("1");
+/// Whether the setters are to be hooked, from the values of `VICTORY_ROOT_SIZES`, `VICTORY_LARP`, `VICTORY_ARCH`
+/// (`victory_core::arch::part`: the part's own `1` or `0`, then `VICTORY_LARP=1`, then `VICTORY_ARCH=new`) and
+/// `VICTORY_AB`: the part on, or the A/B turning `VICTORY_ROOT_SIZES` (it needs the hooks in place to turn the sizes
+/// on and off).
+pub fn wanted_from(
+    root_sizes: Option<&str>,
+    larp: Option<&str>,
+    ab: Option<&str>,
+    arch: victory_core::arch::Arch,
+) -> bool {
     let turned = ab.is_some_and(|ab| ab.split(',').skip(1).any(|s| s.trim() == "VICTORY_ROOT_SIZES"));
-    one(root_sizes) || one(larp) || turned
+    let trimmed = root_sizes.map(str::trim).map(std::ffi::OsStr::new);
+    victory_core::arch::part_from(trimmed, larp.map(str::trim) == Some("1"), arch, true) || turned
 }
 
 /// Whether the setters are to be hooked (the switches read once).
@@ -78,7 +83,12 @@ pub fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        wanted_from(var("VICTORY_ROOT_SIZES").as_deref(), var("VICTORY_LARP").as_deref(), var("VICTORY_AB").as_deref())
+        wanted_from(
+            var("VICTORY_ROOT_SIZES").as_deref(),
+            var("VICTORY_LARP").as_deref(),
+            var("VICTORY_AB").as_deref(),
+            victory_core::arch::arch(),
+        )
     })
 }
 
@@ -159,17 +169,21 @@ mod tests {
 
     #[test]
     fn the_hooks_go_in_only_when_a_switch_or_the_ab_asks() {
-        assert!(!wanted_from(None, None, None), "off by default: the title as it is");
+        use victory_core::arch::Arch;
+        assert!(!wanted_from(None, None, None, Arch::Old), "off by default: the title as it is");
         for v in ["", "0", "yes", "2"] {
-            assert!(!wanted_from(Some(v), Some(v), None), "{v:?}");
+            assert!(!wanted_from(Some(v), Some(v), None, Arch::Old), "{v:?}");
         }
-        assert!(wanted_from(Some("1"), None, None));
-        assert!(wanted_from(Some(" 1 "), None, None));
-        assert!(wanted_from(None, Some("1"), None), "VICTORY_LARP=1: every part");
-        assert!(wanted_from(None, None, Some("10,VICTORY_ROOT_SIZES")));
-        assert!(wanted_from(None, None, Some("10, VICTORY_PAGE_ASK ,VICTORY_ROOT_SIZES")));
-        assert!(!wanted_from(None, None, Some("10,VICTORY_ROOT_SIZES_X")));
-        assert!(!wanted_from(None, None, Some("VICTORY_ROOT_SIZES")), "the first field is the seconds");
+        assert!(wanted_from(Some("1"), None, None, Arch::Old));
+        assert!(wanted_from(Some(" 1 "), None, None, Arch::Old));
+        assert!(wanted_from(None, Some("1"), None, Arch::Old), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(None, None, Some("10,VICTORY_ROOT_SIZES"), Arch::Old));
+        assert!(wanted_from(None, None, Some("10, VICTORY_PAGE_ASK ,VICTORY_ROOT_SIZES"), Arch::Old));
+        assert!(!wanted_from(None, None, Some("10,VICTORY_ROOT_SIZES_X"), Arch::Old));
+        assert!(!wanted_from(None, None, Some("VICTORY_ROOT_SIZES"), Arch::Old), "the first field is the seconds");
+        assert!(wanted_from(None, None, None, Arch::New), "VICTORY_ARCH=new: every part");
+        assert!(!wanted_from(Some("0"), Some("1"), None, Arch::New), "its own 0 wins over both");
+        assert!(wanted_from(Some("0"), None, Some("10,VICTORY_ROOT_SIZES"), Arch::Old), "the A/B needs the hooks");
     }
 
     /// Both sites can be detoured as written, hold hashes only, and name

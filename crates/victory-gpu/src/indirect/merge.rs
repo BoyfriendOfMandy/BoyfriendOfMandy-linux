@@ -44,10 +44,14 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`).
+/// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`; `2`, which `VICTORY_ARCH=new` asks for, joins more
+/// once it is built: until then it is `1`). Anything else is off, as before.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let level = crate::switch::built_level("VICTORY_INDIRECT_MERGE", 1, 0);
+        level >= 1 && crate::switch::prerequisites("VICTORY_INDIRECT_MERGE")
+    })
 }
 
 /// An indirect execution as the joining weighs it.

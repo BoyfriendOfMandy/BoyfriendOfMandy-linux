@@ -68,21 +68,57 @@ macro_rules! asked_for {
     }};
 }
 
-/// `VICTORY_LARP=1`: every part of the memory redesign ported from the larp project on at once (each part also has
-/// its own switch, [`larp_part!`]). Off by default: the layer works as before.
-pub fn larp_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_all_from(std::env::var_os("VICTORY_LARP").as_deref()))
+/// Whether a part of the build plan is on ([`victory_core::arch::part`]): its own variable at `1` or `0` first, then
+/// `VICTORY_LARP=1` for a part ported from the larp project, then `VICTORY_ARCH=new` for any part. Read each call.
+pub fn part(name: &str) -> bool {
+    victory_core::arch::part(name)
 }
 
-/// [`larp_all`] for a value of `VICTORY_LARP`.
-pub fn larp_all_from(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+/// The value of a switch with a level or a list ([`victory_core::arch::level`]): its own, then its value under
+/// `VICTORY_ARCH=new`, then `None` (the reader's default). Read each call.
+pub fn level(name: &str) -> Option<String> {
+    victory_core::arch::level(name)
 }
 
-/// A part of the memory redesign ported from the larp project: off unless its variable is `1` or `VICTORY_LARP=1`
-/// ([`larp_all`]), read once; with `VICTORY_AB` naming it (diagnostics builds), on and off while the title runs,
-/// whatever `VICTORY_LARP` says.
+/// The level a switch's value asks for, as a number: unset is 0, a value that is no number is `junk`, and a level
+/// above `built` (the build plan's next level, not built yet) is read as `built`; with whether it was above.
+pub fn level_number(value: Option<&str>, built: u8, junk: u8) -> (u8, bool) {
+    let asked = match value.map(str::trim) {
+        None => 0,
+        Some(v) => v.parse::<u8>().unwrap_or(junk),
+    };
+    (asked.min(built), asked > built)
+}
+
+/// [`level_number`] of the switch `name` ([`level`]), saying once if a level above `built` was asked for.
+pub fn built_level(name: &'static str, built: u8, junk: u8) -> u8 {
+    let (level, above) = level_number(level(name).as_deref(), built, junk);
+    if above {
+        tracing::warn!("{name}: a level above {built} is not built yet; level {built}");
+    }
+    level
+}
+
+/// Whether `part`'s older switches are what it needs ([`victory_core::arch::missing`]); if not, says once which is
+/// missing and is false.
+pub fn prerequisites(part: &str) -> bool {
+    match victory_core::arch::missing(part) {
+        None => true,
+        Some((needs, what)) => {
+            static SAID: std::sync::Mutex<Vec<(String, &'static str)>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.iter().any(|(p, n)| p == part && *n == needs) {
+                said.push((part.to_owned(), needs));
+                tracing::warn!("{part} needs {needs} {what}: it stays off");
+            }
+            false
+        }
+    }
+}
+
+/// A part of the build plan (the memory redesign ported from the larp project among them): off unless its variable
+/// is `1`, or `VICTORY_LARP=1` for a larp part, or `VICTORY_ARCH=new` ([`part`]; its own `0` wins over both), read
+/// once; with `VICTORY_AB` naming it (diagnostics builds), on and off while the title runs.
 #[macro_export]
 #[doc(hidden)]
 macro_rules! larp_part {
@@ -92,7 +128,7 @@ macro_rules! larp_part {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
                 Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_some_and(|v| v == "1") || $crate::switch::larp_all()),
+                None => Ok($crate::switch::part($name)),
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
@@ -101,19 +137,14 @@ macro_rules! larp_part {
         #[cfg(not(all(windows, feature = "diagnostics")))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os($name).is_some_and(|v| v == "1") || $crate::switch::larp_all())
+            *ON.get_or_init(|| $crate::switch::part($name))
         }
     }};
 }
 
-/// [`larp_part_fixed!`] for a value of its variable and of `VICTORY_LARP` ([`larp_all`]).
-pub fn larp_part_fixed_from(value: Option<&OsStr>, larp: bool) -> bool {
-    value.is_some_and(|v| v == "1") || larp
-}
-
-/// A part of the memory redesign that cannot be turned on and off inside a run (what it makes when it is on is
-/// not what the layer makes without it, and neither can take the other's place while the title runs): off unless
-/// its variable is `1` or `VICTORY_LARP=1` ([`larp_all`]), read once. Unlike [`larp_part!`], `VICTORY_AB` naming
+/// A part of the build plan that cannot be turned on and off inside a run (what it makes when it is on is not what
+/// the layer makes without it, and neither can take the other's place while the title runs): on as [`part`] says,
+/// read once. Unlike [`larp_part!`], `VICTORY_AB` naming
 /// it does not turn it (diagnostics builds say so once in the log): the A/B's phases would differ by nothing.
 #[macro_export]
 #[doc(hidden)]
@@ -125,30 +156,82 @@ macro_rules! larp_part_fixed {
             if $crate::ab::bit($name).is_some() {
                 tracing::warn!(
                     switch = $name,
-                    "VICTORY_AB names a part that cannot be turned inside a run: it goes by its own variable and \
-                     VICTORY_LARP, the same in every phase"
+                    "VICTORY_AB names a part that cannot be turned inside a run: it goes by its own variable, \
+                     VICTORY_LARP and VICTORY_ARCH, the same in every phase"
                 );
             }
-            $crate::switch::larp_part_fixed_from(std::env::var_os($name).as_deref(), $crate::switch::larp_all())
+            $crate::switch::part($name)
         })
     }};
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{larp_all_from, larp_part_fixed_from, value_is_on};
+    use super::value_is_on;
+    use std::ffi::OsStr;
+    use victory_core::arch::{Arch, part_from};
+
+
+    /// The rule the two macros keep (`victory_core::arch::part`), for a larp part: since the build plan of
+    /// 2026-12-06 a part's own `0` wins over `VICTORY_LARP=1` (it lost before), so "everything but one part" can run.
+    #[test]
+    fn a_larp_part_is_on_with_1_every_part_or_new_and_off_with_its_own_0() {
+        assert!(!part_from(None, false, Arch::Old, true), "off by default");
+        for v in ["", "yes", "2", " 1"] {
+            assert!(!part_from(Some(OsStr::new(v)), false, Arch::Old, true), "{v:?}");
+        }
+        assert!(part_from(Some(OsStr::new("1")), false, Arch::Old, true));
+        assert!(part_from(None, true, Arch::Old, true), "VICTORY_LARP=1: every larp part");
+        assert!(part_from(None, false, Arch::New, true), "VICTORY_ARCH=new: every part");
+        assert!(!part_from(Some(OsStr::new("0")), true, Arch::Old, true), "its own 0 wins over VICTORY_LARP=1");
+        assert!(!part_from(Some(OsStr::new("0")), false, Arch::New, true), "and over VICTORY_ARCH=new");
+    }
 
     #[test]
-    fn a_fixed_part_is_on_only_with_1_or_every_part() {
-        assert!(!larp_part_fixed_from(None, false), "off by default");
-        for v in ["", "0", "yes", "2", " 1"] {
-            assert!(!larp_part_fixed_from(Some(OsStr::new(v)), false), "{v:?}");
-        }
-        assert!(larp_part_fixed_from(Some(OsStr::new("1")), false));
-        assert!(larp_part_fixed_from(None, true), "VICTORY_LARP=1: every part");
-        assert!(larp_part_fixed_from(Some(OsStr::new("0")), true), "VICTORY_LARP=1 wins over its own 0, as larp_part");
+    fn a_level_above_what_is_built_is_read_as_the_built_one() {
+        use super::level_number;
+        assert_eq!(level_number(None, 1, 0), (0, false), "unset");
+        assert_eq!(level_number(Some("0"), 1, 0), (0, false));
+        assert_eq!(level_number(Some("1"), 1, 0), (1, false));
+        assert_eq!(level_number(Some(" 2 "), 1, 0), (1, true), "asked above what is built");
+        assert_eq!(level_number(Some("2"), 2, 0), (2, false), "once it is built");
+        assert_eq!(level_number(Some("yes"), 1, 0), (0, false), "junk as the reader had it: off");
+        assert_eq!(level_number(Some("yes"), 1, 1), (1, false), "junk as the reader had it: on");
     }
-    use std::ffi::OsStr;
+
+    /// The readers stage 0 of the build plan moved onto `level`: unset each reads as before, under
+    /// `VICTORY_ARCH=new` as the plan asks (or, for a level not built yet, as the level below), and the switch's own
+    /// value wins. (The thread count, the upload queue and the paired list have tests beside their readers.)
+    #[test]
+    fn the_readers_read_today_unset_and_the_plan_under_new() {
+        use super::level_number;
+        use victory_core::arch::level_from;
+        let level = |name: &str, v: Option<&str>, arch| level_from(v.map(OsStr::new), arch, name);
+        // `VICTORY_RELAY_EACH` (on unless 0).
+        let each = |v, arch| level("VICTORY_RELAY_EACH", v, arch).is_some_and(|v| v != "0");
+        assert!(!each(None, Arch::Old));
+        assert!(each(None, Arch::New));
+        assert!(!each(Some("0"), Arch::New));
+        // `VICTORY_INDIRECT_MERGE` (1 joins; 2 not built yet, read as 1; junk off).
+        let merge = |v, arch| level_number(level("VICTORY_INDIRECT_MERGE", v, arch).as_deref(), 1, 0);
+        assert_eq!(merge(None, Arch::Old), (0, false));
+        assert_eq!(merge(Some("1"), Arch::Old), (1, false));
+        assert_eq!(merge(None, Arch::New), (1, true), "2 asked for, 1 given until it is built");
+        assert_eq!(merge(Some("0"), Arch::New), (0, false));
+        assert_eq!(merge(Some("yes"), Arch::Old), (0, false), "off, as before");
+        // `VICTORY_CLAMP_ONCE` (any value but 0 on, as before; 2 not built yet).
+        let clamp = |v, arch| level_number(level("VICTORY_CLAMP_ONCE", v, arch).as_deref(), 1, 1);
+        assert_eq!(clamp(None, Arch::Old), (0, false));
+        assert_eq!(clamp(Some("yes"), Arch::Old), (1, false), "on, as before");
+        assert_eq!(clamp(None, Arch::New), (1, true));
+        assert_eq!(clamp(Some("0"), Arch::New), (0, false));
+        // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on`, under new, plans too until the queue is built).
+        assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::Old), None);
+        assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::New).as_deref(), Some("on"));
+        assert_eq!(level("VICTORY_ASYNC_QUEUE", Some("plan"), Arch::New).as_deref(), Some("plan"));
+        // `VICTORY_RELAY` (not one the plan sets: unset under new too).
+        assert_eq!(level("VICTORY_RELAY", None, Arch::New), None);
+    }
 
     #[test]
     fn unset_is_off() {
@@ -173,11 +256,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_larp_switch_is_on_only_with_1() {
-        assert!(!larp_all_from(None));
-        assert!(!larp_all_from(Some(OsStr::new("0"))));
-        assert!(!larp_all_from(Some(OsStr::new("yes"))));
-        assert!(larp_all_from(Some(OsStr::new("1"))));
-    }
 }

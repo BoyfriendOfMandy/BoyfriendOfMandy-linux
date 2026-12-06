@@ -1,5 +1,6 @@
 //! Shared plumbing for every VIctory crate and tool.
 //!
+//! * [`arch`]: the build plan's master switch (`VICTORY_ARCH`) and its parts.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
@@ -7,6 +8,7 @@
 //! * [`linux_abi`]: Linux's write tracking for shared mappings, for the layer
 //!   under Wine.
 
+pub mod arch;
 pub mod config;
 pub mod linux_abi;
 pub mod logging;

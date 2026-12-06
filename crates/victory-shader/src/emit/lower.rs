@@ -1033,7 +1033,15 @@ pub(super) fn paired_named() -> bool {
 fn paired_list() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
-        let (names, left_out) = parse_paired_for(std::env::var("VICTORY_PAIRED_FOR").ok().as_deref());
+        // (`victory_core::arch::level`: its own value, else `all` under `VICTORY_ARCH=new`.)
+        let (value, all) = before_all(victory_core::arch::level("VICTORY_PAIRED_FOR"));
+        if all {
+            eprintln!(
+                "VICTORY_PAIRED_FOR=all: the paired form for every program that reaches the wave-wide or exchange forms \
+                 is not built yet; no program is named"
+            );
+        }
+        let (names, left_out) = parse_paired_for(value.as_deref());
         for name in left_out {
             eprintln!("VICTORY_PAIRED_FOR: {name:?} is no shader hash (8 to 16 hex digits): left out");
         }
@@ -1049,6 +1057,15 @@ fn paired_list() -> &'static [String] {
 pub fn paired_for(program: impl FnOnce() -> String) -> bool {
     let list = paired_list();
     !list.is_empty() && names_program(list, &program())
+}
+
+/// `VICTORY_PAIRED_FOR`'s value as the parser takes it until `all` is built (build plan D4): `all`, which
+/// `VICTORY_ARCH=new` asks for, names nothing yet (the value and whether it was `all`). Pure, for testing.
+pub(super) fn before_all(value: Option<String>) -> (Option<String>, bool) {
+    match value {
+        Some(v) if v.trim() == "all" => (None, true),
+        other => (other, false),
+    }
 }
 
 /// `VICTORY_PAIRED_FOR`'s value: the hash prefixes it names (lower case), and what it holds that

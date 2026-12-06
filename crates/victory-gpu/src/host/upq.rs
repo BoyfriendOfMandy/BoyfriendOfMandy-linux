@@ -12,16 +12,19 @@ use std::sync::atomic::AtomicU64;
 /// used where there is enough work to hide.
 fn threshold() -> Option<u64> {
     static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
-    *THRESHOLD.get_or_init(|| {
-        let asked = std::env::var("VICTORY_UPLOAD_QUEUE").ok()?;
-        match asked.trim().parse::<u64>().ok()? {
-            0 => None,
-            1 => Some(0),
-            // A MiB count too large to represent is a mistake in the setting, not a threshold: it
-            // takes the same path as an unreadable one rather than wrapping into a small gate.
-            mebibytes => mebibytes.checked_mul(1 << 20),
-        }
-    })
+    // (`crate::switch::level`: its own value, else `1` under `VICTORY_ARCH=new`.)
+    *THRESHOLD.get_or_init(|| threshold_from(crate::switch::level("VICTORY_UPLOAD_QUEUE").as_deref()))
+}
+
+/// [`threshold`] for a value of the switch.
+fn threshold_from(asked: Option<&str>) -> Option<u64> {
+    match asked?.trim().parse::<u64>().ok()? {
+        0 => None,
+        1 => Some(0),
+        // A MiB count too large to represent is a mistake in the setting, not a threshold: it
+        // takes the same path as an unreadable one rather than wrapping into a small gate.
+        mebibytes => mebibytes.checked_mul(1 << 20),
+    }
 }
 
 pub(super) fn on() -> bool {
@@ -201,6 +204,20 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader goes through `crate::switch::level` (build plan stage 0): unset it is off as before, under
+    /// `VICTORY_ARCH=new` every upload goes through the copy queue, and the switch's own value wins.
+    #[test]
+    fn the_switch_is_read_as_the_build_plan_reads_it() {
+        use victory_core::arch::{Arch, level_from};
+        use std::ffi::OsStr;
+        let read = |v: Option<&str>, arch| threshold_from(level_from(v.map(OsStr::new), arch, "VICTORY_UPLOAD_QUEUE").as_deref());
+        assert_eq!(read(None, Arch::Old), None, "today: off");
+        assert_eq!(read(None, Arch::New), Some(0), "new: every upload");
+        assert_eq!(read(Some("0"), Arch::New), None, "its own 0 wins");
+        assert_eq!(read(Some("4"), Arch::Old), Some(4 << 20));
+        assert_eq!(read(Some("junk"), Arch::New), None);
+    }
 
     #[test]
     fn the_gate_sends_only_what_clears_it() {

@@ -1030,6 +1030,8 @@ extern "system" fn present(
     crate::heapfeed::presented();
     // (`VICTORY_PAGER=1`: the arena's line every 300 presents; one load without it.)
     crate::pager::presented();
+    // (The build plan's memory tiers: a line every 300 presents while any class is off tier 3.)
+    crate::tiers::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::root_callers::presented();
     // (The event census's frame, before the memory hooks' too.)
