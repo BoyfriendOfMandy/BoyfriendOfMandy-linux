@@ -1579,21 +1579,22 @@ class WineTests(unittest.TestCase):
             return f.read().splitlines()
 
     def test_the_test_programs_run_with_no_network(self):
-        # The prefix is made first (wineboot), then each of the three passes runs three test programs, each
-        # inside unshare -rn, as the making was.
+        # The prefix is made first (wineboot), then each of the three passes runs five test programs (xmem,
+        # wine_map, watch, and the build plan's in-place memory: port and inplace), each inside unshare -rn, as
+        # the making was.
         with tempfile.TemporaryDirectory() as d:
             calls = self.run_tests(d)
         self.assertEqual(calls[:2], ["unshare -rn", "wine wineboot"])
         calls = calls[2:]
-        self.assertEqual(len(calls), 18, calls)
-        self.assertEqual(calls[0::2], ["unshare -rn"] * 9)
+        self.assertEqual(len(calls), 30, calls)
+        self.assertEqual(calls[0::2], ["unshare -rn"] * 15)
         self.assertTrue(all(c.startswith("wine victory_") for c in calls[1::2]), calls)
 
     def test_net_1_runs_them_with_it(self):
         with tempfile.TemporaryDirectory() as d:
             calls = self.run_tests(d, NET="1")
         self.assertEqual(calls[0], "wine wineboot")
-        self.assertEqual(len(calls), 10, calls)
+        self.assertEqual(len(calls), 16, calls)
         self.assertFalse(any(c.startswith("unshare") for c in calls), calls)
 
     def test_protons_vkd3d_dlls_are_copied_into_the_prefix(self):

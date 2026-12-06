@@ -879,9 +879,11 @@ mod tests {
             ("3100", "950", "97")
         );
         assert_eq!((get("vram_bar_windows_mb"), get("vram_blocks_total_mb")), ("6144", "4096"));
-        // They are the last five columns, after the stand-in's.
-        assert_eq!(&line.split(',').collect::<Vec<_>>()[COLUMNS.len() - 5..], ["3100", "950", "97", "6144", "4096"]);
-        assert_eq!(COLUMNS[COLUMNS.len() - 6], "standin_cause_stale_ms");
+        // They are the five columns after the stand-in's, and before the build plan's eight.
+        let held = COLUMNS.len() - 8 - 5;
+        assert_eq!(&line.split(',').collect::<Vec<_>>()[held..held + 5], ["3100", "950", "97", "6144", "4096"]);
+        assert_eq!(COLUMNS[held - 1], "standin_cause_stale_ms");
+        assert_eq!(COLUMNS[held + 5], "tier1_mb");
         // Counted beside the calls on memory: per frame too.
         assert_eq!((get("sync_wake_n"), get("sync_wake_ms"), get("sync_reset_n"), get("sync_reset_ms")), ("420", "2.100", "3", "0.010"));
         assert_eq!((get("sync_wait_n"), get("heap_alloc_n"), get("heap_free_n")), ("800", "52000", "51900"));
@@ -964,10 +966,11 @@ mod tests {
         let slots: Vec<&str> =
             crate::standin::NAMES.iter().map(|n| get(&format!("standin_slots_{n}"))).collect();
         assert_eq!(slots, ["1", "2", "3", "4", "5", "6", "7"]);
-        // Their columns, then the causes' and the five of what the layer
-        // holds; nothing of them in a column before them.
+        // Their columns, then the causes', the five of what the layer
+        // holds and the build plan's eight; nothing of them in a column
+        // before them.
         let n = COLUMNS.iter().position(|c| *c == "standin_read_n").unwrap();
-        assert_eq!(n + 17 + 28 + 5, COLUMNS.len());
+        assert_eq!(n + 17 + 28 + 5 + 8, COLUMNS.len());
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
         before.line(3.0, &mut plain);
@@ -999,7 +1002,7 @@ mod tests {
             assert_eq!(by_name[format!("standin_cause_{name}_ms").as_str()], (1_000 * (i + 1) + 7).to_string());
         }
         let n = COLUMNS.iter().position(|c| *c == "standin_cause_queued").unwrap();
-        assert_eq!(n + 28 + 5, COLUMNS.len());
+        assert_eq!(n + 28 + 5 + 8, COLUMNS.len());
         assert_eq!(COLUMNS[n + 14], "standin_cause_queued_ms");
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
