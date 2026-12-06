@@ -5214,7 +5214,8 @@ fn relay_each() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_RELAY_EACH"))
+    // (`crate::switch::level`: its own value, else `1` under `VICTORY_ARCH=new`; on unless `0`.)
+    *ON.get_or_init(|| crate::switch::level("VICTORY_RELAY_EACH").is_some_and(|v| v != "0"))
 }
 
 /// Each of `writes` (a list's bottom-of-pipe writes: address, what, bytes)
@@ -13772,6 +13773,7 @@ impl Meter {
                     counted,
                     vram_terms: crate::resource::framelog_vram_terms(terms),
                     vram_held: crate::resource::framelog_vram_held(terms, crate::resource::vram_held),
+                    arch: crate::tiers::window(),
                     line,
                     prelude_ms,
                     walks_ms,

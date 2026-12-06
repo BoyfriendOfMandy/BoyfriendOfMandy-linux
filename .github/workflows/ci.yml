@@ -90,6 +90,15 @@ jobs:
       # without the barriers found redundant makes what the scene makes.
       - name: Tests, the replay and its prune check on a device
         run: cargo test -p victory-gpu --locked --features diagnostics --test replay
+      # The build plan of 2026-12-06 (VICTORY_ARCH=new, every part on): the layer's own tests, the copies and draws on
+      # the runner's adapter, and the replay must give what they give with every part off. (Under VICTORY_ARCH=old
+      # they take the path of the run above by construction; this is the plan's only test of the whole.)
+      - name: Tests, victory-gpu and the replay under VICTORY_ARCH=new
+        run: |
+          cargo test -p victory-gpu --locked
+          cargo test -p victory-gpu --locked --features diagnostics --test replay
+        env:
+          VICTORY_ARCH: new
 
   # The reverse-engineering harness's parts that run without Windows: the
   # records, classifier, hazard interpreter, check rules and reports, and the

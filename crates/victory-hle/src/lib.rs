@@ -24,6 +24,15 @@ pub mod pager_front;
 /// The pieces' replacements and detours, placed with the pager's (`VICTORY_PAGER=1`).
 #[cfg(windows)]
 pub mod pieces_front;
+/// Mip levels' handlers: the title's mip streaming replaced (build plan part A3, `VICTORY_TEXTURES`; larp port).
+#[cfg(windows)]
+pub mod mips_front;
+/// The copy-back hooks' handlers (build plan part A4, `VICTORY_COPYBACK`; larp port).
+#[cfg(windows)]
+pub mod copyback_front;
+/// The table fill hooks' handlers (build plan part B1, `VICTORY_TABLES`; larp port).
+#[cfg(windows)]
+pub mod tables_front;
 mod registry;
 pub mod runtime;
 /// The storage reads' address destinations in flight, for the allocator in the pager's place.

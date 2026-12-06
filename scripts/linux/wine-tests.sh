@@ -116,5 +116,9 @@ for switches in ":" "1:" "1:scan"; do
     # kernel's tracking, and the step the kernel refused if it did.)
     run "wine_map tests, $name" "$@" "$WINE" "$HLE" modules::wine_map --test-threads=1 --nocapture
     run "watch tests, $name" "$@" "$WINE" "$GPU" watch:: --test-threads=1
+    # (The build plan's tier 2: title memory the card reads in place, opened on a view of the section the
+    # Wine-map path shows; confirmed here, on the card, not in CI.)
+    run "port tests, $name" "$@" "$WINE" "$GPU" port:: --test-threads=1
+    run "inplace tests, $name" "$@" "$WINE" "$GPU" inplace:: --test-threads=1
 done
 exit "$status"

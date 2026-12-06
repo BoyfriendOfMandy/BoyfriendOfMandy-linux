@@ -194,9 +194,10 @@ fn turned(name: &str) -> bool {
     }
 }
 
-/// Whether `name` is `1` or `VICTORY_LARP=1`.
+/// Whether the part `name` is on ([`crate::switch::part`]: its own `1` or `0`, then `VICTORY_LARP=1`, then
+/// `VICTORY_ARCH=new`).
 fn once(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|v| v == "1") || crate::switch::larp_all()
+    crate::switch::part(name)
 }
 
 // ----- The loader's hooks -----

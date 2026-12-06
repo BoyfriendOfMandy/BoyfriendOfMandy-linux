@@ -647,6 +647,14 @@ pub fn run(
             layer::hooked();
         }
     }
+    // The build plan of 2026-12-06 places three more groups here, in this order, each whole or not at all, each only
+    // when its class is on tier 1 (`victory_core::arch::part`):
+    // 1. the table fills (VICTORY_TABLES, part B1: victory_loader::tables, victory_hle::tables_front);
+    // 2. textures and mip levels (VICTORY_TEXTURES, part A3: victory_loader::textures, victory_hle::mips_front),
+    //    after the pager's group, which they need in its full mode;
+    // 3. the copy-backs (VICTORY_COPYBACK, part A4: victory_loader::copyback, victory_hle::copyback_front).
+    // A function two groups want is placed by one; the other hears of it through the first's handlers (as the
+    // pager's creation and lock tell the finals' handlers above).
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

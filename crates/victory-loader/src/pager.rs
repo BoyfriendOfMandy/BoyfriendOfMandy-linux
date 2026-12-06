@@ -255,12 +255,12 @@ pub fn sites() -> [(&'static str, &'static Site); 13] {
     ]
 }
 
-/// Whether the group is to be placed, from the values of `VICTORY_PAGER`
-/// and `VICTORY_LARP`: either `1`. Nothing else turns it on (`VICTORY_AB`
-/// cannot: the memory's layout is set from the first frame).
-pub fn wanted_from(pager: Option<&str>, larp: Option<&str>) -> bool {
-    let one = |v: Option<&str>| v.map(str::trim) == Some("1");
-    one(pager) || one(larp)
+/// Whether the group is to be placed, from the values of `VICTORY_PAGER`, `VICTORY_LARP` and `VICTORY_ARCH`
+/// (`victory_core::arch::part`: the part's own `1` or `0`, then `VICTORY_LARP=1`, then `VICTORY_ARCH=new`).
+/// Nothing else turns it on (`VICTORY_AB` cannot: the memory's layout is set from the first frame).
+pub fn wanted_from(pager: Option<&str>, larp: Option<&str>, arch: victory_core::arch::Arch) -> bool {
+    let trimmed = pager.map(str::trim).map(std::ffi::OsStr::new);
+    victory_core::arch::part_from(trimmed, larp.map(str::trim) == Some("1"), arch, true)
 }
 
 /// Whether the group is to be placed (the switches read once).
@@ -268,7 +268,7 @@ pub fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        wanted_from(var("VICTORY_PAGER").as_deref(), var("VICTORY_LARP").as_deref())
+        wanted_from(var("VICTORY_PAGER").as_deref(), var("VICTORY_LARP").as_deref(), victory_core::arch::arch())
     })
 }
 
@@ -279,13 +279,16 @@ mod tests {
 
     #[test]
     fn the_group_goes_in_only_with_its_switch_or_every_part_and_never_by_the_ab() {
-        assert!(!wanted_from(None, None), "off by default: the title as it is");
+        use victory_core::arch::Arch;
+        assert!(!wanted_from(None, None, Arch::Old), "off by default: the title as it is");
         for v in ["", "0", "yes", "2", "10,VICTORY_PAGER"] {
-            assert!(!wanted_from(Some(v), Some(v)), "{v:?}");
+            assert!(!wanted_from(Some(v), Some(v), Arch::Old), "{v:?}");
         }
-        assert!(wanted_from(Some("1"), None));
-        assert!(wanted_from(Some(" 1 "), None));
-        assert!(wanted_from(None, Some("1")), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(Some("1"), None, Arch::Old));
+        assert!(wanted_from(Some(" 1 "), None, Arch::Old));
+        assert!(wanted_from(None, Some("1"), Arch::Old), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(None, None, Arch::New), "VICTORY_ARCH=new: every part");
+        assert!(!wanted_from(Some("0"), Some("1"), Arch::New), "its own 0 wins over both");
         // `wanted` reads no other variable: an A/B naming the switch is no
         // value of it (the test above passes it as one and is refused).
     }

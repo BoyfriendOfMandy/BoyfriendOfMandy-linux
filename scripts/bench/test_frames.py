@@ -372,9 +372,11 @@ class Report(unittest.TestCase):
         self.assertEqual(tuple(re.findall(r'"([a-z]+)"', names)), frames.STANDIN_REASONS)
         # And by cause (standin.rs CAUSE_NAMES; the harness's names are the same).
         self.assertEqual(columns[108:136], list(frames.STANDIN_CAUSE_COLUMNS))
-        # Then what the layer holds of the card's memory, the last columns.
-        self.assertEqual(columns[136:], ["vram_targets_held_mb", "vram_card_copies_held_mb", "card_copies_n",
-                                         "vram_bar_windows_mb", "vram_blocks_total_mb"])
+        # Then what the layer holds of the card's memory.
+        self.assertEqual(columns[136:141], ["vram_targets_held_mb", "vram_card_copies_held_mb", "card_copies_n",
+                                            "vram_bar_windows_mb", "vram_blocks_total_mb"])
+        # And the build plan's, the last columns (framelog.rs `Window::arch`).
+        self.assertEqual(columns[141:], list(frames.ARCH_COLUMNS))
         names = re.search(r"pub\(crate\) const CAUSE_NAMES: \[&str; 14\] = \[(.*?)\];", standin, re.S).group(1)
         self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', names)), frames.STANDIN_CAUSES)
         with open(os.path.join(here, "..", "..", "crates", "victory-re", "src", "lib.rs")) as f:
@@ -1029,6 +1031,28 @@ class Playtest(unittest.TestCase):
                     if key != "VICTORY_INDIRECT_BATCH":
                         self.assertNotIn(key, linux, f"{key}: off unless a run asks for it")
                         self.assertNotIn(key, defaults, f"{key}: not in the launcher's settings")
+        # The build plan of 2026-12-06: the whole (arch), named off (archold), each part alone on the layer of
+        # today, arch without each part (archno...) and in-run A/B rows of arch (abarch...). Every switch they hand
+        # play.sh is one the layer reads (the parts' names are in victory-core's arch.rs), none is set by play.sh or
+        # the launcher (but the batch mode, the launcher's), and none of the rows is in the default or second lists.
+        self.assertEqual(runs["arch"], ["VICTORY_ARCH=new"])
+        self.assertEqual(runs["archold"], ["VICTORY_ARCH=old"])
+        plan_rows = [n for n in runs if n.startswith(("arch", "abarch"))]
+        plan_rows += ["feednotes", "copysend", "textures", "copyback", "inplace", "tables", "addrmap", "permanent",
+                      "viewtable", "listcuts", "planskip", "relayshort", "chunked", "elide", "merge2", "clamp2",
+                      "pairedall", "computeq", "threads16"]
+        self.assertGreater(len(plan_rows), 40)
+        for name in plan_rows:
+            self.assertIn(name, runs, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            for switch in runs[name]:
+                for key in [switch.split("=", 1)[0]] + switch.split("=", 1)[1].split(",")[1:]:
+                    if key == "VICTORY_AB":
+                        continue
+                    self.assertTrue(f'"{key}"' in sources, f"{name}: {key} is not read by the layer")
+                    if key not in ("VICTORY_INDIRECT_BATCH", "VICTORY_PAIRED_FOR"):
+                        self.assertNotIn(key, linux, f"{name}: {key} is set by play.sh")
         self.assertIn('asked_for!("VICTORY_PAGES_BESIDE")', sources)
         with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
             table = [line.rstrip("\n").split("|") for line in f]
@@ -1100,7 +1124,8 @@ class Playtest(unittest.TestCase):
         self.assertTrue(all(h in listed for h in value.split(",")))
         with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
             lower = f.read()
-        self.assertIn('std::env::var("VICTORY_PAIRED_FOR")', lower)
+        # (Read through the build plan's switch reader since its stage 0, which gives the value itself first.)
+        self.assertIn('victory_core::arch::level("VICTORY_PAIRED_FOR")', lower)
         # Set but empty, it names no program and warns of none (parse_paired_for drops empty names).
         self.assertIn(".filter(|h| !h.is_empty())", lower)
         # On the paired default, the ray-miss program run is raymisskeep's switch alone: pairedmiss is gone.

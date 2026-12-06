@@ -287,8 +287,8 @@ fn gone_for(gone: &[Arc<Final>], why: Ended) {
 /// copies are the card's only, which nothing turns).
 pub(crate) fn class_now(class: Class) -> bool {
     #[cfg(test)]
-    if CLASSES_IN_TEST.get() {
-        return true;
+    if let Some(on) = CLASSES_IN_TEST.get() {
+        return on;
     }
     match class {
         Class::WcHeap => crate::larp_part!("VICTORY_FINALS"),
@@ -299,8 +299,9 @@ pub(crate) fn class_now(class: Class) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// [`class_now`] on for every class, for this thread's copies.
-    static CLASSES_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`class_now`] on (or off) for every class, for this thread's copies, whatever the switches say (a test run
+    /// under `VICTORY_ARCH=new` turns them on); `None`: as the switches say.
+    static CLASSES_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `[start, end)` is final from now on, of `class` (not [`Class::Taken`]: [`take`]), with a new generation, in
@@ -1244,7 +1245,7 @@ mod copy_tests {
     /// are brought up as ever.
     #[test]
     fn a_copy_passes_over_what_is_final_and_takes_the_rest_as_before() {
-        CLASSES_IN_TEST.set(true);
+        CLASSES_IN_TEST.set(Some(true));
         let len = 4 * PAGE;
         let region = title(len);
         let data = memory(len) as usize;
@@ -1268,12 +1269,13 @@ mod copy_tests {
         assert!(!copy.nothing_new(from, 2 * PAGE));
         copy.update(region, len);
         assert_eq!(byte(data + PAGE + 10), 9, "brought up once no longer final");
-        CLASSES_IN_TEST.set(false);
+        CLASSES_IN_TEST.set(None);
     }
 
     /// Negative control: with the classes off the same range is brought up as before, final or not.
     #[test]
     fn with_the_classes_off_a_final_range_is_brought_up_as_before() {
+        CLASSES_IN_TEST.set(Some(false));
         let len = 2 * PAGE;
         let region = title(len);
         let data = memory(len) as usize;
@@ -1285,6 +1287,7 @@ mod copy_tests {
         copy.update(region, len);
         assert_eq!(byte(data + 10), 9, "not passed over");
         end(region, region + len, Ended::Released);
+        CLASSES_IN_TEST.set(None);
     }
 
     /// A taken buffer's copy takes its range at its first use and at each write lock's close, never anything else,

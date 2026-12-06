@@ -261,15 +261,17 @@ impl Plan {
 /// it plans and says so.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
-        Ok("plan") => {
+    // (`crate::switch::level`: its own value, else `on` under `VICTORY_ARCH=new`.)
+    *ON.get_or_init(|| match crate::switch::level("VICTORY_ASYNC_QUEUE").as_deref() {
+        Some("plan") => {
             tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
             true
         }
-        Ok("1") => {
+        Some(asked @ ("1" | "on")) => {
             tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+                "VICTORY_ASYNC_QUEUE={asked}: the title's compute work on a host compute queue is not built yet (its lists \
+                 are recorded as direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the \
+                 direct queue"
             );
             true
         }

@@ -158,7 +158,9 @@ fn plan() -> [(Hook, &'static Site, usize, bool); HOOKS] {
 }
 
 /// Whether the hooks are to be placed, from the values of `VICTORY_FINALS`, `VICTORY_BUFOBJ`, `VICTORY_TAKEN_RINGS`,
-/// `VICTORY_LARP` and `VICTORY_AB`: any switch `1`, or the A/B turning `VICTORY_FINALS` or `VICTORY_BUFOBJ` (they
+/// `VICTORY_LARP`, `VICTORY_ARCH` and `VICTORY_AB`: any of the three parts on (`victory_core::arch::part`: its own `1`
+/// or `0`, then `VICTORY_LARP=1`, then `VICTORY_ARCH=new`; the group serves all three classes), or the A/B turning
+/// `VICTORY_FINALS` or `VICTORY_BUFOBJ` (they
 /// need the hooks in place to be turned on and off). `VICTORY_TAKEN_RINGS` is read once and is not turned by the
 /// A/B: a buffer's copy is the card's only from its creation to its release.
 pub fn wanted_from(
@@ -167,12 +169,14 @@ pub fn wanted_from(
     taken: Option<&str>,
     larp: Option<&str>,
     ab: Option<&str>,
+    arch: victory_core::arch::Arch,
 ) -> bool {
-    let one = |v: Option<&str>| v.map(str::trim) == Some("1");
     let turned = ab.is_some_and(|ab| {
         ab.split(',').skip(1).map(str::trim).any(|s| s == "VICTORY_FINALS" || s == "VICTORY_BUFOBJ")
     });
-    one(finals) || one(bufobj) || one(taken) || one(larp) || turned
+    let larp = larp.map(str::trim) == Some("1");
+    let on = |v: Option<&str>| victory_core::arch::part_from(v.map(str::trim).map(std::ffi::OsStr::new), larp, arch, true);
+    on(finals) || on(bufobj) || on(taken) || turned
 }
 
 /// Whether the hooks are to be placed (the switches read once).
@@ -186,6 +190,7 @@ pub fn wanted() -> bool {
             var("VICTORY_TAKEN_RINGS").as_deref(),
             var("VICTORY_LARP").as_deref(),
             var("VICTORY_AB").as_deref(),
+            victory_core::arch::arch(),
         )
     })
 }
@@ -366,18 +371,28 @@ mod tests {
 
     #[test]
     fn the_hooks_go_in_only_when_a_switch_or_the_ab_asks() {
-        assert!(!wanted_from(None, None, None, None, None), "off by default: the title as it is");
+        use victory_core::arch::Arch;
+        assert!(!wanted_from(None, None, None, None, None, Arch::Old), "off by default: the title as it is");
         for v in ["", "0", "yes", "2"] {
-            assert!(!wanted_from(Some(v), Some(v), Some(v), Some(v), None), "{v:?}");
+            assert!(!wanted_from(Some(v), Some(v), Some(v), Some(v), None, Arch::Old), "{v:?}");
         }
-        assert!(wanted_from(Some("1"), None, None, None, None));
-        assert!(wanted_from(None, Some(" 1"), None, None, None));
-        assert!(wanted_from(None, None, Some("1"), None, None));
-        assert!(wanted_from(None, None, None, Some("1"), None), "VICTORY_LARP=1: every part");
-        assert!(wanted_from(None, None, None, None, Some("10,VICTORY_FINALS")));
-        assert!(wanted_from(None, None, None, None, Some("10, VICTORY_ROOT_SIZES ,VICTORY_BUFOBJ")));
-        assert!(!wanted_from(None, None, None, None, Some("10,VICTORY_TAKEN_RINGS")), "not turned by the A/B");
-        assert!(!wanted_from(None, None, None, None, Some("VICTORY_FINALS")), "the first field is the seconds");
+        assert!(wanted_from(Some("1"), None, None, None, None, Arch::Old));
+        assert!(wanted_from(None, Some(" 1"), None, None, None, Arch::Old));
+        assert!(wanted_from(None, None, Some("1"), None, None, Arch::Old));
+        assert!(wanted_from(None, None, None, Some("1"), None, Arch::Old), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(None, None, None, None, Some("10,VICTORY_FINALS"), Arch::Old));
+        assert!(wanted_from(None, None, None, None, Some("10, VICTORY_ROOT_SIZES ,VICTORY_BUFOBJ"), Arch::Old));
+        assert!(!wanted_from(None, None, None, None, Some("10,VICTORY_TAKEN_RINGS"), Arch::Old), "not turned by the A/B");
+        assert!(!wanted_from(None, None, None, None, Some("VICTORY_FINALS"), Arch::Old), "the first field is the seconds");
+        assert!(wanted_from(None, None, None, None, None, Arch::New), "VICTORY_ARCH=new: every part");
+        assert!(
+            wanted_from(Some("0"), None, None, Some("1"), None, Arch::Old),
+            "VICTORY_LARP=1 with finals 0: the other two classes still want the group"
+        );
+        assert!(
+            !wanted_from(Some("0"), Some("0"), Some("0"), Some("1"), None, Arch::New),
+            "all three parts 0: no group, whatever VICTORY_LARP and VICTORY_ARCH say"
+        );
     }
 
     /// Every site can be detoured as written, holds a hash only, and lies apart from the others.
@@ -424,6 +439,13 @@ mod tests {
             } else {
                 site(&crate::root_sizes::GRAPHICS.site, "root sizes graphics".into());
                 site(&crate::root_sizes::COMPUTE.site, "root sizes compute".into());
+            }
+            // The build plan's groups (parts B1, A3, A4), placed after these; empty until each lands.
+            let planned = [("tables", crate::tables::sites()), ("textures", crate::textures::sites()), ("copyback", crate::copyback::sites())];
+            for (group, sites) in planned {
+                for (name, s) in sites {
+                    site(s, format!("{group} {name}"));
+                }
             }
             let patches = crate::heap_events::ALIGNMENTS.iter().map(|p| (p, "heap events alignment"));
             let loads = crate::pager::LOADS.iter().filter(|_| pager).map(|p| (p, "pager load"));

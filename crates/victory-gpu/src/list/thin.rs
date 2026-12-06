@@ -93,7 +93,8 @@ fn bakes(pipeline: This) -> bool {
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
+    // (`crate::switch::level`: its own value, else `1` under `VICTORY_ARCH=new`.)
+    *ON.get_or_init(|| crate::switch::level("VICTORY_THIN").as_deref() == Some("1"))
 }
 
 /// What a title list keeps: the recording being written and the words of it
@@ -455,8 +456,14 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// How many list threads `VICTORY_THIN_THREADS` asks for (`crate::switch::level`: its own value, else 16 under
+/// `VICTORY_ARCH=new`; 8 when unset or unreadable), 1 to 32.
+fn thread_count(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32)
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = thread_count(crate::switch::level("VICTORY_THIN_THREADS").as_deref());
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -1054,6 +1061,25 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The thread count goes through `crate::switch::level` (build plan stage 0): 8 as before, 16 under
+    /// `VICTORY_ARCH=new`, the switch's own value first; and the list threads themselves (`VICTORY_THIN`) are on
+    /// under `new`.
+    #[test]
+    fn the_thread_switches_are_read_as_the_build_plan_reads_them() {
+        use std::ffi::OsStr;
+        use victory_core::arch::{Arch, level_from};
+        let count = |v: Option<&str>, arch| thread_count(level_from(v.map(OsStr::new), arch, "VICTORY_THIN_THREADS").as_deref());
+        assert_eq!(count(None, Arch::Old), 8);
+        assert_eq!(count(None, Arch::New), 16);
+        assert_eq!(count(Some("3"), Arch::New), 3);
+        assert_eq!(count(Some("99"), Arch::Old), 32);
+        assert_eq!(count(Some("junk"), Arch::Old), 8);
+        let thin = |v: Option<&str>, arch| level_from(v.map(OsStr::new), arch, "VICTORY_THIN").as_deref() == Some("1");
+        assert!(!thin(None, Arch::Old));
+        assert!(thin(None, Arch::New));
+        assert!(!thin(Some("0"), Arch::New));
+    }
 
     /// The pipeline the tests take for one of the bake's.
     pub(super) const BAKE: This = 0x1000 as This;

@@ -37,6 +37,12 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
 pub mod root_sizes;
+/// The texture and mip hook groups (build plan part A3, `VICTORY_TEXTURES`).
+pub mod textures;
+/// The copy-back hook group (build plan part A4, `VICTORY_COPYBACK`).
+pub mod copyback;
+/// The table fill hook group (build plan part B1, `VICTORY_TABLES`).
+pub mod tables;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

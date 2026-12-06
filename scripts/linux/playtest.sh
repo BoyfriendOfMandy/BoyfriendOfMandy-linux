@@ -132,6 +132,13 @@
 #             build, not timed
 #   larp, larpchecks: every part of the memory redesign ported from the larp
 #             project at once (VICTORY_LARP=1), and the same with its checks on
+#   arch, archold, archchecks, archbatch1: the build plan of 2026-12-06 at once
+#             (VICTORY_ARCH=new), named off, with every check on (not timed), and on
+#             batch mode 1; then each part alone on the layer of today (feednotes,
+#             copysend, textures, copyback, inplace, tables, addrmap, permanent,
+#             viewtable, listcuts, planskip, relayshort, chunked, elide, merge2,
+#             clamp2, pairedall, computeq, threads16), arch without each part
+#             (archno...), and in-run A/B rows of arch (abarch...)
 #   pager     the streaming pager's resource maps from an arena of plain memory and
 #             streamed buffers as pieces of the layer's (the pager and pieces lines)
 #   gpurocheck, gpuroskip, lazycompare, lazynarrow, pagesbeside, abbeside: the
@@ -342,6 +349,56 @@ heapfeedcheck|VICTORY_HEAP_FEED=1 VICTORY_HEAP_FEED_CHECK=1|no|the fed heap chec
 pager|VICTORY_PAGER=1|no|the second part of the memory redesign ported from the larp project, larp group A: the resource maps of the streaming pager come from an arena of plain write-watched memory, committed and decommitted at each hand-out, in place of physical pages mapped into two windows (mip levels stay in the windows of the title), and streamed buffers are pieces of buffers of the layer, their bytes uploaded once at creation and at each vertex copy fill, never refreshed, asked about or copied back; placed whole or not at all, the log says which: fps, the guards lock waits, protect, faults, memory used (process and card), the pager and pieces lines of the log every 300 presents (arena committed and decommitted MB, hand-outs, pieces made and live, MB uploaded, binds served by pieces, fallbacks, writes refused and broken invariants both expected 0), the picture (geometry missing, stretched or flickering, glass and vehicles that deform), and streaming while driving fast (holes, pop-in)|base
 larp|VICTORY_LARP=1|no|the whole memory redesign ported from the larp project at once (root sizes, final copy classes, buffer objects, taken rings, the fed graphics heap, the pager and pieces): the title tells the layer what it writes instead of the layer watching; fps, ms per frame, the guards lock waits, protect, faults, the refresh asked for line, RAM and card memory, and every part line of the log; the picture, and streaming while driving|base
 larpchecks|VICTORY_LARP=1 VICTORY_FINALS_CHECK=1 VICTORY_HEAP_FEED_CHECK=1|no|as larp with the checks of the final copy classes and the fed heap on (diagnostics build): when larp shows a wrong picture, which part let title bytes go stale; not timed|-
+arch|VICTORY_ARCH=new|no|every part of the build plan of 2026-12-06 at once (event-fed memory, described binding, batched card work; the larp ports among them): fps, ms per frame, every lane of the report, the tiers line and the new columns of the frame log; the picture, streaming while driving|base
+archold|VICTORY_ARCH=old|no|the build plan named and turned off: the layer of today, for the A against arch with the same build|base
+archchecks|VICTORY_ARCH=new VICTORY_ARCH_CHECK=1 VICTORY_FINALS_CHECK=1 VICTORY_HEAP_FEED_CHECK=1|no|as arch with every check on (diagnostics build, not timed): when arch shows a wrong picture, the check lines name the class, address and frame of a write the title never stated; watch the sea surface (batch mode 2)|-
+archbatch1|VICTORY_ARCH=new VICTORY_INDIRECT_BATCH=1|no|as arch on batch mode 1 (mode 2, the launcher value, lost the sea surface for a frame now and then): what the mode costs under the build plan|arch
+feednotes|VICTORY_FEED_NOTES=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A1: the written ranges of the fed heap noted on the title threads and copied by a drain at the submission and a worker, not on the title threads (heapfeed line; title thread time)|base
+copysend|VICTORY_COPY_SEND=1 VICTORY_UPLOAD_QUEUE=1|no|a part of the build plan alone on the layer of today, A2: copies a title event made final go on the copy queue straight into the card buffer when no list still to run reads them (submitting thread time, flights_wait)|base
+textures|VICTORY_TEXTURES=1|no|a part of the build plan alone on the layer of today, A3: textures and mip levels on the card fed at the title events, the pager in its full mode (texture lines; the picture: stale or missing textures, pop-in)|base
+copyback|VICTORY_COPYBACK=1|no|a part of the build plan alone on the layer of today, A4: readback objects read by the title directly, copied back at its read locks (landing lines; the picture where the title reads back)|base
+inplace|VICTORY_IN_PLACE_PAGES=1|no|a part of the build plan alone on the layer of today, A5: arrays of physical pages read by the card in place, on a second view of their section (tiers line; RAM and card memory)|base
+tables|VICTORY_TABLES=1|no|a part of the build plan alone on the layer of today, B1: descriptor tables described once at the title fill and bound with one call (heap sync and list thread time; the picture)|base
+addrmap|VICTORY_ADDR_MAP=1|no|a part of the build plan alone on the layer of today, B2: title addresses found in one flat map before the directory of copies (list thread time)|base
+permanent|VICTORY_PERMANENT=1|no|a part of the build plan alone on the layer of today, B4: copies that live as long as the process neither kept per list nor retired (list thread time)|base
+viewtable|VICTORY_VIEW_TABLE=1|no|a part of the build plan alone on the layer of today, B5: the views read without a lock from a published snapshot (list thread time, lock waits)|base
+listcuts|VICTORY_LIST_CUTS=1|no|a part of the build plan alone on the layer of today, B6: long lists cut where their state is complete and translated on several threads (list threads ms, frames over 50 ms)|base
+planskip|VICTORY_PLAN_SKIP=1|no|a part of the build plan alone on the layer of today, C1: submissions that read only tier 1 and 2 memory skip the card plan, preludes and compares (submitting thread time)|base
+relayshort|VICTORY_RELAY_SHORT=1 VICTORY_RELAY_EACH=1|no|a part of the build plan alone on the layer of today, C2: flights with nothing to land told straight from their fence (relay line, relay_short_n)|base
+chunked|VICTORY_CHUNKED_SEND=1|no|a part of the build plan alone on the layer of today, C3: each translated list sent as soon as it and those before it are translated (line_wait_lists_ms, card_idle_ms)|base
+elide|VICTORY_BARRIER_ELIDE=1|no|a part of the build plan alone on the layer of today, D3: barriers between dispatches whose declared writes do not meet left out (barriers_elided_n; the picture)|base
+merge2|VICTORY_INDIRECT_MERGE=2|no|a part of the build plan alone on the layer of today, D1: indirect executions joined beyond the rule of today, root constants and counts carried (indirect_merged_n, card busy)|base
+clamp2|VICTORY_CLAMP_ONCE=2|no|a part of the build plan alone on the layer of today, D2: one clamp right after the pass that wrote the arguments (the copy statistics, card busy)|base
+pairedall|VICTORY_PAIRED_FOR=all|no|a part of the build plan alone on the layer of today, D4: the paired form for every program that reaches the wave-wide or exchange forms (needs a preload; card busy, the picture)|base
+computeq|VICTORY_ASYNC_QUEUE=on|no|a part of the build plan alone on the layer of today, D5: the compute queues of the title on a host compute queue (compute_submits_n, card busy and idle)|base
+threads16|VICTORY_THIN_THREADS=16|no|a part of the build plan alone on the layer of today, B6: sixteen list threads, not eight (list threads ms)|base
+archnofeednotes|VICTORY_ARCH=new VICTORY_FEED_NOTES=0|no|arch without one part (VICTORY_FEED_NOTES=0): what that part gives inside the whole|arch
+archnocopysend|VICTORY_ARCH=new VICTORY_COPY_SEND=0|no|arch without one part (VICTORY_COPY_SEND=0): what that part gives inside the whole|arch
+archnotextures|VICTORY_ARCH=new VICTORY_TEXTURES=0|no|arch without one part (VICTORY_TEXTURES=0): what that part gives inside the whole|arch
+archnocopyback|VICTORY_ARCH=new VICTORY_COPYBACK=0|no|arch without one part (VICTORY_COPYBACK=0): what that part gives inside the whole|arch
+archnoinplace|VICTORY_ARCH=new VICTORY_IN_PLACE_PAGES=0|no|arch without one part (VICTORY_IN_PLACE_PAGES=0): what that part gives inside the whole|arch
+archnotables|VICTORY_ARCH=new VICTORY_TABLES=0|no|arch without one part (VICTORY_TABLES=0): what that part gives inside the whole|arch
+archnoaddrmap|VICTORY_ARCH=new VICTORY_ADDR_MAP=0|no|arch without one part (VICTORY_ADDR_MAP=0): what that part gives inside the whole|arch
+archnopermanent|VICTORY_ARCH=new VICTORY_PERMANENT=0|no|arch without one part (VICTORY_PERMANENT=0): what that part gives inside the whole|arch
+archnoviewtable|VICTORY_ARCH=new VICTORY_VIEW_TABLE=0|no|arch without one part (VICTORY_VIEW_TABLE=0): what that part gives inside the whole|arch
+archnolistcuts|VICTORY_ARCH=new VICTORY_LIST_CUTS=0|no|arch without one part (VICTORY_LIST_CUTS=0): what that part gives inside the whole|arch
+archnoplanskip|VICTORY_ARCH=new VICTORY_PLAN_SKIP=0|no|arch without one part (VICTORY_PLAN_SKIP=0): what that part gives inside the whole|arch
+archnorelayshort|VICTORY_ARCH=new VICTORY_RELAY_SHORT=0|no|arch without one part (VICTORY_RELAY_SHORT=0): what that part gives inside the whole|arch
+archnochunked|VICTORY_ARCH=new VICTORY_CHUNKED_SEND=0|no|arch without one part (VICTORY_CHUNKED_SEND=0): what that part gives inside the whole|arch
+archnoelide|VICTORY_ARCH=new VICTORY_BARRIER_ELIDE=0|no|arch without one part (VICTORY_BARRIER_ELIDE=0): what that part gives inside the whole|arch
+archnomerge2|VICTORY_ARCH=new VICTORY_INDIRECT_MERGE=0|no|arch with VICTORY_INDIRECT_MERGE at the value of today (0): what that part gives inside the whole|arch
+archnoclamp2|VICTORY_ARCH=new VICTORY_CLAMP_ONCE=0|no|arch with VICTORY_CLAMP_ONCE at the value of today (0): what that part gives inside the whole|arch
+archnocomputeq|VICTORY_ARCH=new VICTORY_ASYNC_QUEUE=off|no|arch with VICTORY_ASYNC_QUEUE at the value of today (off): what that part gives inside the whole|arch
+archnothreads16|VICTORY_ARCH=new VICTORY_THIN_THREADS=8|no|arch with VICTORY_THIN_THREADS at the value of today (8): what that part gives inside the whole|arch
+abarchcopysend|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_COPY_SEND|no|inside one arch run, VICTORY_COPY_SEND on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchaddrmap|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_ADDR_MAP|no|inside one arch run, VICTORY_ADDR_MAP on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchpermanent|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_PERMANENT|no|inside one arch run, VICTORY_PERMANENT on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchlistcuts|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_LIST_CUTS|no|inside one arch run, VICTORY_LIST_CUTS on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchplanskip|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_PLAN_SKIP|no|inside one arch run, VICTORY_PLAN_SKIP on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchrelayshort|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_RELAY_SHORT|no|inside one arch run, VICTORY_RELAY_SHORT on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchelide|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_BARRIER_ELIDE|no|inside one arch run, VICTORY_BARRIER_ELIDE on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchmerge2|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_INDIRECT_MERGE|no|inside one arch run, VICTORY_INDIRECT_MERGE between 2 and the level of today every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchclamp2|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_CLAMP_ONCE|no|inside one arch run, VICTORY_CLAMP_ONCE between 2 and the level of today every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)

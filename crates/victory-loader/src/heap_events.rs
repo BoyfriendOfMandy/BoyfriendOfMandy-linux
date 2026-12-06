@@ -31,10 +31,12 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::detour::{Patch, Site};
+use victory_core::arch::{Arch, part_from};
 
 /// The kinds of statement the layer is told (victory-gpu `heapfeed::Event`
 /// has the same numbers, and one more of its own: writes of ours).
@@ -451,12 +453,11 @@ pub const ALIGNMENTS: [Patch; 6] = [
     Patch { at: 0x248_D79D, len: 6, hash: ALIGN_16, new: ALIGN_256 },
 ];
 
-/// Whether the detours are to be placed, from `VICTORY_HEAP_FEED` and
-/// `VICTORY_LARP`: either `1`. Not `VICTORY_AB`: the feed cannot be turned
-/// inside a run (victory-gpu `heapfeed`).
-pub fn wanted_from(heap_feed: Option<&str>, larp: Option<&str>) -> bool {
-    let one = |v: Option<&str>| v == Some("1");
-    one(heap_feed) || one(larp)
+/// Whether the detours are to be placed, from `VICTORY_HEAP_FEED`, `VICTORY_LARP` and `VICTORY_ARCH`
+/// (`victory_core::arch::part`: the part's own `1` or `0`, then `VICTORY_LARP=1`, then `VICTORY_ARCH=new`). Not
+/// `VICTORY_AB`: the feed cannot be turned inside a run (victory-gpu `heapfeed`).
+pub fn wanted_from(heap_feed: Option<&str>, larp: Option<&str>, arch: Arch) -> bool {
+    part_from(heap_feed.map(OsStr::new), larp == Some("1"), arch, true)
 }
 
 /// Whether the detours are to be placed (the switches read once).
@@ -464,7 +465,7 @@ pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        wanted_from(var("VICTORY_HEAP_FEED").as_deref(), var("VICTORY_LARP").as_deref())
+        wanted_from(var("VICTORY_HEAP_FEED").as_deref(), var("VICTORY_LARP").as_deref(), victory_core::arch::arch())
     })
 }
 
@@ -1811,12 +1812,14 @@ mod tests {
 
     #[test]
     fn the_detours_go_in_only_when_a_switch_asks_and_never_by_the_ab() {
-        assert!(!wanted_from(None, None), "off by default: the title as it is");
+        assert!(!wanted_from(None, None, Arch::Old), "off by default: the title as it is");
         for v in ["", "0", "yes", "2", " 1"] {
-            assert!(!wanted_from(Some(v), Some(v)), "{v:?}");
+            assert!(!wanted_from(Some(v), Some(v), Arch::Old), "{v:?}");
         }
-        assert!(wanted_from(Some("1"), None));
-        assert!(wanted_from(None, Some("1")), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(Some("1"), None, Arch::Old));
+        assert!(wanted_from(None, Some("1"), Arch::Old), "VICTORY_LARP=1: every part");
+        assert!(wanted_from(None, None, Arch::New), "VICTORY_ARCH=new: every part");
+        assert!(!wanted_from(Some("0"), Some("1"), Arch::New), "its own 0 wins over both");
         assert!(align_wanted_from(None));
         assert!(align_wanted_from(Some("0")));
         assert!(!align_wanted_from(Some("1")), "VICTORY_HEAP_FEED_FILLS=1: the constants as before");

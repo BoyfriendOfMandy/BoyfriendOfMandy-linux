@@ -41,6 +41,13 @@ import statistics
 import sys
 
 MEMORY_COLUMNS = ("ram_resident_mb", "ram_commit_mb", "vram_used_mb", "shared_used_mb")
+# The build plan of 2026-12-06 (framelog.rs `Window::arch`, the last columns): MB its tiers 1 and 2 hold and the
+# demotions since the start (levels, averaged as they are), then counts a frame: the check's findings, flights told by
+# the relay's short path, submissions to the host compute queue, indirect executions joined, barriers left out.
+ARCH_LEVELS = ("tier1_mb", "tier2_mb", "tier_demotions_n")
+ARCH_COLUMNS = ARCH_LEVELS + (
+    "check_findings_n", "relay_short_n", "compute_submits_n", "indirect_merged_n", "barriers_elided_n",
+)
 # Wine's calls the layer counts (VICTORY_WINE_COUNT=1; crates/victory-gpu/src/wincount.rs),
 # a <name>_n and a <name>_ms column each, per frame.
 WINE_CALLS = ("protect", "faults", "watch", "query", "map", "alloc")
@@ -295,7 +302,7 @@ def window_means(rows):
     frames = sum(r.get("frames", 0.0) for r in rows) or float(len(rows))
     means = []
     for name in names:
-        if name in ("frames",) or name in MEMORY_COLUMNS or name.endswith("_pct") or name == "fps":
+        if name in ("frames",) or name in MEMORY_COLUMNS or name in ARCH_LEVELS or name.endswith("_pct") or name == "fps":
             means.append((name, sum(r[name] for r in rows) / len(rows)))
         else:
             # Per-frame averages of a window: weighted by its frames.

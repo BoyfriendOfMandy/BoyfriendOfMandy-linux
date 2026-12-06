@@ -197,6 +197,35 @@ mod standin;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
+// ----- The build plan of 2026-12-06 (event-fed memory, described binding, batched card work) -----
+// Its seams: the parts use these as they land, so some calls have no caller yet.
+/// The tiers of the title's card-visible memory, by class (part A).
+#[allow(dead_code)]
+mod tiers;
+/// The check of every tier 1 class (`VICTORY_ARCH_CHECK=1`, diagnostics builds).
+#[allow(dead_code)]
+mod check;
+/// Title addresses to the copies that live as long as the process (part B2, `VICTORY_ADDR_MAP`).
+#[allow(dead_code)]
+mod addrmap;
+/// The streamed finals class (part A3, `VICTORY_TEXTURES`; larp port).
+mod streamed;
+/// The texture heap (part A3; larp port).
+mod texheap;
+/// Frees of the title's view pool (part A3; larp port).
+mod slotfree;
+/// The budget of the card's memory (part A3; larp port).
+mod cardmem;
+/// Textures' state from the title's events only (part A3; larp port).
+mod texevents;
+/// Mip levels on the card under handles (part A3; larp port).
+mod mips;
+/// Readback objects and copy-backs at the title's read locks (part A4, `VICTORY_COPYBACK`; larp port).
+mod copyback;
+/// Tables described at the title's fill (part B1, `VICTORY_TABLES`; larp port).
+mod tablefill;
+/// The cached tables' end at the title's list begin and kick (part B1; larp port).
+mod fillclose;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

@@ -726,7 +726,11 @@ fn clamp_once() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_CLAMP_ONCE"))
+    // Any value but `0` is on, as before (a value that is no number is level 1); `2`, which `VICTORY_ARCH=new` asks
+    // for, clamps after the pass that wrote the arguments once it is built: until then it is `1`.
+    *ON.get_or_init(|| {
+        crate::switch::built_level("VICTORY_CLAMP_ONCE", 1, 1) >= 1 && crate::switch::prerequisites("VICTORY_CLAMP_ONCE")
+    })
 }
 
 /// Work recorded into a list that may change the records an open batch

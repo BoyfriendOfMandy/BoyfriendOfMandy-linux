@@ -244,6 +244,63 @@ after it with the picture fine. A run on the FidelityFX path (the DLSS runs)
 draws through passes the default does not use, so its first start may make
 pipelines of its own: a second start of the same run is the one to judge.
 
+## The build plan of 2026-12-06 under `play.sh`
+
+The layer's redesign (event-fed memory, described binding, batched card work) is
+built part by part, every part off unless asked for. `play.sh` passes the
+switches on as it finds them.
+
+- `VICTORY_ARCH=new` turns on every part, the larp ports among them.
+  `VICTORY_ARCH=old`, or unset, is the layer as it was.
+- A part's own variable at `1` or `0` wins over `VICTORY_ARCH` and
+  `VICTORY_LARP`. So `VICTORY_ARCH=new VICTORY_TABLES=0` is "everything but the
+  described tables". Before this plan, a part's `0` lost to `VICTORY_LARP=1`.
+- Parts that are on or off:
+  - memory: `VICTORY_FEED_NOTES`, `VICTORY_COPY_SEND`, `VICTORY_TEXTURES`,
+    `VICTORY_COPYBACK`, `VICTORY_IN_PLACE_PAGES`;
+  - binding: `VICTORY_TABLES`, `VICTORY_ADDR_MAP`, `VICTORY_PERMANENT`,
+    `VICTORY_VIEW_TABLE`, `VICTORY_LIST_CUTS`;
+  - the line: `VICTORY_PLAN_SKIP`, `VICTORY_RELAY_SHORT`,
+    `VICTORY_CHUNKED_SEND`;
+  - the card: `VICTORY_BARRIER_ELIDE`.
+- Parts with a level take their own value first, then their value under
+  `new`:
+
+  | Switch | Under `new` |
+  |---|---|
+  | `VICTORY_INDIRECT_MERGE` | `2` |
+  | `VICTORY_CLAMP_ONCE` | `2` |
+  | `VICTORY_PAIRED_FOR` | `all` |
+  | `VICTORY_ASYNC_QUEUE` | `on` |
+  | `VICTORY_THIN_THREADS` | `16` |
+
+  A level not built yet is read as the one below it, and the log says so once.
+- Under `new` the plan also sets the older switches its parts need:
+  `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
+  ask for a part on its own and one of these is missing, the part stays off and
+  the log says which switch it needs.
+- `VICTORY_ARCH_CHECK=1` (diagnostics builds) checks every memory class the
+  title feeds. It names any write the title made without stating it, before a
+  submission read it.
+- The frame log's last eight columns follow the plan:
+  - `tier1_mb` and `tier2_mb`: the MB its memory tiers hold;
+  - `tier_demotions_n`: demotions so far;
+  - per frame: the check's findings (`check_findings_n`), flights told by the
+    relay's short path (`relay_short_n`), submissions to the host compute queue
+    (`compute_submits_n`), indirect executions joined (`indirect_merged_n`) and
+    barriers left out (`barriers_elided_n`).
+- A line every 300 presents gives each memory class's tier.
+
+The playtest rows are `arch`, `archold`, `archchecks` and `archbatch1`. Then:
+
+- each part alone on today's layer (`feednotes` … `threads16`);
+- `arch` without each part (`archno…`);
+- in-run A/B rows of `arch` (`abarch…`).
+
+`scripts/linux/wine-tests.sh` runs the in-place memory tests (`port::`,
+`inplace::`) under each of its Wine-map modes. That run, on a machine with the
+card, is what confirms PC memory used in place under Wine.
+
 ## Shader compiler crash with proton-cachyos
 
 | Proton | vkd3d-proton | What happened |
