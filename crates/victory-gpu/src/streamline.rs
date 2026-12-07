@@ -253,10 +253,13 @@ static DLSS_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
 
 /// Streamline's proxies kept for frame generation: the device that made the
-/// direct queue and the queue the swap chain is made on.
+/// direct queue and the queue the swap chain is made on; with
+/// `VICTORY_ASYNC_QUEUE=on` the proxy of the host's compute queue too
+/// ([`proxied_compute_queue`]).
 struct Proxies {
-    _device: ID3D12Device,
+    device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    compute: std::sync::Mutex<Option<ID3D12CommandQueue>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1113,7 +1116,43 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
     tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    let _ = PROXIES.set(Proxies {
+        device: proxy_device,
+        queue: proxy_queue,
+        compute: std::sync::Mutex::new(None),
+    });
+    Some(native)
+}
+
+/// The host's compute queue (build plan part D5, `VICTORY_ASYNC_QUEUE=on`),
+/// made through Streamline's device proxy when frame generation made the
+/// direct queue so ([`device_made`]): Streamline then knows every queue the
+/// layer sends work to. The native queue is returned for our use and the
+/// proxy kept; `None` without frame generation's proxy (the caller makes
+/// the queue itself), or if the proxy made none.
+pub(crate) fn proxied_compute_queue(_device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let proxies = PROXIES.get()?;
+    let sl = SL.get()?;
+    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+    // SAFETY: plain queue creation through the proxy.
+    let proxy_queue: ID3D12CommandQueue = match unsafe { proxies.device.CreateCommandQueue(&desc) } {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: no compute queue from the device proxy");
+            return None;
+        }
+    };
+    let mut native = std::ptr::null_mut();
+    // SAFETY: a proxy queue; the native one comes back with a reference.
+    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!("Streamline: no native compute queue behind the proxy: {} ({code})", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: the reference slGetNativeInterface added.
+    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    tracing::info!("Streamline: the compute queue was made through the device proxy (frame generation)");
+    *proxies.compute.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy_queue);
     Some(native)
 }
 

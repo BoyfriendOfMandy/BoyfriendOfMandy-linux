@@ -19,8 +19,8 @@
 //! when it has run), but at the title's read lock, where the bytes are read ([`read_locked`]):
 //! 1. a read lock with no write since the last copy-back copies nothing (one copy-back per generation, [`Book`]);
 //! 2. else it waits for every flight in the air that writes the object: the last submission whose lists declared a
-//!    write into it, and every one before it (there is one host queue until part D5; stage S extends the wait to the
-//!    compute queue) (`crate::host::wait_finished`);
+//!    write into it, and every one before it, on either host queue (with part D5's compute queue the flights still
+//!    land in the order they were sent, so the wait covers a writer on the compute queue too) (`crate::host::wait_finished`);
 //! 3. the object's bytes are copied from its card copy into a readback buffer of ours on the layer's copy queue,
 //!    never on the line, and the read lock waits on that queue's own fence (`crate::host::with_copy_queue_sync`);
 //! 4. they go into title memory as a write of the layer's, and the title reads them.
@@ -847,6 +847,139 @@ mod tests {
                 }
                 // The writer has run before its objects go.
                 wait_for(&flights, 2);
+                drop((first, writer));
+            }
+        }
+    }
+
+    /// Build plan stage S, part D5 with A4 ([G10]): a read lock while a writer flight is in the air on the host's
+    /// compute queue (WARP). The writer, a compute list, is held back behind a fence of the test's until a helper
+    /// thread lets it go. The read lock's wait is for every flight that writes the object, on either queue
+    /// (`crate::host::wait_finished`: flights land in the order sent, whichever queue each ran on): here the writer's
+    /// value on the compute queue's fence. With it the copy-back returns the writer's bytes; without it (negative
+    /// control), the bytes from before.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_lock_with_a_writer_on_the_compute_queue_returns_its_bytes() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+        let Some(device) = warp() else {
+            eprintln!("no software device: skipped");
+            return;
+        };
+        const LEN: u64 = 256;
+        let buffer = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: LEN,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+            }
+            made.unwrap()
+        };
+        let upload = |byte: u8| {
+            let b = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut data = std::ptr::null_mut();
+            // SAFETY: an upload buffer of ours, `LEN` bytes.
+            unsafe {
+                b.Map(0, None, Some(&mut data)).unwrap();
+                std::ptr::write_bytes(data.cast::<u8>(), byte, LEN as usize);
+                b.Unmap(0, None);
+            }
+            b
+        };
+        // SAFETY (the rest): D3D12 calls on objects of this test, each waited for before its objects go.
+        unsafe {
+            let queue = |kind| device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() });
+            let direct = queue(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let compute = queue(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+            let copy = queue(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let wait_for = |fence: &ID3D12Fence, value: u64| {
+                fence.SetEventOnCompletion(value, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            };
+            let list = |kind, to: &ID3D12Resource, from: &ID3D12Resource| -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                list.CopyBufferRegion(to, 0, from, 0, LEN);
+                list.Close().unwrap();
+                (allocator, list)
+            };
+            let mut copies = 0u64;
+            for wait in [true, false] {
+                // The object's card copy holds the old bytes (1), from the direct queue; the writer, on the compute
+                // queue, copies the new ones (2) over them.
+                let object = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let (old, new) = (upload(1), upload(2));
+                let (direct_fence, compute_fence): (ID3D12Fence, ID3D12Fence) =
+                    (device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap());
+                let first = list(D3D12_COMMAND_LIST_TYPE_DIRECT, &object, &old);
+                direct.ExecuteCommandLists(&[Some(first.1.cast().unwrap())]);
+                direct.Signal(&direct_fence, 1).unwrap();
+                wait_for(&direct_fence, 1);
+                // The writer flight, held behind the gate, on the compute queue.
+                let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let writer = list(D3D12_COMMAND_LIST_TYPE_COMPUTE, &object, &new);
+                compute.Wait(&gate, 1).unwrap();
+                compute.ExecuteCommandLists(&[Some(writer.1.cast().unwrap())]);
+                compute.Signal(&compute_fence, 1).unwrap();
+                assert!(compute_fence.GetCompletedValue() < 1, "the writer is in the air");
+                let opener = wait.then(|| {
+                    let gate = gate.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        gate.Signal(1).unwrap();
+                    })
+                });
+                // The read lock: the wait for every flight that writes the object, here on the compute queue's fence,
+                // then the copy-back on the copy queue, waited for on its own fence.
+                if wait {
+                    let waiter = CreateEventW(None, false, false, None).unwrap();
+                    compute_fence.SetEventOnCompletion(1, waiter).unwrap();
+                    WaitForSingleObject(waiter, INFINITE);
+                }
+                let mut recorder = Recorder::new(&device).unwrap();
+                let bytes = recorder
+                    .copy(&device, &object, 0, LEN, |list| {
+                        copy.ExecuteCommandLists(&[Some(list.clone())]);
+                        copies += 1;
+                        copy.Signal(&copy_fence, copies).unwrap();
+                        wait_for(&copy_fence, copies);
+                        true
+                    })
+                    .expect("copied");
+                if wait {
+                    assert!(bytes.iter().all(|&b| b == 2), "the writer's bytes");
+                } else {
+                    assert!(bytes.iter().all(|&b| b == 1), "negative control: without the wait, the bytes from before");
+                    gate.Signal(1).unwrap();
+                }
+                if let Some(opener) = opener {
+                    opener.join().unwrap();
+                }
+                // The writer has run before its objects go.
+                wait_for(&compute_fence, 1);
                 drop((first, writer));
             }
         }

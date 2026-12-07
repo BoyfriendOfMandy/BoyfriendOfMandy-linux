@@ -1790,6 +1790,7 @@ mod tests {
                         Late::Run(Flight {
                             number: 1,
                             fence: 1,
+                            queue: 0,
                             lists: Vec::new(),
                             order: Vec::new(),
                             card: None,

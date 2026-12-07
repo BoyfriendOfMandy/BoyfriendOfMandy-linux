@@ -203,6 +203,16 @@ pub(super) unsafe fn send(
                     fail(format_args!("upload copy queue CPU wait failed ({e})"));
                 }
             }
+            // With the host's compute queue (build plan part D5) its later
+            // lists may read what the copy brings too: it waits as well.
+            if let Some(compute) = host.compute()
+                && let Err(e) = compute.queue.Wait(&q.fence, q.sent)
+            {
+                tracing::warn!(error = %e, "upload queue GPU wait of the compute queue failed; waiting on CPU");
+                if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
+                    fail(format_args!("upload copy queue CPU wait failed ({e})"));
+                }
+            }
             if total > 0 {
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 STATS[1].fetch_add(total, Ordering::Relaxed);

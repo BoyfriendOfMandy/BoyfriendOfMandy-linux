@@ -4,7 +4,10 @@
 //! moment a thread of ours wakes behind its last signal: the time the system
 //! takes to hand a submission to the card and to report it done is in it, 40
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
-//! around each submission.
+//! around each submission. Per host queue: with the compute queue
+//! (`VICTORY_ASYNC_QUEUE=on`) its submissions have stamps of their own, read
+//! by its own clock, and a line of their own; a submission in parts on both
+//! queues has none.
 
 use std::sync::Mutex;
 
@@ -92,28 +95,29 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
 }
 
-static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
+/// By [`super::two_queues::Engine`].
+static SPANS_MADE: [Mutex<Option<Option<Spans>>>; 2] = [const { Mutex::new(None) }; 2];
 
 impl Host {
     /// The lists that go in front of and behind a submission about to be
-    /// sent to the drawing queue, if stamps are asked for. The caller holds
-    /// the submission lock and has reserved `target` on this host's fence;
+    /// sent to `engine`'s queue, if stamps are asked for. The caller holds
+    /// the submission lock and has reserved `target` on that queue's fence;
     /// its signal follows the returned lists in the existing submission.
-    pub(super) fn span_lists(&self, target: u64) -> Option<[ID3D12CommandList; 2]> {
+    pub(super) fn span_lists(&self, engine: super::two_queues::Engine, target: u64) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
-        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = SPANS_MADE[engine as usize].lock().unwrap_or_else(|e| e.into_inner());
         let spans = made
             .get_or_insert_with(|| {
-                self.make_spans()
+                self.make_spans(engine)
                     .inspect_err(|e| tracing::warn!(error = %e, "no stamps around submissions"))
                     .ok()
             })
             .as_mut()?;
         let i = spans.next;
         // SAFETY: a plain query of the fence that follows this ring's lists.
-        let completed = unsafe { self.fence.GetCompletedValue() };
+        let completed = unsafe { self.fence_of(engine).GetCompletedValue() };
         let Some(read) = reserve_slot(&mut spans.last_fence[i], completed, target) else {
             spans.sums.skipped += 1;
             return None;
@@ -134,8 +138,9 @@ impl Host {
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
-    fn make_spans(&self) -> windows::core::Result<Spans> {
+    fn make_spans(&self, engine: super::two_queues::Engine) -> windows::core::Result<Spans> {
         let device = &self.device;
+        let kind = super::queues::list_type(engine);
         // SAFETY: plain object creation; lists of one allocator recorded one
         // after the other.
         unsafe {
@@ -152,11 +157,10 @@ impl Host {
             let back = self.read_back_buffer(16 * SPANS as u64).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
             let mut lists = Vec::with_capacity(2 * SPANS);
             for i in 0..2 * SPANS as u32 {
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i, 1, &back, u64::from(i) * 8);
                 list.Close()?;
@@ -168,7 +172,7 @@ impl Host {
                 _back: back,
                 data: data as usize,
                 lists,
-                ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
+                ticks_per_ms: self.queue_of(engine).GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 last_fence: [0; SPANS],
                 sums: Sums::default(),
@@ -230,27 +234,48 @@ pub(super) fn line(frames: f64) {
         }
         (s.0, s.1) = (0, 0);
     }
-    let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(spans)) = made.as_mut() else {
-        return;
-    };
-    let last = spans.sums.last;
-    let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
-    let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
-    tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working inside their brackets {:.1} ms, \
+    for (queue, made) in SPANS_MADE.iter().enumerate() {
+        let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(spans)) = made.as_mut() else {
+            continue;
+        };
+        let last = spans.sums.last;
+        let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
+        tracing::info!("{}", text(queue, &s, spans.ticks_per_ms, frames));
+    }
+}
+
+/// The line of a queue's stamps ([`line`]): the direct queue's as it always
+/// was, the compute queue's (`VICTORY_ASYNC_QUEUE=on`) with its name, both
+/// as `scripts/bench/lanes.py` reads them.
+fn text(queue: usize, s: &Sums, ticks_per_ms: f64, frames: f64) -> String {
+    let ms = |ticks: u64| ticks as f64 / ticks_per_ms / frames;
+    format!(
+        "the card's own stamps{} per frame: {:.1} submissions, working inside their brackets {:.1} ms, \
          between brackets {:.1} ms (includes unmeasured helpers and idle), the longest {:.1} ms, {:.1} samples skipped",
+        if queue == 1 { " on the compute queue" } else { "" },
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms,
+        s.longest as f64 / ticks_per_ms,
         s.skipped as f64 / frames
-    );
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SlotRead, Sums, reserve_slot};
+    use super::{SlotRead, Sums, reserve_slot, text};
+
+    /// The direct queue's line is as before; the compute queue's says so where `lanes.py` looks for it.
+    #[test]
+    fn each_queue_has_its_line() {
+        let mut s = Sums::default();
+        s.add(100, 150);
+        let direct = text(0, &s, 10.0, 1.0);
+        assert!(direct.starts_with("the card's own stamps per frame: 1.0 submissions, working inside their brackets 5.0 ms"), "{direct}");
+        let compute = text(1, &s, 10.0, 1.0);
+        assert!(compute.starts_with("the card's own stamps on the compute queue per frame: 1.0 submissions"), "{compute}");
+    }
 
     #[test]
     fn unused_timestamp_slot_is_reserved_without_reading_a_result() {

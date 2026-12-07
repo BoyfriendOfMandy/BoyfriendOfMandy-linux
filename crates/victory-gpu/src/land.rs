@@ -513,9 +513,10 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// What earlier fetches brought, for as long as a flight they ran behind
-/// has not landed: per fetch, the value the host's fence had been given
-/// behind the last flight sent before it, and by copy (its number) and
-/// piece the offsets it brought.
+/// has not landed: per fetch, the number of the last flight sent before it
+/// (with two host queues the flights' fence values are of two fences; their
+/// numbers order them all), and by copy (its number) and piece the offsets
+/// it brought.
 ///
 /// A fetch on the drawing queue runs behind everything sent before it, so
 /// it brings what those flights' shaders wrote too, and the merge of it put
@@ -528,8 +529,8 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
 
 impl Had {
-    /// Flights from the one behind which `fence` is signalled on are landed
-    /// next: what is of no use to them is dropped.
+    /// Flights from the one numbered `fence` on are landed next: what is of
+    /// no use to them is dropped.
     pub(crate) fn landing(&mut self, fence: u64) {
         self.0.retain(|had| had.0 >= fence);
     }

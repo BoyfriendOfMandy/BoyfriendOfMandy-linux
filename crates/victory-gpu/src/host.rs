@@ -169,6 +169,9 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// The host's compute queue, for the title's compute queues
+    /// (`VICTORY_ASYNC_QUEUE=on`, [`queues`]); `None`: everything on `queue`.
+    compute: Option<queues::Compute>,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -1534,6 +1537,9 @@ fn create() -> anyhow::Result<Host> {
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
+        // The title's compute queues on a queue of their own (build plan
+        // part D5): made here, or never.
+        let compute = two_queues::real().then(|| queues::Compute::make(&device)).flatten();
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1560,6 +1566,7 @@ fn create() -> anyhow::Result<Host> {
             device,
             queue,
             fence,
+            compute,
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -2044,6 +2051,12 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The queue it runs on, by its type: the direct queue, or with
+    /// `VICTORY_ASYNC_QUEUE=on` the compute queue for a list of the title's
+    /// compute queues ([`queues::for_kind`]). A compute list names no
+    /// drawing state ([`queues::state_for`]) and holds nothing a compute list
+    /// may not (`crate::list` cuts that out into a direct part).
+    engine: two_queues::Engine,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -2067,6 +2080,10 @@ pub(crate) struct HostList {
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
+    /// A compute list's prelude when it has to be a direct list
+    /// ([`HostList::prelude`]: a texture moved out of a drawing state, a twin
+    /// copied), taken and given back as `prelude` is.
+    prelude_direct: Mutex<Option<(Prelude, u64)>>,
     /// The pipelines the list binds, for reports of slow submissions: their
     /// names, shared with the pipelines (per-frame review 2026-12-01: a copy
     /// of each made per list before), which order and print as the text.
@@ -2132,6 +2149,9 @@ pub(crate) struct HostList {
     rests: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// The twins' copies recorded in the list itself ([`HostList::twin_copy`]).
+    #[cfg(test)]
+    twin_copies: AtomicU32,
     /// The list as its newer interfaces, once asked with
     /// [`host_queries_kept`] ([`HostList::list1`], [`HostList::list6`]).
     list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
@@ -2158,11 +2178,23 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
 /// (Each with when its allocator was made, for [`allocator_trim`].)
 static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+/// [`PRELUDES`] of the compute queue's type (`VICTORY_ASYNC_QUEUE=on`).
+static COMPUTE_PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+
+/// The preludes kept for lists of `engine`'s type.
+fn preludes_of(engine: two_queues::Engine) -> &'static Mutex<Vec<(Prelude, u64)>> {
+    match engine {
+        two_queues::Engine::Direct => &PRELUDES,
+        two_queues::Engine::Compute => &COMPUTE_PRELUDES,
+    }
+}
 
 impl Drop for HostList {
     fn drop(&mut self) {
-        if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        for prelude in [&mut self.prelude, &mut self.prelude_direct] {
+            if prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+                PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -2310,7 +2342,7 @@ type States = std::collections::HashMap<
 /// leaves behind: it notes which sides it uses as it finds them, and its
 /// prelude copies one side into the other at submission if that side is
 /// behind then. From its first use of a side on, the list knows.
-struct TwinUse {
+pub(crate) struct TwinUse {
     /// The depth texture (the title resource's host copy) and its twin.
     depth: std::sync::Arc<crate::resource::HostTexture>,
     twin: std::sync::Arc<crate::resource::Twin>,
@@ -2325,6 +2357,10 @@ struct TwinUse {
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
 }
+
+/// Twins' copies a compute list would have recorded and left out
+/// ([`HostList::twin_use`]; none is expected), since the start.
+pub(crate) static TWIN_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
@@ -5358,16 +5394,35 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 
 /// [`landable`] of the line's things themselves, `fence` giving each one's
 /// as [`landable`] takes it ([`late_fence`]): walked from the front, and only
-/// as far as the first flight the card has not run ([`relay_walk`]).
+/// as far as the first flight the card has not run ([`relay_walk`]). The
+/// thread that lands flights walks with [`landable_on`], which is this with
+/// one queue.
+#[cfg(test)]
 fn landable_by<T>(line: &[T], completed: u64, fence: impl Fn(&T) -> Option<u64>) -> usize {
     line.iter().position(|t| fence(t).is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
 /// What [`landable`] takes of a thing of the line: a flight's fence value,
 /// `None` for a write or a signal behind a flight.
+#[cfg(test)]
 fn late_fence(late: &Late) -> Option<u64> {
+    late_place(late).map(|(_, fence)| fence)
+}
+
+/// [`landable_by`] with two queues ([`queues`]): each flight's queue and the
+/// value signalled there behind it, against how far the card has run each
+/// queue (`completed`, by queue). Still in the order sent: a later flight
+/// the card has run, on the other queue, waits for an earlier one it has
+/// not. With one queue (every flight's 0) the same as [`landable_by`].
+fn landable_on<T>(line: &[T], completed: [u64; 2], place: impl Fn(&T) -> Option<(usize, u64)>) -> usize {
+    line.iter().position(|t| place(t).is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+}
+
+/// What [`landable_on`] takes of a thing of the line: a flight's queue and
+/// fence value, `None` for a write or a signal behind a flight.
+fn late_place(late: &Late) -> Option<(usize, u64)> {
     match late {
-        Late::Run(flight) => Some(flight.fence),
+        Late::Run(flight) => Some((flight.queue, flight.fence)),
         _ => None,
     }
 }
@@ -5424,7 +5479,8 @@ fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(u
 #[cfg(test)]
 mod relay_tests {
     use super::{
-        Flight, Late, flagged_pieces, join_joined, join_ranges, joined, landable, landable_by, landing_take, late_fence, touches,
+        Flight, Late, flagged_pieces, join_joined, join_ranges, joined, landable, landable_by, landable_on, landing_take, late_fence,
+        late_place, touches,
     };
 
     /// A seeded xorshift.
@@ -5575,6 +5631,60 @@ mod relay_tests {
         assert_eq!(landable(&line[3..], 6), 2);
     }
 
+    /// With the host's compute queue (build plan part D5) each flight is known by its queue and that queue's fence
+    /// value. Flights still land in the order sent, whichever queue each ran on: one the card has run on the compute
+    /// queue waits for an earlier one it has not run on the direct queue, and what follows each flight waits for it.
+    #[test]
+    fn flights_on_two_queues_land_in_the_order_they_were_sent() {
+        let place = |p: &Option<(usize, u64)>| *p;
+        // Direct flight (fence 5), its write, compute flight (its fence 2), a signal, direct flight (6).
+        let line = [Some((0, 5)), None, Some((1, 2)), None, Some((0, 6))];
+        assert_eq!(landable_on(&line, [4, 9], place), 0, "the compute flight ran, the direct one before it not");
+        assert_eq!(landable_on(&line, [5, 1], place), 2, "the direct flight and its write; the compute one not run");
+        assert_eq!(landable_on(&line, [5, 2], place), 4);
+        assert_eq!(landable_on(&line, [6, 2], place), 5);
+        assert_eq!(landable_on(&line, [u64::MAX, u64::MAX], place), 5);
+        // The first thing not landable is what the thread that lands waits for: its queue and value.
+        assert_eq!(line[landable_on(&line, [5, 1], place)], Some((1, 2)));
+        assert_eq!(landable_on::<Option<(usize, u64)>>(&[], [0, 0], place), 0);
+    }
+
+    /// With one queue (every flight the direct queue's) the walk by queue lands what the walk by fence lands, over
+    /// the same seeded lines as the walk below: the thread that lands flights walks by queue now.
+    #[test]
+    fn the_walk_by_queue_is_the_walk_by_fence_with_one_queue() {
+        let flight = |fence| {
+            Late::Run(Flight {
+                number: fence,
+                fence,
+                queue: 0,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                own: None,
+                written: Vec::new(),
+                textures: Vec::new(),
+            })
+        };
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2000 {
+            let mut last = 0u64;
+            let line: Vec<Late> = (0..rng.below(30))
+                .map(|_| match rng.below(3) {
+                    0 => Late::Signal(0x2000, rng.below(9)),
+                    _ => {
+                        last += 1 + rng.below(3);
+                        flight(last)
+                    }
+                })
+                .collect();
+            for completed in [0, rng.below(last + 2), last, u64::MAX] {
+                assert_eq!(landable_on(&line, [completed, 0], late_place), landable_by(&line, completed, late_fence));
+            }
+        }
+    }
+
     /// `VICTORY_RELAY_WALK`: over seeded lines of flights (fences mostly in
     /// the order sent, now and then not), their writes and signals, walking
     /// the line to the first flight not run lands as many things as the
@@ -5586,6 +5696,7 @@ mod relay_tests {
             Late::Run(Flight {
                 number: fence,
                 fence,
+                queue: 0,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: None,
@@ -5744,6 +5855,9 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    /// The queue and the value signalled there behind it (behind all of it:
+    /// its parts on the two queues wait each for the one before).
+    end: (two_queues::Engine, u64),
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
@@ -5759,8 +5873,11 @@ struct Sent {
 /// what is to be done once it has run.
 struct Flight {
     number: u64,
-    /// The value signalled on the host's fence behind it.
+    /// The value signalled on its queue's fence behind it (the host's
+    /// fence's, or with the compute queue [`queues::Compute`]'s).
     fence: u64,
+    /// The queue it ends on, by [`two_queues::Engine`] (0: the direct queue).
+    queue: usize,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -5799,8 +5916,12 @@ struct Line {
     narrow: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
-    /// The value signalled on the host's fence behind the last flight.
-    target: u64,
+    /// The value signalled behind the last flight on each queue's fence (by
+    /// [`two_queues::Engine`]; the compute queue's 0 without one).
+    target: [u64; 2],
+    /// The number of the last flight sent (an order of the flights whichever
+    /// queue each went to: `land::Had` keeps fetches by it).
+    last: u64,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
@@ -5827,7 +5948,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     written: Vec::new(),
     narrow: Vec::new(),
     lists: 0,
-    target: 0,
+    target: [0; 2],
+    last: 0,
     settling: false,
     poke: false,
     landed: Vec::new(),
@@ -6696,8 +6818,10 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
 }
 
 /// The copy-back at a title's read lock (build plan part A4, `crate::copyback`): waits until submission `number` and
-/// every one before it have finished, so that every flight in the air that wrote the object has run (one host queue).
-/// At once if they have. From a title thread that holds none of our locks, as [`land_before_remap`].
+/// every one before it have finished, so that every flight in the air that wrote the object has run, on either host
+/// queue (build plan D5 with [G10]: flights land in the order they were sent, whichever queue each ran on, so
+/// [`FINISHED`] passes a writer on the compute queue only once it has run). At once if they have. From a title
+/// thread that holds none of our locks, as [`land_before_remap`].
 pub(crate) fn wait_finished(number: u64) {
     if FINISHED.load(Ordering::Acquire) >= number || !late() {
         return;
@@ -6811,11 +6935,18 @@ fn late_helper() {
             continue;
         };
         // The card first, without the submission lock: the submitting
-        // thread prepares and sends meanwhile.
+        // thread prepares and sends meanwhile. (Each queue's last.)
         #[cfg(feature = "diagnostics")]
-        let _card = crate::timeline::card_wait(Some(target));
-        // SAFETY: our fence and event.
-        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
+        let _card = crate::timeline::card_wait(Some(target[0]));
+        // SAFETY: our fences and event.
+        unsafe {
+            wait_host_fence(&host.fence, target[0], event, "late helper");
+            if let Some(compute) = &host.compute
+                && target[1] > 0
+            {
+                wait_host_fence(&compute.fence, target[1], event, "late helper, the compute queue");
+            }
+        }
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -6936,19 +7067,20 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let (mut n, first) = if relay_walk() {
-                    // SAFETY: a plain query.
-                    let completed = unsafe { host.fence.GetCompletedValue() };
-                    (landable_by(&line.line, completed, late_fence), line.line.first().and_then(late_fence))
+                let (mut n, first) = if relay_walk() || host.compute.is_some() {
+                    // (With the compute queue each flight by its own queue's
+                    // fence, [`landable_on`].)
+                    let completed = host.completed_values();
+                    (landable_on(&line.line, completed, late_place), line.line.first().and_then(late_place))
                 } else {
-                    let fences: Vec<Option<u64>> = line.line.iter().map(late_fence).collect();
+                    let fences: Vec<Option<u64>> = line.line.iter().map(|l| late_place(l).map(|p| p.1)).collect();
                     // SAFETY: a plain query.
                     let completed = unsafe { host.fence.GetCompletedValue() };
-                    (landable(&fences, completed), fences[0])
+                    (landable(&fences, completed), fences[0].map(|f| (0, f)))
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(first.unwrap_or(0));
+                    break Err(first.unwrap_or((0, 0)));
                 }
                 if relay_each() {
                     n = landing_take(&line.line, n, |l| match l {
@@ -6988,12 +7120,13 @@ fn relay_worker() {
                 }
                 host.relay_land(items, &mut fetch);
             }
-            Err(target) => {
+            Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
+                let fence = host.fence_of(if queue == 1 { two_queues::Engine::Compute } else { two_queues::Engine::Direct });
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                unsafe { wait_host_fence(fence, target, event, "relay") };
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -7229,6 +7362,7 @@ pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
+pub(crate) mod queues;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod upq;
@@ -7607,11 +7741,18 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_of(two_queues::Engine::Direct)
+    }
+
+    /// A new list of `engine`'s type ([`queues::list_type`]; the direct type
+    /// if the host has no compute queue), open for recording.
+    pub(crate) fn new_list_of(&self, engine: two_queues::Engine) -> windows::core::Result<HostList> {
+        let engine = if self.compute.is_some() { engine } else { two_queues::Engine::Direct };
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(engine);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -7628,14 +7769,17 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        self.make_prelude_of(two_queues::Engine::Direct)
+    }
+
+    /// [`Host::make_prelude`] of `engine`'s type.
+    fn make_prelude_of(&self, engine: two_queues::Engine) -> Option<Prelude> {
+        let kind = queues::list_type(engine);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -7653,21 +7797,22 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    /// For tests: a host list of the compute queue's type, whether or not the
+    /// host has the queue (it is recorded and closed, not run there).
+    #[cfg(test)]
+    pub(crate) fn compute_list(&self) -> HostList {
+        self.make_list(two_queues::Engine::Compute).expect("a compute list")
+    }
+
+    fn make_list(&self, engine: two_queues::Engine) -> windows::core::Result<HostList> {
+        let kind = queues::list_type(engine);
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
-                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
+                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude_of(engine).map(|p| (p, now_ms()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -7695,12 +7840,14 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                engine,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
+                prelude_direct: Mutex::new(None),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -7723,6 +7870,8 @@ impl Host {
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
+                #[cfg(test)]
+                twin_copies: AtomicU32::new(0),
                 list1: OnceLock::new(),
                 list6: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -7955,7 +8104,7 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)?;
                         #[cfg(feature = "diagnostics")]
-                        let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
+                        let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends, two_queues::Engine::Direct);
                         if upcheck::on() {
                             looks = upcheck::record(self, list, &dirty);
                         }
@@ -8074,7 +8223,8 @@ impl Host {
                         list.Close()?;
                         // The list reads the memory.
                         filled();
-                        self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        // (With the compute queue: behind its flights first, [`queues`].)
+                        self.direct_ahead(&[Some(list.cast()?)]);
                         Ok(())
                     })()
                 };
@@ -8245,7 +8395,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     #[cfg(feature = "diagnostics")]
-                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compares);
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compares, two_queues::Engine::Direct);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -8518,11 +8668,13 @@ impl Host {
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
-        // The flights the fetch runs behind: those in the line by now have
-        // been given to the queue. On the copy queue, those landed here.
+        // The flights the fetch runs behind, by their numbers: those in the
+        // line by now have been given to the queues (with the compute queue
+        // the fetch waits for it, [`queues`]). On the copy queue, those
+        // landed here.
         let ahead = match copy_queue {
             Some(_) => 0,
-            None => line().target,
+            None => line().last,
         };
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -8549,12 +8701,23 @@ impl Host {
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
+                // With the compute queue, behind every flight sent there, and
+                // its later lists behind the fetch ([`queues`]).
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                self.before_fetch();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
-                drop(order);
+                // (Held to the signal with the compute queue only.)
+                let order = if self.compute.is_some() {
+                    Some(order)
+                } else {
+                    drop(order);
+                    None
+                };
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
+                self.fetch_sent(&fence, sent);
+                drop(order);
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
@@ -8667,7 +8830,9 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
+                // (Each by its number: `land::Had` orders the flights so,
+                // whichever queue each ran on.)
+                let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.number))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
@@ -8863,6 +9028,9 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    // (Behind the compute queue's flights too: they have run,
+                    // the fetch is settled.)
+                    self.direct_behind_compute(two_queues::Why::Fetch);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -9011,12 +9179,14 @@ impl Host {
         let most = {
             let mut line = line();
             line.joined(&flight_written, &sent.back, &sent.texture_back_ranges);
-            let Line { line: items, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, lists: flying, target, last, .. } = &mut *line;
             *flying += order.len();
-            *target = *submitted;
+            target[sent.end.0 as usize] = sent.end.1;
+            *last = sent.number;
             items.push(Late::Run(Flight {
                 number: sent.number,
-                fence: *target,
+                fence: sent.end.1,
+                queue: sent.end.0 as usize,
                 lists,
                 order,
                 card: sent.card,
@@ -9065,12 +9235,14 @@ impl Host {
         {
             let mut line = line();
             line.joined(&flight_written, &sent.back, &sent.texture_back_ranges);
-            let Line { line: items, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, lists: flying, target, last, .. } = &mut *line;
             *flying += 1;
-            *target = *submitted;
+            target[sent.end.0 as usize] = sent.end.1;
+            *last = number;
             items.push(Late::Run(Flight {
                 number,
-                fence: *target,
+                fence: sent.end.1,
+                queue: sent.end.0 as usize,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -9155,6 +9327,16 @@ impl Host {
                             working(true);
                         }
                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                    }
+                    // And the compute queue's last ([`queues`]).
+                    if let Some(compute) = &self.compute {
+                        let last = compute.sent.load(Ordering::Acquire);
+                        if compute.fence.GetCompletedValue() < last && compute.fence.SetEventOnCompletion(last, self.event).is_ok() {
+                            working(false);
+                            WaitForSingleObject(self.event, INFINITE);
+                            stood(waiting);
+                            working(true);
+                        }
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -9308,6 +9490,8 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Nothing of this submission went to a queue yet (`queues::ahead`).
+        queues::begin_submission();
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -9451,6 +9635,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        // The queue each of `lists` runs on (all direct without the compute
+        // queue, [`queues`]).
+        let mut engines: Vec<two_queues::Engine> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let split = Split::begin();
@@ -9535,12 +9722,14 @@ impl Host {
             let uploads = list.prelude_uploads(&mut batch);
             let prelude = list.prelude(&uploads, this_submission);
             #[cfg(feature = "diagnostics")]
-            crate::re_frame::prelude(prelude.as_ref(), uploads.len());
+            crate::re_frame::prelude(prelude.as_ref().map(|p| &p.1), uploads.len());
             FINER[PRELUDE].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if let Some(prelude) = prelude {
+            if let Some((engine, prelude)) = prelude {
                 lists.push(Some(prelude));
+                engines.push(engine);
             }
             lists.push(list.list.cast().ok());
+            engines.push(list.engine);
         }
         if let Some(uploads) = mip_uploads.take() {
             lists.push(Some(uploads));
@@ -9582,9 +9771,23 @@ impl Host {
         let card = self.card_before(runs, &declared, &picked, flown);
         #[cfg(feature = "diagnostics")]
         crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
+        // With the compute queue: the plan's wait before the first part
+        // (the sends that went ahead to the direct queue are its first, if
+        // any), and the plan told where the submission went once it has.
+        let finished_now = FINISHED.load(Ordering::Acquire);
+        let mut real_plan = None;
+        let mut first_wait = None;
         if let Some(probe) = probe {
-            let finished = FINISHED.load(Ordering::Acquire);
-            two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
+            match &self.compute {
+                Some(_) => {
+                    let first = if queues::ahead() { two_queues::Engine::Direct } else { engines.first().copied().unwrap_or(two_queues::Engine::Direct) };
+                    let waited = self.waited_by(first);
+                    first_wait = two_queues::needs(&probe, this_submission, card.is_some(), own.is_some(), first, finished_now, waited)
+                        .map(|(value, why)| (first, value, why));
+                    real_plan = Some(probe);
+                }
+                None => two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished_now),
+            }
         }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -9593,6 +9796,7 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+            engines.push(two_queues::Engine::Direct);
         }
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -9611,9 +9815,14 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
-        if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
-            lists.insert(0, Some(ahead));
-            lists.push(Some(behind));
+        if let Some((ahead, behind)) = stamp.and_then(|at| {
+            let (first, last) = (engines.first().copied(), engines.last().copied());
+            stamps::lists(at, first.unwrap_or(two_queues::Engine::Direct), last.unwrap_or(two_queues::Engine::Direct))
+        }) {
+            lists.insert(0, Some(ahead.1));
+            engines.insert(0, ahead.0);
+            lists.push(Some(behind.1));
+            engines.push(behind.0);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -9621,31 +9830,68 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
-            *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists(*submitted) {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+            let end = if self.compute.is_none() {
+                *submitted += 1;
+                #[cfg(feature = "diagnostics")]
+                if let Some([front, behind]) = self.span_lists(two_queues::Engine::Direct, *submitted) {
+                    lists.insert(0, Some(front));
+                    lists.push(Some(behind));
+                    firsts.iter_mut().for_each(|first| *first += 1);
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                // SAFETY: closed lists; the fence is ours.
+                let signalled = unsafe {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
+                };
+                if let Err(e) = signalled {
+                    fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                }
+                (two_queues::Engine::Direct, *submitted)
+            } else {
+                // With the compute queue: in parts by queue ([`queues`]).
+                #[cfg(feature = "diagnostics")]
+                if let Some(engine) = engines.first().copied().filter(|&e| engines.iter().all(|&o| o == e) && !(queues::ahead() && e != two_queues::Engine::Direct)) {
+                    let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                    let target = match (engine, &self.compute) {
+                        (two_queues::Engine::Compute, Some(c)) => {
+                            c.sent.load(Ordering::Relaxed) + queues::parts(&engines, &cuts).len() as u64
+                        }
+                        _ => *submitted + 1,
+                    };
+                    if let Some([front, behind]) = self.span_lists(engine, target) {
+                        lists.insert(0, Some(front));
+                        engines.insert(0, engine);
+                        lists.push(Some(behind));
+                        engines.push(engine);
+                        firsts.iter_mut().for_each(|first| *first += 1);
+                    }
+                }
+                let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                // SAFETY: closed lists of their queues' types; the fences are ours.
+                let (end, signalled, waited) = unsafe { self.send_submission(&lists, &engines, &cuts, &mut submitted, first_wait) };
+                if let Some(probe) = real_plan.take() {
+                    let steps = own.is_some();
+                    two_queues::went(probe, this_submission, card.is_some(), steps, runs.len(), finished_now, signalled, end, waited);
+                }
+                end
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-            self.card_sent();
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            crate::timeline::sent(
+                sending,
+                end.1,
+                stamp,
+                end.0 == two_queues::Engine::Compute || two_queues::title_kind() == Some(two_queues::COMPUTE),
+            );
+            if self.compute.is_none() {
+                self.card_sent();
             }
+            stage.next("submit: noting what is in the air");
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -9659,6 +9905,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                end,
                 card,
                 back,
                 own,
@@ -9671,36 +9918,54 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
-            firsts
-                .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
-                .collect()
+        #[allow(clippy::single_range_in_vec_init)]
+        let groups: Vec<std::ops::Range<usize>> = if timing() {
+            firsts.iter().zip(firsts.iter().skip(1).chain([&lists.len()])).map(|(&a, &b)| a..b).collect()
         } else {
-            vec![&lists[..]]
+            vec![0..lists.len()]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        #[allow(clippy::single_range_in_vec_init)]
+        let groups = [0..lists.len()];
         submitting(2, runs.len());
+        let mut signalled_all = [None; 2];
+        let mut waited_any = false;
+        let mut end_all = (two_queues::Engine::Direct, 0);
         for (i, group) in groups.iter().enumerate() {
-            *submitted += 1;
             let started = std::time::Instant::now();
-            // SAFETY: closed lists; the fence and event are ours.
+            // SAFETY: closed lists of their queues' types; the fences and the
+            // event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let waited = if self.compute.is_none() {
+                    *submitted += 1;
+                    self.queue.ExecuteCommandLists(&lists[group.clone()]);
+                    self.card_sent();
+                    end_all = (two_queues::Engine::Direct, *submitted);
+                    self.queue.Signal(&self.fence, *submitted).and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event))
+                } else {
+                    // With the compute queue: in parts by queue, the first
+                    // group behind the plan's wait ([`queues`]).
+                    let (end, signalled, waited) =
+                        self.send_submission(&lists[group.clone()], &engines[group.clone()], &[], &mut submitted, first_wait.take());
+                    for (all, one) in signalled_all.iter_mut().zip(signalled) {
+                        *all = one.or(*all);
+                    }
+                    waited_any |= waited;
+                    end_all = end;
+                    self.fence_of(end.0).SetEventOnCompletion(end.1, self.event)
+                };
                 #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+                crate::timeline::sent(
+                    sending,
+                    end_all.1,
+                    stamp,
+                    end_all.0 == two_queues::Engine::Compute || two_queues::title_kind() == Some(two_queues::COMPUTE),
+                );
                 match waited {
                     Ok(()) => {
                         working(false);
                         #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
+                        let _card = crate::timeline::card_wait(Some(end_all.1));
                         WaitForSingleObject(self.event, INFINITE);
                         stood(started);
                         working(true);
@@ -9735,6 +10000,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        if let Some(probe) = real_plan.take() {
+            two_queues::went(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished_now, signalled_all, end_all, waited_any);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -10363,7 +10631,11 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
-        self.twins_to_depth();
+        // A compute list may not copy a twin: the direct part `crate::list`
+        // cuts after it does ([`HostList::twins_ahead`]).
+        if self.engine == two_queues::Engine::Direct {
+            self.twins_to_depth();
+        }
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
@@ -10536,17 +10808,37 @@ impl HostList {
         if !prelude_pool() {
             return;
         }
-        let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
-            kept.push(prelude);
-        } else {
-            drop(kept);
-            drop(prelude);
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        for (slot, engine) in [(&self.prelude, self.engine), (&self.prelude_direct, two_queues::Engine::Direct)] {
+            let Some(prelude) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                continue;
+            };
+            let mut kept = preludes_of(engine).lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() < PRELUDES_KEPT {
+                kept.push(prelude);
+            } else {
+                drop(kept);
+                drop(prelude);
+                PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// The queue the list runs on ([`HostList::engine`]'s field).
+    pub(crate) fn engine(&self) -> two_queues::Engine {
+        self.engine
+    }
+
+    /// For tests: the twins' copies recorded in the list itself.
+    #[cfg(test)]
+    pub(crate) fn twin_copies(&self) -> u32 {
+        self.twin_copies.load(Ordering::Relaxed)
+    }
+
+    /// The state a barrier of this list moves `texture` to for `state`:
+    /// [`legal_state`], and on a compute list only what it may name
+    /// ([`queues::state_for`]), as [`HostList::transition`] notes it.
+    pub(crate) fn legal_state(&self, texture: &ID3D12Resource, state: u32) -> u32 {
+        queues::state_for(self.engine, legal_state(texture, state))
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -10782,7 +11074,7 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased_rt = copy.aliased_rt;
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = queues::state_for(self.engine, legal_for(copy.flags(), wanted));
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -10825,7 +11117,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = queues::state_for(self.engine, legal_for(copy.flags(), wanted));
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -10926,7 +11218,14 @@ impl HostList {
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
         drop(twins);
-        if copy {
+        if copy && self.engine == two_queues::Engine::Compute {
+            // Not reached: a compute list is cut into a direct part before a
+            // call that may need a twin's copy (`crate::list`); a compute list
+            // may not hold one. Left out, said once.
+            TWIN_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a depth twin's copy on a compute list was left out"));
+        } else if copy {
             self.twin_copy(&depth, &twin, colour);
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
@@ -10977,6 +11276,8 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
+        #[cfg(test)]
+        self.twin_copies.fetch_add(1, Ordering::Relaxed);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
@@ -11012,6 +11313,54 @@ impl HostList {
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
         }
+    }
+
+    /// Whether this is a compute list whose shaders wrote twins that their
+    /// depth textures lack ([`HostList::twins_to_depth`]'s work): the title's
+    /// next call on its list goes to a direct part, which copies them
+    /// (`crate::list`), as does a depth texture's use after the write.
+    pub(crate) fn twins_ahead(&self) -> bool {
+        self.engine == two_queues::Engine::Compute
+            && self
+                .twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|u| u.behind[0] == Some(true) || u.late)
+    }
+
+    /// The twins this list wrote last ([`HostList::twins_ahead`]), for the
+    /// direct part after it: there [`HostList::carry_twins`] copies them.
+    pub(crate) fn twins_to_carry(&self) -> Vec<TwinUse> {
+        self.twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|u| u.behind[0] == Some(true) || u.late)
+            .map(|u| TwinUse {
+                depth: u.depth.clone(),
+                twin: u.twin.clone(),
+                needs: [false; 2],
+                behind: [u.behind[0], None],
+                writing: false,
+                late: u.late,
+            })
+            .collect()
+    }
+
+    /// The twins a compute list before this one wrote last
+    /// ([`HostList::twins_to_carry`]): this list's own from here on, given to
+    /// their depth textures where it uses them or at its close.
+    pub(crate) fn carry_twins(&self, carried: Vec<TwinUse>) {
+        if carried.is_empty() {
+            return;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        for u in carried {
+            twins.insert(std::sync::Arc::as_ptr(&u.twin) as usize, u);
+        }
+        drop(twins);
+        self.changed_something();
     }
 
     /// A draw or dispatch being prepared writes title texture `resource`
@@ -11126,10 +11475,28 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
+    ///
+    /// The queue it runs on comes back with it: the list's own, or for a
+    /// compute list that moves a texture out of a drawing state or copies a
+    /// twin (which a compute list may not hold), the direct queue: a direct
+    /// part of the submission, which the compute list waits for.
+    fn prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        submission: u64,
+    ) -> Option<(two_queues::Engine, ID3D12CommandList)> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        // A compute list's prelude goes to the direct queue if a move it
+        // makes is one a compute list may not.
+        let direct = std::cell::Cell::new(false);
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let transition = |texture: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            if !queues::may_move(self.engine, before.0 as u32, after.0 as u32) {
+                direct.set(true);
+            }
+            transition(texture, before, after)
+        };
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         if twins.is_empty() && uploads.is_empty() && states.is_empty() {
@@ -11241,10 +11608,13 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        // The twins' copies are of depth textures: a direct list's.
+        let engine = if direct.get() || !syncs.is_empty() { two_queues::Engine::Direct } else { self.engine };
+        let slot = if engine == self.engine { &self.prelude } else { &self.prelude_direct };
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+            let kept = if prelude_pool() { preludes_of(engine).lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude_of(engine)).map(|p| (p, now_ms())));
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
@@ -11261,7 +11631,7 @@ impl HostList {
                 list.Reset(allocator, None)?;
                 #[cfg(feature = "diagnostics")]
                 let stamp =
-                    host().and_then(|h| ownstamps::begin(h, list, ownstamps::Kind::Preludes));
+                    host().and_then(|h| ownstamps::begin(h, list, ownstamps::Kind::Preludes, engine));
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -11295,7 +11665,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        list.cast().ok().map(|list| (engine, list))
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -13989,6 +14359,7 @@ impl Meter {
         crate::streamline::line(frames);
         let card_clock = card_clock_line(frames, ms);
         two_queues::line(frames);
+        queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -14695,7 +15066,7 @@ impl Host {
             copy.keep(texture);
             let list = &copy.list;
             #[cfg(feature = "diagnostics")]
-            let stamp = ownstamps::begin(self, list, ownstamps::Kind::Present);
+            let stamp = ownstamps::begin(self, list, ownstamps::Kind::Present, two_queues::Engine::Direct);
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {

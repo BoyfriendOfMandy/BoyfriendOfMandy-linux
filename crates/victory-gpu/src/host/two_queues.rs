@@ -1,22 +1,29 @@
-//! Where each host submission would go if the title's compute queues had a
-//! host queue of their own, and what it would have to wait for there
-//! (`VICTORY_ASYNC_QUEUE=plan`). Only a plan: everything still runs on the one
-//! direct queue, as before; the frame line says how the plan came out.
+//! The title's compute queues on a host compute queue of their own
+//! (`VICTORY_ASYNC_QUEUE=on`, build plan part D5), and the plan of it that
+//! came first (`VICTORY_ASYNC_QUEUE=plan`): where each host submission goes
+//! and what it has to wait for there.
 //!
-//! Why a plan and not the queue: a list runs only on a queue of its own type
+//! With `plan` everything still runs on the one direct queue, as before; the
+//! frame line says how the plan came out. With `on` (or `1`) the queue is
+//! real (`super::queues`): the host lists of the title's compute lists are
+//! compute lists, and a submission's parts go to the queue of their lists'
+//! type, each queue with a fence of its own.
+//!
+//! Why the list type matters: a list runs only on a queue of its own type
 //! (D3D12 refuses a compute list on a direct queue and a direct list on a
 //! compute queue), and the type is chosen when the list is made, before
-//! anything is recorded into it. Every host list is a direct list now, and
-//! what the layer records into the title's compute lists is not all
-//! something a compute list may hold: a texture a shader reads is put in both
-//! read states (0x40 | 0x80, `crate::draw`), and the pixel one is a drawing
-//! state; a depth texture with a colour twin is copied through a drawn pass.
-//! A submission cannot be sent to the direct queue instead once its lists
-//! are compute lists, so whatever a compute list cannot hold has to be known,
-//! or cut out into a direct part, while it is recorded. This module is the
-//! half that can be had without that: the order between two queues, and the
-//! counts of what would stand in the way, so that a run shows whether the
-//! rest is worth doing.
+//! anything is recorded into it. What the layer records into the title's
+//! compute lists is not all something a compute list may hold: a texture a
+//! shader reads is put in both read states (0x40 | 0x80, `crate::draw`), and
+//! the pixel one is a drawing state; a depth texture with a colour twin is
+//! copied through a drawn pass. So on a compute list the states are cut to
+//! those a compute list may name (`super::queues::compute_state`), and what
+//! it cannot hold at all is cut out into a direct part while it is recorded
+//! (`crate::list`'s cuts): the depth twins' copies, draws and the state they
+//! set, clears, resolves, copies of depth textures. A part's prelude that
+//! moves a texture out of a drawing state, or copies a twin, is a direct list
+//! too. A submission is then a run of parts on the two queues, each part
+//! waiting for the one before it on the other queue.
 //!
 //! What the plan keeps between the queues ([`Plan::place`]), each as a wait of
 //! one queue for a value the other signals behind a submission (a wait for a
@@ -27,7 +34,12 @@
 //!   behind the lists are numbered in the order they are sent (`relay`'s
 //!   merge leaves out bytes sent after a compare's number, and each compare
 //!   flags what changed since the one before it); so a submission with them
-//!   waits for the last one of the other queue that had them;
+//!   waits for the last one of the other queue that had them. With the queue
+//!   real the sends go on the direct queue whichever queue the lists run on,
+//!   behind everything the compute queue was given (`super::queues`), and
+//!   every submission of the compute queue comes behind the last that had
+//!   them, whether it has some or not: a list of the compute queue may read
+//!   what a send of the direct queue's put there before it was submitted;
 //! - steps done on the card behind the flights (`card_steps`): they read what
 //!   every submission sent before wrote, so they wait for the other queue's
 //!   last submission;
@@ -37,11 +49,12 @@
 //!   for that one;
 //! - a wait for a memory value passed because a flight in the air will write
 //!   it (`late_met_known`): behind that flight, if it is on the other queue;
-//! - tile mappings made while a submission is prepared (they go to its
-//!   queue): behind the other queue's last submission;
+//! - tile mappings made while a submission is prepared (they go to the
+//!   direct queue): behind the other queue's last submission;
 //! - a texture the title's compute queue names that is in a drawing state
 //!   now: its state is moved by a list on the direct queue first, and the
-//!   compute queue waits for that;
+//!   compute queue waits for that (with the queue real: the list's prelude
+//!   is that direct list, a part of the submission);
 //! - submissions of ours (the present's copy): behind everything.
 //!
 //! What it does not keep: the title's own waits for fences and for memory
@@ -112,8 +125,18 @@ pub(crate) enum Why {
     Tiles,
     Handoff,
     Ours,
+    /// With the queue real: the layer's sends on the direct queue (copies in
+    /// the card's memory, tile mappings) behind every flight of the compute
+    /// queue (`super::queues`).
+    Sends,
+    /// With the queue real and the relay: the compute queue behind the
+    /// relay's fetch of card copies' pieces on the direct queue.
+    Fetch,
+    /// With the queue real: a part of a submission behind its part before,
+    /// on the other queue.
+    Parts,
 }
-const WHYS: usize = 7;
+pub(crate) const WHYS: usize = 10;
 
 /// What is known of a submission when it is sent.
 pub(crate) struct Ask<'a> {
@@ -134,6 +157,9 @@ pub(crate) struct Ask<'a> {
     /// The number of the submission whose bottom-of-pipe write met a wait
     /// it passed (0: none).
     pub(crate) after: u64,
+    /// With the queue real: the queue its first part goes to (`None`: the
+    /// plan chooses, [`Plan::place`]).
+    pub(crate) engine: Option<Engine>,
 }
 
 /// Where a submission would go: the queue, the value signalled behind it
@@ -171,15 +197,13 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Places the submission `ask` sent now; `finished`: the submissions up to
-    /// this number have finished (nothing waits for them).
-    pub(crate) fn place(&mut self, ask: &Ask, finished: u64) -> Placed {
-        let engine = match ask.title {
-            Some(COMPUTE) if ask.holds & (STATE | TWINS) == 0 => Engine::Compute,
-            _ => Engine::Direct,
-        };
-        let (q, o) = (engine as usize, 1 - engine as usize);
-        // What it has to come behind, on the other queue: the highest value.
+    /// What `ask`, whose first part goes to `engine`, has to come behind on
+    /// the other queue: the highest value, and why. `real`: the queue is real
+    /// (with it, a submission with copies in the card's memory comes behind
+    /// everything the other queue was given, and every submission behind the
+    /// other queue's last that had them: see the file).
+    fn behind_of(&self, ask: &Ask, engine: Engine, finished: u64, real: bool) -> Option<(u64, Why)> {
+        let o = 1 - engine as usize;
         let mut need: Option<(u64, Why)> = None;
         let mut behind = |dep: Option<Sent>, why: Why| {
             if let Some((number, on, value)) = dep
@@ -200,6 +224,9 @@ impl Plan {
             behind(self.last[o], Why::Tiles);
         }
         if ask.card {
+            behind(if real { self.last[o] } else { self.card[o] }, Why::Card);
+        }
+        if real {
             behind(self.card[o], Why::Card);
         }
         for t in ask.textures {
@@ -209,6 +236,28 @@ impl Plan {
             let at = self.recent.partition_point(|s| s.0 < ask.after);
             behind(self.recent.get(at).copied().filter(|s| s.0 == ask.after), Why::Value);
         }
+        need
+    }
+
+    /// Places the submission `ask` sent now; `finished`: the submissions up to
+    /// this number have finished (nothing waits for them).
+    pub(crate) fn place(&mut self, ask: &Ask, finished: u64) -> Placed {
+        let engine = ask.engine.unwrap_or(match ask.title {
+            Some(COMPUTE) if ask.holds & (STATE | TWINS) == 0 => Engine::Compute,
+            _ => Engine::Direct,
+        });
+        let q = engine as usize;
+        // What it has to come behind, on the other queue: the highest value.
+        let mut need = self.behind_of(ask, engine, finished, false);
+        let mut behind = |dep: Option<Sent>, why: Why| {
+            if let Some((number, on, value)) = dep
+                && on != engine
+                && number > finished
+                && need.is_none_or(|(v, _)| value > v)
+            {
+                need = Some((value, why));
+            }
+        };
         if engine == Engine::Compute && ask.holds & NOW != 0 {
             // A list of the direct queue's, after everything sent there,
             // with a signal of its own.
@@ -243,40 +292,110 @@ impl Plan {
             wait,
         }
     }
+
+    /// With the queue real: what `ask`, whose first part goes to `engine`,
+    /// waits for on the other queue's fence ([`Plan::place`]'s reasons), if
+    /// it is above `waited`, the value that queue waits behind already.
+    pub(crate) fn needs(&self, ask: &Ask, engine: Engine, finished: u64, waited: u64) -> Option<(u64, Why)> {
+        self.behind_of(ask, engine, finished, true).filter(|&(value, _)| value > waited)
+    }
+
+    /// With the queue real: `ask` went. `signalled`: the value signalled
+    /// behind its last part on each queue it used, `end` the queue and value
+    /// behind its last part (behind everything of it: its parts wait each for
+    /// the one before). What it named is remembered by `end`; its copies in
+    /// the card's memory by the direct queue's value (where they go).
+    pub(crate) fn went(&mut self, ask: &Ask, finished: u64, signalled: [Option<u64>; 2], end: (Engine, u64)) {
+        for (q, value) in signalled.iter().enumerate() {
+            if let Some(&value) = value.as_ref() {
+                let engine = if q == 0 { Engine::Direct } else { Engine::Compute };
+                self.last[q] = Some((ask.number, engine, value));
+                self.sent[q] = self.sent[q].max(value);
+            }
+        }
+        let sent = (ask.number, end.0, end.1);
+        if ask.card {
+            let direct = signalled[Engine::Direct as usize].map(|v| (ask.number, Engine::Direct, v));
+            self.card[Engine::Direct as usize] = direct.or(Some(sent));
+        }
+        for &t in ask.textures {
+            self.textures.insert(t, sent);
+        }
+        if self.textures.len() > 4 * REMEMBERED {
+            self.textures.retain(|_, s| s.0 > finished);
+        }
+        self.recent.push_back(sent);
+        if self.recent.len() > REMEMBERED {
+            self.recent.pop_front();
+        }
+    }
 }
 
-/// Whether submissions are planned for two queues
-/// (`VICTORY_ASYNC_QUEUE=plan`; off by default).
+/// What `VICTORY_ASYNC_QUEUE` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    /// Unset, `0` or anything else: one host queue, as before.
+    Off,
+    /// `plan`: planned for two queues and counted; everything runs on the
+    /// direct queue.
+    Plan,
+    /// `on` or `1` (and `on` under `VICTORY_ARCH=new`): the title's compute
+    /// queues on a host compute queue (build plan part D5).
+    Queue,
+}
+
+/// [`Mode`] for a value of the switch.
+pub(crate) fn mode_from(value: Option<&str>) -> Mode {
+    match value.map(str::trim) {
+        Some("plan") => Mode::Plan,
+        Some("1" | "on") => Mode::Queue,
+        _ => Mode::Off,
+    }
+}
+
+/// The switch's [`Mode`], read once ([`crate::switch::level`]: its own
+/// value, else `on` under `VICTORY_ARCH=new`).
 ///
 /// The gameplay frame is about 45 ms, and the card is busy for most of it
 /// running about 11,000 small commands at 130-140 W of its 220: it waits on
 /// itself more than it works. A frame timeline (tl.190) had the submission
 /// the title waited for stand 7.2 ms sent and not begun, behind other work
 /// on the one queue. The title runs part of its work on compute queues of
-/// its own, beside its drawing, and on the console that work overlaps.
-/// Whether giving it a host queue of its own is worth the work it takes is
-/// what this plan is for: how many submissions would go there, how many
-/// would stay for what they hold, and how many waits between the queues
-/// it would take. `VICTORY_ASYNC_QUEUE=1` (the queue itself) is not built:
-/// it plans and says so.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    // (`crate::switch::level`: its own value, else `on` under `VICTORY_ARCH=new`.)
-    *ON.get_or_init(|| match crate::switch::level("VICTORY_ASYNC_QUEUE").as_deref() {
-        Some("plan") => {
-            tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
-            true
+/// its own, beside its drawing, and on the console that work overlaps. A
+/// standing frame's compute queue had about 1.6 ms of the card's work (M,
+/// run d239 against timing run d183), so the queue is for that overlap, not
+/// for the card's time as a whole. `plan` says how many submissions would
+/// go there, how many would stay for what they hold, and how many waits
+/// between the queues it takes; `on` sends them.
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = crate::switch::level("VICTORY_ASYNC_QUEUE");
+        let mode = mode_from(asked.as_deref());
+        match mode {
+            Mode::Plan => tracing::info!(
+                "submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before"
+            ),
+            Mode::Queue => tracing::info!(
+                "the title's compute queues run on a host compute queue beside the direct queue (VICTORY_ASYNC_QUEUE={})",
+                asked.as_deref().unwrap_or("on")
+            ),
+            Mode::Off => {}
         }
-        Some(asked @ ("1" | "on")) => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE={asked}: the title's compute work on a host compute queue is not built yet (its lists \
-                 are recorded as direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the \
-                 direct queue"
-            );
-            true
-        }
-        _ => false,
+        mode
     })
+}
+
+/// Whether submissions are planned for two queues, or sent to them
+/// (`plan` or `on`; off by default).
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
+}
+
+/// Whether the title's compute queues run on a host compute queue
+/// (`VICTORY_ASYNC_QUEUE=on`; the host makes it then, `super::queues`).
+pub(crate) fn real() -> bool {
+    mode() == Mode::Queue
 }
 
 thread_local! {
@@ -384,33 +503,37 @@ static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
 /// compute, copy, ours or not known); lists of the compute queues'; of
 /// those submissions, the ones with [`READ`], [`STATE`], [`TWINS`], [`NOW`],
 /// the ones placed on the compute queue, and those of them without a wait;
-/// waits by [`Why`]; waits of the compute queue for the direct one.
-static STATS: [AtomicU64; 12 + WHYS] = [const { AtomicU64::new(0) }; 12 + WHYS];
+/// waits of the compute queue for the direct one; with the queue real, the
+/// submissions in parts on both queues; waits by [`Why`].
+static STATS: [AtomicU64; 13 + WHYS] = [const { AtomicU64::new(0) }; 13 + WHYS];
 const LISTS: usize = 4;
 const HELD: usize = 5;
 const PLACED: usize = 9;
 const FREE: usize = 10;
 const COMPUTE_WAITS: usize = 11;
-const WAITS: usize = 12;
+const BOTH: usize = 12;
+const WAITS: usize = 13;
 
-/// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
-/// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
-    let title = probe.title.map(|t| t.0);
-    let ask = Ask {
-        number,
-        title,
-        holds: probe.holds,
-        card,
-        steps,
-        tiles: TILES.load(Relaxed) != probe.tiles,
-        textures: &probe.textures,
-        after: probe.title.map_or(0, |t| t.1),
-    };
-    let placed = {
-        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
-        plan.get_or_insert_with(Plan::default).place(&ask, finished)
-    };
+impl Probe {
+    /// The submission as the plan asks about it.
+    fn ask(&self, number: u64, card: bool, steps: bool, engine: Option<Engine>) -> Ask<'_> {
+        Ask {
+            number,
+            title: self.title.map(|t| t.0),
+            holds: self.holds,
+            card,
+            steps,
+            tiles: TILES.load(Relaxed) != self.tiles,
+            textures: &self.textures,
+            after: self.title.map_or(0, |t| t.1),
+            engine,
+        }
+    }
+}
+
+/// Counts a submission of the title queue of type `title`, with `lists`
+/// host lists and what it holds.
+fn counted(title: Option<u32>, holds: u8, lists: usize) {
     let by = match title {
         Some(0) => 0,
         Some(COMPUTE) => 1,
@@ -421,11 +544,30 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
     if title == Some(COMPUTE) {
         STATS[LISTS].fetch_add(lists as u64, Relaxed);
         for (i, bit) in [READ, STATE, TWINS, NOW].into_iter().enumerate() {
-            if ask.holds & bit != 0 {
+            if holds & bit != 0 {
                 STATS[HELD + i].fetch_add(1, Relaxed);
             }
         }
     }
+}
+
+/// A wait of `engine`'s queue for the other one, for `why`.
+pub(crate) fn waited(engine: Engine, why: Why) {
+    STATS[WAITS + why as usize].fetch_add(1, Relaxed);
+    if engine == Engine::Compute {
+        STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
+    }
+}
+
+/// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
+/// `card` and `steps` as there, `lists` its host lists, `finished` as there.
+pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
+    let ask = probe.ask(number, card, steps, None);
+    let placed = {
+        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        plan.get_or_insert_with(Plan::default).place(&ask, finished)
+    };
+    counted(ask.title, ask.holds, lists);
     if placed.engine == Engine::Compute {
         STATS[PLACED].fetch_add(1, Relaxed);
         if placed.wait.is_none() {
@@ -433,10 +575,48 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
         }
     }
     if let Some((_, why)) = placed.wait {
-        STATS[WAITS + why as usize].fetch_add(1, Relaxed);
-        if placed.engine == Engine::Compute {
-            STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
+        waited(placed.engine, why);
+    }
+}
+
+/// With the queue real ([`Plan::needs`]): what a submission whose first part
+/// goes to `engine` waits for on the other queue's fence, above `waited`.
+pub(crate) fn needs(probe: &Probe, number: u64, card: bool, steps: bool, engine: Engine, finished: u64, waited: u64) -> Option<(u64, Why)> {
+    let ask = probe.ask(number, card, steps, Some(engine));
+    let plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    plan.as_ref().and_then(|plan| plan.needs(&ask, engine, finished, waited))
+}
+
+/// With the queue real ([`Plan::went`]): the submission went, in parts on
+/// the queues `signalled` names, ending at `end`; `waited`: its first part
+/// waited for the other queue (counted by the sender).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn went(
+    probe: Probe,
+    number: u64,
+    card: bool,
+    steps: bool,
+    lists: usize,
+    finished: u64,
+    signalled: [Option<u64>; 2],
+    end: (Engine, u64),
+    waited: bool,
+) {
+    let ask = probe.ask(number, card, steps, Some(end.0));
+    {
+        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        plan.get_or_insert_with(Plan::default).went(&ask, finished, signalled, end);
+    }
+    counted(ask.title, ask.holds, lists);
+    if signalled[Engine::Compute as usize].is_some() {
+        STATS[PLACED].fetch_add(1, Relaxed);
+        if !waited {
+            STATS[FREE].fetch_add(1, Relaxed);
         }
+        if signalled[Engine::Direct as usize].is_some() {
+            STATS[BOTH].fetch_add(1, Relaxed);
+        }
+        crate::tiers::count(crate::tiers::Count::ComputeSubmits, 1);
     }
 }
 
@@ -447,15 +627,21 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let waits: f64 = s[WAITS..].iter().sum();
+    let (how, went) = if real() {
+        ("VICTORY_ASYNC_QUEUE=on; the compute queue's lists run on the host's compute queue", "went to the compute queue")
+    } else {
+        ("VICTORY_ASYNC_QUEUE; everything runs on the direct queue", "would go to a compute queue")
+    };
     tracing::info!(
-        "two host queues, planned per frame (VICTORY_ASYNC_QUEUE; everything runs on the direct queue): submissions of the \
+        "two host queues per frame ({how}): submissions of the \
          title's direct queue {:.1}, of its compute queues {:.1} ({:.1} lists), of its copy queues {:.1}, ours or not known {:.1}; \
-         of the compute queues' submissions, {:.1} read a texture in both read states (a compute list would name the first \
+         of the compute queues' submissions, {:.1} read a texture in both read states (a compute list names the first \
          alone), {:.1} begin or end a texture in a drawing state and {:.1} copy depth twins (both stay on the direct queue), \
-         {:.1} name a texture in a drawing state now (moved on the direct queue first); {:.1} would go to a compute queue, \
-         {:.1} of them without a wait; waits between the queues {waits:.1}, {:.1} of them by the compute queue: for copies in \
-         the card's memory {:.1}, steps on the card {:.1}, textures {:.1}, memory values a flight of the other queue writes \
-         {:.1}, tile mappings {:.1}, a texture's state moved first {:.1}, ours {:.1}",
+         {:.1} name a texture in a drawing state now (moved on the direct queue first); {:.1} {went}, \
+         {:.1} of them without a wait, {:.1} in parts on both queues; waits between the queues {waits:.1}, {:.1} of them by \
+         the compute queue: for copies in the card's memory {:.1}, steps on the card {:.1}, textures {:.1}, memory values a \
+         flight of the other queue writes {:.1}, tile mappings {:.1}, a texture's state moved first {:.1}, ours {:.1}, the \
+         direct queue's sends behind the compute queue {:.1}, the relay's fetch {:.1}, a submission's parts {:.1}",
         s[0],
         s[1],
         s[LISTS],
@@ -467,6 +653,7 @@ pub(crate) fn line(frames: f64) {
         s[HELD + 3],
         s[PLACED],
         s[FREE],
+        s[BOTH],
         s[COMPUTE_WAITS],
         s[WAITS + Why::Card as usize],
         s[WAITS + Why::Steps as usize],
@@ -475,6 +662,9 @@ pub(crate) fn line(frames: f64) {
         s[WAITS + Why::Tiles as usize],
         s[WAITS + Why::Handoff as usize],
         s[WAITS + Why::Ours as usize],
+        s[WAITS + Why::Sends as usize],
+        s[WAITS + Why::Fetch as usize],
+        s[WAITS + Why::Parts as usize],
     );
 }
 
@@ -492,6 +682,7 @@ mod tests {
             tiles: false,
             textures: &[],
             after: 0,
+            engine: None,
         }
     }
 
@@ -618,6 +809,93 @@ mod tests {
         assert_eq!((n.engine, n.wait), (Engine::Compute, Some((5, Why::Handoff))));
         let after = plan.place(&ask(5, DIRECT), 0);
         assert_eq!(after.value, 6);
+    }
+
+    /// `VICTORY_ASYNC_QUEUE`: `plan` plans, `on` and `1` are the queue (built now; stage 0 read `on` as `plan`),
+    /// anything else is off.
+    #[test]
+    fn the_switch_reads_plan_and_the_queue() {
+        assert_eq!(mode_from(None), Mode::Off);
+        assert_eq!(mode_from(Some("plan")), Mode::Plan);
+        assert_eq!(mode_from(Some("on")), Mode::Queue);
+        assert_eq!(mode_from(Some("1")), Mode::Queue);
+        assert_eq!(mode_from(Some(" on ")), Mode::Queue);
+        for junk in ["0", "", "yes", "2", "off"] {
+            assert_eq!(mode_from(Some(junk)), Mode::Off, "{junk:?}");
+        }
+        // Under `VICTORY_ARCH=new` the value is `on` (`crate::switch`'s test): the queue.
+        let level = victory_core::arch::level_from(None, victory_core::arch::Arch::New, "VICTORY_ASYNC_QUEUE");
+        assert_eq!(mode_from(level.as_deref()), Mode::Queue);
+        let level = victory_core::arch::level_from(None, victory_core::arch::Arch::Old, "VICTORY_ASYNC_QUEUE");
+        assert_eq!(mode_from(level.as_deref()), Mode::Off);
+    }
+
+    /// With the queue real, a submission is remembered by the values its parts were signalled at.
+    fn went(plan: &mut Plan, ask: &Ask, signalled: [Option<u64>; 2], end: (Engine, u64)) {
+        plan.went(ask, 0, signalled, end);
+    }
+
+    /// The queue real: the plan's waits are the actual fences' values. A compute submission comes behind the last
+    /// direct one with copies in the card's memory, whether it has some or not; one with them comes behind
+    /// everything the compute queue was given; what the other queue waits behind already is left out.
+    #[test]
+    fn with_the_queue_real_the_waits_are_the_fences_values() {
+        use Engine::{Compute as C, Direct as D};
+        let mut plan = Plan::default();
+        // Direct 1 at value 7, with sends; then compute 2 at its value 3.
+        let one = Ask { card: true, ..ask(1, DIRECT) };
+        assert_eq!(plan.needs(&one, D, 0, 0), None);
+        went(&mut plan, &one, [Some(7), None], (D, 7));
+        let two = ask(2, COMPUTE_QUEUE);
+        assert_eq!(plan.needs(&two, C, 0, 0), Some((7, Why::Card)), "behind the sends of the direct queue");
+        assert_eq!(plan.needs(&two, C, 0, 7), None, "waited behind already");
+        assert_eq!(plan.needs(&two, C, 1, 0), None, "finished");
+        went(&mut plan, &two, [None, Some(3)], (C, 3));
+        // Direct 3 with a compare: behind all the compute queue was given.
+        let three = Ask { card: true, ..ask(3, DIRECT) };
+        assert_eq!(plan.needs(&three, D, 0, 0), Some((3, Why::Card)));
+        // Direct 4, nothing shared: free.
+        assert_eq!(plan.needs(&ask(4, DIRECT), D, 0, 0), None);
+        // Ours: behind all of the compute queue.
+        assert_eq!(plan.needs(&ask(5, None), D, 0, 0), Some((3, Why::Ours)));
+    }
+
+    /// The queue real: a submission in parts on both queues is behind all its parts at its end; what it named is
+    /// waited for there, its copies in the card's memory at the direct queue's value; a memory value a flight writes
+    /// at that flight's end.
+    #[test]
+    fn with_the_queue_real_a_submission_in_parts_is_waited_for_at_its_end() {
+        use Engine::{Compute as C, Direct as D};
+        let mut plan = Plan::default();
+        let t = [0x2000usize];
+        // Compute 1: a direct prelude (value 4), then its lists on the compute queue (value 9), and sends ahead.
+        let one = Ask { textures: &t, card: true, ..ask(1, COMPUTE_QUEUE) };
+        went(&mut plan, &one, [Some(4), Some(9)], (C, 9));
+        // A direct submission naming the texture: behind the compute part, where the texture was named last.
+        let two = Ask { textures: &t, ..ask(2, DIRECT) };
+        assert_eq!(plan.needs(&two, D, 0, 0), Some((9, Why::Texture)));
+        // A later compute submission: behind the direct part with the sends (the queue's own order does the rest).
+        assert_eq!(plan.needs(&ask(3, COMPUTE_QUEUE), C, 0, 0), Some((4, Why::Card)));
+        // A direct one whose queue passed a value the first one's flight writes: behind its end.
+        let four = Ask { after: 1, ..ask(4, DIRECT) };
+        assert_eq!(plan.needs(&four, D, 0, 0), Some((9, Why::Value)));
+        // Steps on the card, tiles: behind the other queue's last value.
+        assert_eq!(plan.needs(&Ask { steps: true, ..ask(5, DIRECT) }, D, 0, 0), Some((9, Why::Steps)));
+        assert_eq!(plan.needs(&Ask { tiles: true, ..ask(5, DIRECT) }, D, 0, 0), Some((9, Why::Tiles)));
+    }
+
+    /// Negative control: the plan as it planned (not real) keeps its own order: a compute submission without copies
+    /// in the card's memory does not wait for the direct queue's sends. With the queue real it does: the rule that
+    /// was added is what orders it.
+    #[test]
+    fn without_the_real_rule_a_compute_submission_passes_the_sends() {
+        let mut plan = Plan::default();
+        plan.place(&Ask { card: true, ..ask(1, DIRECT) }, 0);
+        let p = plan.place(&ask(2, COMPUTE_QUEUE), 0);
+        assert_eq!((p.engine, p.wait), (Engine::Compute, None));
+        let mut real = Plan::default();
+        went(&mut real, &Ask { card: true, ..ask(1, DIRECT) }, [Some(1), None], (Engine::Direct, 1));
+        assert!(real.needs(&ask(2, COMPUTE_QUEUE), Engine::Compute, 0, 0).is_some());
     }
 
     /// The states a list begins and ends a texture with: the compute ones
