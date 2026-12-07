@@ -8,11 +8,11 @@
 //!
 //! **The event path** (tier 1). larp keeps no texture in title memory: its loaded textures and mip levels live under
 //! handles of its own on the card, and their state follows the title's events (a view made, a release, an unlock, a
-//! video write-back), never a look at memory. Here the title's mip streaming is still the title's, in its own windows
-//! (the pager's full mode, which hands the levels to handles, needs larp's mip replacement, not ported:
-//! `crate::pager`), so the event path covers the textures that lie in the layer's arena (`crate::pager::in_arena`:
-//! the loaded textures of the streamed resource maps), and the rest stay on today's path. A texture in the arena is
-//! detiled again only where one of the title's events since its last detiling covers its memory ([`Book`]):
+//! video write-back), never a look at memory. Here the mip levels are under handles too, with the title's mip streaming
+//! replaced and the pager in its full mode (`crate::mips`, victory-hle `mips_front`), and their registry is below
+//! ([`Hosted`]); the loaded textures stay in the layer's arena (`crate::pager::in_arena`: the textures of the streamed
+//! resource maps), on the event path, and the rest on today's path. A texture in the arena is detiled again only where
+//! one of the title's events since its last detiling covers its memory ([`Book`]):
 //! - a storage read that finished into it (victory-hle `stream_dest`);
 //! - the close of a lock that may write it (`crate::wcheap`'s unlock);
 //! - the video player's write-back of a decoded frame's planes (victory-hle `mips_front`);
@@ -23,13 +23,20 @@
 //! states the bytes it covers (`crate::check::stated`) and each submission that samples a texture the event path
 //! passed over hashes them again (`crate::check::read_by_submission`), so such a write is named with its address.
 //!
-//! Left out of larp's: the handles and their registry (with larp's `mips.rs`), the views and objects made at a handle,
-//! the slots' holds across frees (`crate::slotfree` defers the frees), and the diagnostics of the texture levels and
-//! their writers (`texlevels.rs`, `writers.rs`).
+//! **The handles' registry** (larp's `Hosted`, `handle_shows` and the rest the mips need): each live mip handle with
+//! the description its views are of, the first level its last complete change shows, and the console resource object
+//! the layer made at the handle (`crate::resource::texture_at`), whose host copy is the handle's texture. A handle
+//! enters at its hand-out ([`handle_registered`]) and leaves at its release ([`handle_released`]); a view at a handle
+//! not in it shows nothing, as a texture whose memory is gone (`crate::texture::mapped_bytes`, [`crate::mips::mapped`]).
+//! larp's registry also holds a texture per change and the slots made again when a change completes; here a handle's
+//! texture is one for its life (`crate::mips`, "The texture"), so it holds none of that.
+//!
+//! Left out of larp's: the slots' holds across frees (`crate::slotfree` defers the frees), and the diagnostics of the
+//! texture levels and their writers (`texlevels.rs`, `writers.rs`).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Whether the part is on for this run: `VICTORY_TEXTURES` ([`crate::switch::part`], read once; `VICTORY_AB` does
 /// not turn it) with the pager's group, which it needs (`VICTORY_PAGER`); asked without the pager, it says so once
@@ -249,6 +256,75 @@ fn line(c: &[u64; EVENTS + 3]) -> String {
         c[DETILED],
         c[PASSED],
     )
+}
+
+// ----- The handles' registry (larp's `Hosted`, `handle_shows`) -----
+
+/// A live mip handle as the registry has it: the description its views are of, the first title level its last
+/// complete change shows (`u32::MAX`: none yet), and the console resource object the layer made at the handle (0
+/// until a view or an upload asks for it, `crate::resource::texture_at`).
+#[derive(Debug)]
+pub(crate) struct Hosted {
+    pub(crate) key: [u32; 14],
+    shown: AtomicU32,
+    object: AtomicUsize,
+}
+
+impl Hosted {
+    /// The first title level shown; none before the first change is complete.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn shown(&self) -> Option<u32> {
+        Some(self.shown.load(Relaxed)).filter(|&f| f != u32::MAX)
+    }
+
+    /// The console object made at the handle; 0: none yet.
+    pub(crate) fn object(&self) -> usize {
+        self.object.load(Relaxed)
+    }
+
+    /// The object made at the handle, `made` if none was before (then `made` is the one kept): the one kept.
+    pub(crate) fn object_or(&self, made: usize) -> usize {
+        match self.object.compare_exchange(0, made, Relaxed, Relaxed) {
+            Ok(_) => made,
+            Err(kept) => kept,
+        }
+    }
+}
+
+static HANDLES: RwLock<Option<HashMap<u64, Arc<Hosted>>>> = RwLock::new(None);
+/// Whether a handle was ever registered: until then [`handle_hosted`] is one relaxed load.
+static ANY_HANDLE: AtomicBool = AtomicBool::new(false);
+
+/// A mip handle was handed out (`crate::mips::hand_out`), of the description `key`.
+pub(crate) fn handle_registered(handle: u64, key: [u32; 14]) {
+    let hosted = Arc::new(Hosted { key, shown: AtomicU32::new(u32::MAX), object: AtomicUsize::new(0) });
+    HANDLES.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(handle, hosted);
+    ANY_HANDLE.store(true, Relaxed);
+}
+
+/// The change of `handle` to the levels from `first` on is complete: those are what it shows from now on.
+pub(crate) fn handle_shows(handle: u64, first: u32) {
+    if let Some(h) = handle_hosted(handle) {
+        h.shown.store(first, Relaxed);
+    }
+}
+
+/// The registry's entry of a live handle.
+pub(crate) fn handle_hosted(handle: u64) -> Option<Arc<Hosted>> {
+    if !ANY_HANDLE.load(Relaxed) {
+        return None;
+    }
+    HANDLES.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&handle).cloned()
+}
+
+/// `handle` was released (`crate::mips::release`): its entry leaves, and is given back for its object to be let go.
+pub(crate) fn handle_released(handle: u64) -> Option<Arc<Hosted>> {
+    HANDLES.write().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&handle)
+}
+
+/// The handles registered now.
+pub(crate) fn handles() -> usize {
+    HANDLES.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)
 }
 
 #[cfg(test)]

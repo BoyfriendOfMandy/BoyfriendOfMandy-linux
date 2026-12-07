@@ -3249,6 +3249,10 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     if len == 0 {
         return 0;
     }
+    // (Build plan part A3: a mip handle is no memory; all of a live one's levels are on the card, `crate::mips`.)
+    if crate::mips::is_handle(at as u64) {
+        return crate::mips::mapped(at as u64, len);
+    }
     let start = at as usize;
     let end = start.saturating_add(len);
     // Streamed textures lie in views of physical pages, of which the runtime

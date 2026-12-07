@@ -9435,6 +9435,9 @@ impl Host {
         crate::shadow::preparing(this_submission);
         // (Build plan part A4: the readback objects its lists write, `crate::copyback`; one load without the part.)
         crate::copyback::submitting(this_submission, runs.iter().map(|run| run.list.as_raw() as usize));
+        // (Build plan part A3: the mip levels landed since the last submission, uploaded ahead of its lists, in the
+        // first run's group, `crate::mips`; one lock and an empty queue without the part.)
+        let mut mip_uploads = crate::mips::drain(self);
         let started = std::time::Instant::now();
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
@@ -9518,6 +9521,9 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
+            if let Some(uploads) = mip_uploads.take() {
+                lists.push(Some(uploads));
+            }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let preluding = std::time::Instant::now();
             let uploads = list.prelude_uploads(&mut batch);
@@ -9529,6 +9535,9 @@ impl Host {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+        }
+        if let Some(uploads) = mip_uploads.take() {
+            lists.push(Some(uploads));
         }
         batch.fill();
         stage.next("submit: the last refreshes");

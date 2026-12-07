@@ -219,7 +219,7 @@ pub mod cardmem;
 /// Textures' state from the title's events only (part A3; larp port): where the front end tells the events it hears.
 pub mod texevents;
 /// Mip levels on the card under handles (part A3; larp port).
-mod mips;
+pub mod mips;
 /// Readback objects and copy-backs at the title's read locks (part A4, `VICTORY_COPYBACK`; larp port).
 mod copyback;
 /// Tables described at the title's fill (part B1, `VICTORY_TABLES`; larp port): the front end tells the fills and

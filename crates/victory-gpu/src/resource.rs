@@ -197,6 +197,12 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// The resource description whose words (as views and placed textures carry it) are `words`.
+pub(crate) fn desc_of_words(words: &[u32; 14]) -> ResourceDesc {
+    // SAFETY: 56 bytes in the description's layout.
+    unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() }
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -2102,7 +2108,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         const TEXTURE_2D: u32 = 3;
         let mut tiled = None;
         let mut texture = None;
+        // (Build plan part A3: a texture at a mip handle is the full description's, every level in memory of its own,
+        // filled by `crate::mips`, never from title memory.)
+        let at_handle = r.at_handle();
         let shape_fits = fills(&r.desc)
+            && !at_handle
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
@@ -2195,7 +2205,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
+        host.filled = fills(&r.desc) && !at_handle;
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -4393,7 +4403,9 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+    // (Build plan part A3: a texture the layer made at a mip handle has no memory of the title's: its host copy is
+    // `crate::mips`'s, never read from title memory.)
+    (r.desc.dimension != BUFFER && !r.at_handle()).then(|| (r.data().cast_const(), r.desc))
 }
 
 /// `f` of texture `this`'s console layout (its first plane), as
@@ -4485,6 +4497,11 @@ impl Resource {
     #[cfg(windows)]
     fn layout(&self) -> Option<&texture::Texture> {
         self.host.layout.get_or_init(|| texture_layout(&self.desc)).as_ref()
+    }
+
+    /// Whether it is the layer's texture at a mip handle (build plan part A3, `crate::mips`): no title memory.
+    fn at_handle(&self) -> bool {
+        matches!(self.backing, Backing::Address(at) if crate::mips::is_handle(at as u64))
     }
 
     fn data(&self) -> *mut u8 {
@@ -4945,7 +4962,8 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let r = resource(this);
-    if r.desc.dimension == BUFFER {
+    // (No title memory at a mip handle, build plan part A3.)
+    if r.desc.dimension == BUFFER || r.at_handle() {
         return None;
     }
     let t = texture_layout(&r.desc)?;
@@ -5015,6 +5033,11 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // (Build plan part A3: at a mip handle, the handle's one texture, of its description, made at its first ask;
+    // `crate::mips`. None for a handle not known or released. One test of a bit without the part.)
+    if crate::mips::is_handle(address) {
+        return texture_at_handle(address, desc);
+    }
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -5100,6 +5123,44 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     Some(out)
+}
+
+/// The layer's texture at mip handle `handle` (build plan part A3, `crate::mips`): the console object made at the
+/// handle with the handle's description (a view of another is said there and shown as the handle's), made at the first
+/// ask and kept in the handles' registry (`crate::texevents::Hosted`) until the handle's release. Not in
+/// [`PLACED_TEXTURES`]: a handle names one texture for its life, and its object goes after it
+/// ([`release_object`]).
+#[cfg(windows)]
+fn texture_at_handle(handle: u64, desc: &[u32; 14]) -> Option<This> {
+    let key = crate::mips::key_at(handle, desc)?;
+    let hosted = crate::texevents::handle_hosted(handle)?;
+    if hosted.object() != 0 {
+        return Some(hosted.object() as This);
+    }
+    let d = desc_of_words(&key);
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let mut out = std::ptr::null();
+    if create_at_address(std::ptr::null(), handle, &d, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out) != S_OK {
+        return None;
+    }
+    resource(out).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let kept = hosted.object_or(out as usize);
+    if kept != out as usize {
+        // Made on two threads at once: the first kept stands.
+        release_object(out);
+    }
+    Some(kept as This)
+}
+
+/// Lets go of the layer's reference to a resource object it made itself (a texture at a released mip handle, once no
+/// frame or submission in flight can name it: `crate::mips`).
+#[cfg(windows)]
+pub(crate) fn release_object(this: This) {
+    if !this.is_null() {
+        resource_release(this);
+    }
 }
 
 pub(crate) extern "system" fn create_placed(
