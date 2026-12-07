@@ -5321,6 +5321,18 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// Build plan part A3: the event path on tier 1 for the arena's textures; today's path (the write watch, the guards
+    /// and the hash) for every other texture, and for every texture on tier 3 (negative control: the part off, a
+    /// texture of the arena still hashes).
+    #[test]
+    fn a_texture_takes_the_event_path_on_tier_1_in_the_arena_only() {
+        assert_eq!(texture_path_for(1, true), TexturePath::Events);
+        assert_eq!(texture_path_for(1, false), TexturePath::Tracked, "outside the arena: no events heard");
+        assert_eq!(texture_path_for(3, true), TexturePath::Tracked, "the part off");
+        assert_eq!(texture_path_for(3, false), TexturePath::Tracked);
+        assert_eq!(texture_path(0x1000, 0x1000), TexturePath::Tracked, "no arena open: today's path");
+    }
+
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
 
