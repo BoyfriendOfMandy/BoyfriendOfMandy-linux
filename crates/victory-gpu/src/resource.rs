@@ -6396,6 +6396,49 @@ mod tests {
         }
     }
 
+    /// Build plan part D5, the depth twin's cut (WARP): a compute list whose shaders write a depth texture's twin
+    /// records no copy of it into the depth texture (a compute list may not hold one), says its twins are ahead,
+    /// and hands them to the direct part after it, whose close copies them. Negative control: a direct list that
+    /// wrote the twin copies it at its own close, as before, and is never ahead.
+    #[cfg(windows)]
+    #[test]
+    fn a_compute_lists_twins_are_copied_in_its_direct_part() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        const DEPTH_WRITE: u32 = 0x10;
+        let desc = ResourceDesc { flags: 6, ..texture(4, 4, 40, 1) };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, DEPTH_WRITE, null.cast(), &RESOURCE_IIDS[0], &mut depth),
+            S_OK
+        );
+        if twin_resource(depth).is_none() {
+            return; // twins are turned off
+        }
+        let compute = host.compute_list();
+        assert!(compute.twin_use(depth, true, true));
+        compute.twins_written();
+        assert!(compute.twins_ahead(), "the twin is ahead of its depth texture");
+        let carried = compute.twins_to_carry();
+        assert_eq!(carried.len(), 1);
+        compute.close();
+        assert_eq!(compute.twin_copies(), 0, "no twin's copy on a compute list");
+        let direct = host.new_list().unwrap();
+        assert_eq!(direct.engine(), crate::host::two_queues::Engine::Direct);
+        direct.carry_twins(carried);
+        direct.close();
+        assert_eq!(direct.twin_copies(), 1, "the direct part copies it at its close");
+        // Negative control: on a direct list, as before.
+        let before = host.new_list().unwrap();
+        assert!(before.twin_use(depth, true, true));
+        before.twins_written();
+        assert!(!before.twins_ahead(), "a direct list is never ahead");
+        before.close();
+        assert_eq!(before.twin_copies(), 1);
+    }
+
     /// A depth texture with a stencil plane that the title also asks
     /// unordered access for gets a twin of the stencil plane, and what
     /// shaders write there is in the stencil plane once the list is closed:

@@ -260,7 +260,10 @@ static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// By the queue their host lists run on ([`crate::host::two_queues::Engine`]:
+/// `VICTORY_ASYNC_QUEUE=on` gives a compute list's back list a compute host
+/// list, `crate::host::queues::for_kind`).
+static BACKS: [Mutex<Vec<usize>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -422,7 +425,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(&BACKS[back_engine(self.kind)]).push(inner.back);
         }
     }
 }
@@ -443,10 +446,16 @@ fn back_list(_kind: u32) -> This {
     std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
 }
 
-/// A list of ours, closed.
+/// The pool of [`BACKS`] for lists of type `kind`.
+fn back_engine(kind: u32) -> usize {
+    crate::host::queues::for_kind(kind) as usize
+}
+
+/// A list of ours, closed; one whose host list is of `kind`'s queue's type
+/// (`Recording::back` by type).
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(&BACKS[back_engine(kind)]).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;

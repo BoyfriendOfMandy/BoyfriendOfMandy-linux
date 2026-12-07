@@ -18,6 +18,10 @@
 //! preludes and the present too. A stamp is read once both of its values are
 //! there (they are cleared before the list is recorded), not by its
 //! submission's number: a present runs in a submission of its own.
+//!
+//! Per host queue: with the compute queue (`VICTORY_ASYNC_QUEUE=on`) the
+//! preludes of its lists run there, and are counted apart ("compute
+//! preludes"), their ticks by that queue's clock.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -39,12 +43,14 @@ pub(super) enum Kind {
     Compares = 1,
     Preludes = 2,
     Present = 3,
+    /// Preludes on the host's compute queue.
+    ComputePreludes = 4,
 }
 
-const KINDS: usize = 4;
+const KINDS: usize = 5;
 
 /// Their names on the frame line, in [`Kind`]'s order.
-const NAMES: [&str; KINDS] = ["sends", "compares", "preludes", "present"];
+const NAMES: [&str; KINDS] = ["sends", "compares", "preludes", "present", "compute preludes"];
 
 /// Pairs of stamps, used in turn (a frame takes some tens: a prelude for
 /// most of the title's lists).
@@ -53,7 +59,9 @@ const PAIRS: u32 = 8192;
 struct Stamps {
     heap: ID3D12QueryHeap,
     back: (ID3D12Resource, usize),
-    ticks_per_ms: f64,
+    /// By queue ([`super::two_queues::Engine`]; the compute queue's that of
+    /// the direct queue without one).
+    ticks_per_ms: [f64; 2],
     /// Stamped lists not read yet, oldest first.
     pending: Mutex<std::collections::VecDeque<Stamp>>,
 }
@@ -87,13 +95,18 @@ fn stamps(host: &Host) -> Option<&'static Stamps> {
                     .ok()?;
                 let back = host.shared_buffer(u64::from(2 * PAIRS) * 8)?;
                 let frequency = host.queue.GetTimestampFrequency().ok().filter(|f| *f > 0)?;
+                let compute = host
+                    .compute()
+                    .and_then(|c| c.queue.GetTimestampFrequency().ok())
+                    .filter(|f| *f > 0)
+                    .unwrap_or(frequency);
                 tracing::info!(
                     "the layer's own lists are stamped on the card (VICTORY_OWN_STAMPS=1)"
                 );
                 Some(Stamps {
                     heap: heap?,
                     back: (back.0, back.1 as usize),
-                    ticks_per_ms: frequency as f64 / 1000.0,
+                    ticks_per_ms: [frequency as f64 / 1000.0, compute as f64 / 1000.0],
                     pending: Default::default(),
                 })
             }
@@ -104,8 +117,9 @@ fn stamps(host: &Host) -> Option<&'static Stamps> {
 /// A stamped list: its pair, its kind.
 pub(super) type Stamp = (u32, Kind);
 
-/// The first stamp, at the start of `list` (open, on the card's direct
-/// queue). `None` when off.
+/// The first stamp, at the start of `list` (open, of `engine`'s queue: a
+/// prelude of that queue's counts as [`Kind::ComputePreludes`]). `None`
+/// when off.
 ///
 /// # Safety
 /// An open list of ours.
@@ -113,7 +127,12 @@ pub(super) unsafe fn begin(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
     kind: Kind,
+    engine: super::two_queues::Engine,
 ) -> Option<Stamp> {
+    let kind = match (kind, engine) {
+        (Kind::Preludes, super::two_queues::Engine::Compute) => Kind::ComputePreludes,
+        _ => kind,
+    };
     if !on() {
         return None;
     }
@@ -177,7 +196,8 @@ fn read(s: &Stamps) {
                 .add(pair as usize)
                 .read_volatile()
         };
-        let Some(us) = took_us(a, b, s.ticks_per_ms) else {
+        let queue = usize::from(kind == Kind::ComputePreludes);
+        let Some(us) = took_us(a, b, s.ticks_per_ms[queue]) else {
             return true;
         };
         TAKEN[kind as usize][0].fetch_add(1, Ordering::Relaxed);
@@ -186,8 +206,9 @@ fn read(s: &Stamps) {
     });
 }
 
-/// The frame line's: per kind, milliseconds and lists per frame.
-fn text(per_frame: &[(f64, f64); KINDS]) -> String {
+/// The frame line's: per kind, milliseconds and lists per frame (the kinds
+/// given: the compute queue's only with it).
+fn text(per_frame: &[(f64, f64)]) -> String {
     let times: Vec<String> = NAMES
         .iter()
         .zip(per_frame)
@@ -218,7 +239,8 @@ pub(super) fn line(frames: f64) {
         let ms = TAKEN[k][1].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         (ms, lists)
     });
-    tracing::info!("{}", text(&per_frame));
+    let shown = if super::two_queues::real() { KINDS } else { KINDS - 1 };
+    tracing::info!("{}", text(&per_frame[..shown]));
 }
 
 #[cfg(test)]
@@ -243,5 +265,8 @@ mod tests {
             "the layer's own lists on the card per frame: sends 1.23 ms, compares 0.50 ms, preludes 2.00 ms, present 0.25 ms"
         ));
         assert!(line.contains("preludes 40.0"));
+        assert!(!line.contains("compute"), "the compute queue's only with it");
+        let line = text(&[(1.234, 1.0), (0.5, 1.0), (2.0, 40.0), (0.25, 1.0), (0.75, 9.0)]);
+        assert!(line.contains("present 0.25 ms, compute preludes 0.75 ms ("), "{line}");
     }
 }

@@ -229,7 +229,8 @@ mod tests {
         assert_eq!(clamp(Some("1"), Arch::Old), (1, false), "level 1, as before");
         assert_eq!(clamp(None, Arch::New), (2, false), "2 under new, now built");
         assert_eq!(clamp(Some("0"), Arch::New), (0, false));
-        // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on`, under new, plans too until the queue is built).
+        // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on`, under new, is the compute queue, build plan D5:
+        // `crate::host::two_queues::mode_from`).
         assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::Old), None);
         assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::New).as_deref(), Some("on"));
         assert_eq!(level("VICTORY_ASYNC_QUEUE", Some("plan"), Arch::New).as_deref(), Some("plan"));
