@@ -455,6 +455,144 @@ impl Host {
     }
 }
 
+// ----- Moved out of host.rs (its size), unchanged -----
+
+/// Copies of textures in flight on the copy queue of [`super::with_copy_queue_sync`]
+/// (build plan part A4's texture half, at the title's reads,
+/// `crate::copyback::buffers`): each texture's host copy (its address) and the
+/// value signalled on that queue's fence behind its copy, with the fence.
+/// A submission that names one of them goes to the card behind the copy
+/// ([`Host::copy_backs_named`]): with D5's two host queues, or one, a list
+/// submitted while the copy runs is not ordered against it otherwise.
+pub(super) static COPYING: Mutex<(Vec<(usize, u64)>, Option<ID3D12Fence>)> = Mutex::new((Vec::new(), None));
+
+/// Of `copying` (texture, value), the value a submission that names
+/// `named` (sorted textures) waits for: the highest of those it names.
+fn copies_in_flight(named: &[usize], copying: &[(usize, u64)]) -> Option<u64> {
+    copying.iter().filter(|(t, _)| named.binary_search(t).is_ok()).map(|&(_, v)| v).max()
+}
+
+impl Host {
+    /// The copy of the textures that `runs` name which is in flight on the
+    /// copy queue ([`COPYING`]): its fence and the value behind it, for the
+    /// submission's first part to wait for (build plan D5's ordering, with
+    /// part A4's texture half). `None` without one, and at once without the
+    /// part (`crate::copyback::buffers::any`).
+    pub(super) fn copy_backs_named(&self, runs: &[&super::HostList]) -> Option<(ID3D12Fence, u64)> {
+        if !crate::copyback::buffers::any() {
+            return None;
+        }
+        let copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+        if copying.0.is_empty() {
+            return None;
+        }
+        let mut named: Vec<usize> = Vec::new();
+        for list in runs {
+            named.extend(list.states.lock().unwrap_or_else(|e| e.into_inner()).keys().copied());
+        }
+        named.sort_unstable();
+        let value = copies_in_flight(&named, &copying.0)?;
+        Some((copying.1.clone()?, value))
+    }
+
+    /// `queue` waits on the card for a copy of a texture its next lists name
+    /// ([`Host::copy_backs_named`]).
+    pub(crate) fn wait_copy_back(&self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: our queue; the copy queue's fence at a value signalled.
+        if let Err(e) = unsafe { queue.Wait(fence, value) } {
+            fail(format_args!("a submission could not wait for a texture's copy on the copy queue ({e})"));
+        }
+        COPY_BACK_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Submissions that waited on the card for a texture's copy-back in flight
+/// ([`Host::copy_backs_named`]), since the start.
+pub(crate) static COPY_BACK_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Twins' copies a compute list would have recorded and left out
+/// ([`HostList::twin_use`]; none is expected), since the start.
+pub(crate) static TWIN_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl super::HostList {
+    /// The queue the list runs on ([`HostList::engine`]'s field).
+    pub(crate) fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    /// For tests: the twins' copies recorded in the list itself.
+    #[cfg(test)]
+    pub(crate) fn twin_copies(&self) -> u32 {
+        self.twin_copies.load(Ordering::Relaxed)
+    }
+
+    /// The state a barrier of this list moves `texture` to for `state`:
+    /// [`legal_state`], and on a compute list only what it may name
+    /// ([`queues::state_for`]), as [`HostList::transition`] notes it.
+    pub(crate) fn legal_state(&self, texture: &ID3D12Resource, state: u32) -> u32 {
+        state_for(self.engine, super::legal_state(texture, state))
+    }
+
+    /// Whether this is a compute list whose shaders wrote twins that their
+    /// depth textures lack ([`HostList::twins_to_depth`]'s work): the title's
+    /// next call on its list goes to a direct part, which copies them
+    /// (`crate::list`), as does a depth texture's use after the write.
+    pub(crate) fn twins_ahead(&self) -> bool {
+        self.engine == Engine::Compute
+            && self
+                .twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|u| u.behind[0] == Some(true) || u.late)
+    }
+
+    /// The twins this list wrote last ([`HostList::twins_ahead`]), for the
+    /// direct part after it: there [`HostList::carry_twins`] copies them.
+    pub(crate) fn twins_to_carry(&self) -> Vec<super::TwinUse> {
+        self.twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|u| u.behind[0] == Some(true) || u.late)
+            .map(|u| super::TwinUse {
+                depth: u.depth.clone(),
+                twin: u.twin.clone(),
+                needs: [false; 2],
+                behind: [u.behind[0], None],
+                writing: false,
+                late: u.late,
+            })
+            .collect()
+    }
+
+    /// The twins a compute list before this one wrote last
+    /// ([`HostList::twins_to_carry`]): this list's own from here on, given to
+    /// their depth textures where it uses them or at its close.
+    pub(crate) fn carry_twins(&self, carried: Vec<super::TwinUse>) {
+        if carried.is_empty() {
+            return;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        for u in carried {
+            twins.insert(std::sync::Arc::as_ptr(&u.twin) as usize, u);
+        }
+        drop(twins);
+        self.changed_something();
+    }
+
+}
+
+impl Host {
+    /// For tests: a host list of the compute queue's type, whether or not the
+    /// host has the queue (it is recorded and closed, not run there).
+    #[cfg(test)]
+    pub(crate) fn compute_list(&self) -> super::HostList {
+        self.make_list(Engine::Compute).expect("a compute list")
+    }
+
+}
+
 /// For the frame-rate line, with the queue real.
 pub(super) fn line(frames: f64) {
     let cut = CUT_STATES.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -465,7 +603,7 @@ pub(super) fn line(frames: f64) {
              or a drawing state alone: the common state there); {parts:.1} cut into a direct part, {whole:.1} recorded \
              on a direct list from their start (a call a compute list may not hold, or twins written); {} twin copies \
              left out since the start",
-            super::TWIN_LEFT_OUT.load(Ordering::Relaxed)
+            TWIN_LEFT_OUT.load(Ordering::Relaxed)
         );
     }
 }
@@ -777,7 +915,7 @@ mod tests {
                 copy.Signal(&copy_fence, 1).unwrap();
                 let copying = [(TEXTURE, 1u64)];
                 // A submission that names the texture (and writes it).
-                let wait = super::super::copies_in_flight(&[TEXTURE], &copying);
+                let wait = super::copies_in_flight(&[TEXTURE], &copying);
                 assert_eq!(wait, Some(1));
                 if planned && let Some(value) = wait {
                     direct.Wait(&copy_fence, value).unwrap();
@@ -823,3 +961,22 @@ mod tests {
         assert_eq!(parts(&[D], &[0]), vec![(D, 0..1)]);
     }
 }
+
+#[cfg(test)]
+mod copy_back_order_tests {
+    use super::copies_in_flight;
+
+    /// Build plan D5's ordering with part A4's texture half: a submission that names a texture whose copy is in flight
+    /// on the copy queue waits for that copy's value (the highest, if two copies of its textures are); one that names
+    /// none of them waits for nothing; nothing in flight, nothing to wait for (negative control).
+    #[test]
+    fn a_submission_naming_a_texture_being_copied_waits_for_the_copy() {
+        let copying = [(0x1000, 5), (0x2000, 6), (0x1000, 7)];
+        assert_eq!(copies_in_flight(&[0x1000], &copying), Some(7));
+        assert_eq!(copies_in_flight(&[0x2000, 0x3000], &copying), Some(6));
+        assert_eq!(copies_in_flight(&[0x3000], &copying), None, "names none of them");
+        assert_eq!(copies_in_flight(&[], &copying), None);
+        assert_eq!(copies_in_flight(&[0x1000], &[]), None, "nothing in flight");
+    }
+}
+
