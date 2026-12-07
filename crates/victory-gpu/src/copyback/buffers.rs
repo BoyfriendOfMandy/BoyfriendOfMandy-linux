@@ -18,10 +18,12 @@
 //! water's samplers, the query's view setup), when a submission wrote the texture since its last copy-back ([`Book`]):
 //! 1. one copy-back per generation, none without a read;
 //! 2. it waits for every flight in the air that uses the texture: the last submission whose lists used it, and every
-//!    one before it (one host queue until part D5; stage S extends the wait to the compute queue)
+//!    one before it, on either host queue (with part D5's compute queue flights still land in the order sent)
 //!    (`crate::host::wait_finished`);
 //! 3. the texture's level is copied into the buffer on the layer's copy queue, and the read waits on that queue's own
-//!    fence (`crate::host::with_copy_queue_sync`).
+//!    fence (`crate::host::with_copy_queue_sync_naming`). While the copy runs the texture is named there: a submission
+//!    that names it goes to the card behind the copy (`crate::host`'s `copy_backs_named`, part of D5's ordering), so a
+//!    list using it sent meanwhile does not change it under the copy.
 //!
 //! A copy queue takes a texture only in the common state (from which a copy promotes it to the copy source, and to
 //! which it decays after the copy): so every list that uses a texture with a buffer leaves it in the common state at
@@ -606,7 +608,9 @@ mod host {
             }
         };
         let Some(list) = recorded.then(|| r.list.cast::<ID3D12CommandList>().ok()).flatten() else { return false };
-        crate::host::with_copy_queue_sync(&host.device, |queue| {
+        // (Named while it runs: a submission that names the texture goes to the card behind it, build plan D5's
+        // ordering.)
+        crate::host::with_copy_queue_sync_naming(&host.device, &[Arc::as_ptr(&k.copy) as usize], |queue| {
             // SAFETY: a closed copy list of ours naming live resources; the queue's fence is waited for after it.
             unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) }
         })

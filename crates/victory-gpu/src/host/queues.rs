@@ -203,15 +203,19 @@ pub(super) struct Sending {
     first: Option<(Engine, u64, Why)>,
     /// Whether that wait was placed.
     pub(super) waited_first: bool,
+    /// A copy of a texture the submission names in flight on the copy queue (`Host::copy_backs_named`): its fence
+    /// and value, waited for before the first part.
+    copy: Option<(ID3D12Fence, u64)>,
 }
 
 impl Sending {
     /// A submission's sending: what went ahead to the direct queue ([`ahead`]) is its first part; `first` the plan's
     /// wait before its first part on that queue.
-    pub(super) fn begin(first: Option<(Engine, u64, Why)>) -> Sending {
+    pub(super) fn begin(first: Option<(Engine, u64, Why)>, copy: Option<(ID3D12Fence, u64)>) -> Sending {
         Sending {
             current: AHEAD.replace(false).then_some((Engine::Direct, true)),
             first,
+            copy,
             ..Sending::default()
         }
     }
@@ -358,6 +362,10 @@ impl Host {
             sending.waited_first = true;
             self.wait_other(engine, value, why);
         }
+        // (The parts after it come behind it.)
+        if let Some((fence, value)) = sending.copy.take() {
+            self.wait_copy_back(self.queue_of(engine), &fence, value);
+        }
         let Some(compute) = self.compute.as_ref().filter(|_| engine == Engine::Compute) else {
             // SAFETY: the caller's.
             unsafe { self.queue.ExecuteCommandLists(lists) };
@@ -412,8 +420,9 @@ impl Host {
         cuts: &[usize],
         submitted: &mut u64,
         first: Option<(Engine, u64, Why)>,
+        copy: Option<(ID3D12Fence, u64)>,
     ) -> ((Engine, u64), [Option<u64>; 2], bool) {
-        let mut sending = Sending::begin(first);
+        let mut sending = Sending::begin(first, copy);
         for (engine, range) in parts(engines, cuts) {
             // SAFETY: the caller's.
             unsafe { self.send_part(&mut sending, engine, &lists[range], submitted) };
@@ -676,6 +685,130 @@ mod tests {
                 // Both have run before their objects go.
                 wait_for(&fences[1], values[1]);
                 drop((first, writer, reader));
+            }
+        }
+    }
+
+    /// D5's ordering with part A4's texture half (WARP): a copy on the copy queue reads a resource while a
+    /// submission that writes it is sent. The copy is held back behind a fence of the test's until a helper thread
+    /// lets it go. The submission names the resource, which the copy names while it runs, so it waits for the copy's
+    /// value (`super::super::copies_in_flight`): the copy reads the bytes from before. Without the wait (negative
+    /// control) the submission's write runs first and the copy reads it.
+    #[test]
+    fn warp_a_submission_naming_a_texture_being_copied_runs_behind_the_copy() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+        let Some(device) = warp() else {
+            eprintln!("no software device: skipped");
+            return;
+        };
+        const LEN: u64 = 256;
+        let buffer = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: LEN,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+            }
+            made.unwrap()
+        };
+        let upload = |byte: u8| {
+            let b = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut data = std::ptr::null_mut();
+            // SAFETY: an upload buffer of ours, `LEN` bytes.
+            unsafe {
+                b.Map(0, None, Some(&mut data)).unwrap();
+                std::ptr::write_bytes(data.cast::<u8>(), byte, LEN as usize);
+                b.Unmap(0, None);
+            }
+            b
+        };
+        // SAFETY (the rest): D3D12 calls on objects of this test, each waited for before its objects go.
+        unsafe {
+            let queue = |kind| device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() });
+            let direct = queue(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let copy = queue(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let wait_for = |fence: &ID3D12Fence, value: u64| {
+                fence.SetEventOnCompletion(value, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            };
+            let list = |kind, to: &ID3D12Resource, from: &ID3D12Resource| {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                list.CopyBufferRegion(to, 0, from, 0, LEN);
+                list.Close().unwrap();
+                (allocator, list)
+            };
+            const TEXTURE: usize = 0x7000;
+            for planned in [true, false] {
+                let resource = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let (old, new) = (upload(1), upload(2));
+                let (direct_fence, copy_fence): (ID3D12Fence, ID3D12Fence) =
+                    (device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap());
+                let first = list(D3D12_COMMAND_LIST_TYPE_DIRECT, &resource, &old);
+                direct.ExecuteCommandLists(&[Some(first.1.cast().unwrap())]);
+                direct.Signal(&direct_fence, 1).unwrap();
+                wait_for(&direct_fence, 1);
+                // The copy-back, held behind the gate, on the copy queue; named while it runs.
+                let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let copier = list(D3D12_COMMAND_LIST_TYPE_COPY, &readback, &resource);
+                copy.Wait(&gate, 1).unwrap();
+                copy.ExecuteCommandLists(&[Some(copier.1.cast().unwrap())]);
+                copy.Signal(&copy_fence, 1).unwrap();
+                let copying = [(TEXTURE, 1u64)];
+                // A submission that names the texture (and writes it).
+                let wait = super::super::copies_in_flight(&[TEXTURE], &copying);
+                assert_eq!(wait, Some(1));
+                if planned && let Some(value) = wait {
+                    direct.Wait(&copy_fence, value).unwrap();
+                }
+                let writer = list(D3D12_COMMAND_LIST_TYPE_DIRECT, &resource, &new);
+                direct.ExecuteCommandLists(&[Some(writer.1.cast().unwrap())]);
+                direct.Signal(&direct_fence, 2).unwrap();
+                if !planned {
+                    // Negative control: the write runs while the copy is held back.
+                    wait_for(&direct_fence, 2);
+                }
+                let opener = {
+                    let gate = gate.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        gate.Signal(1).unwrap();
+                    })
+                };
+                wait_for(&copy_fence, 1);
+                wait_for(&direct_fence, 2);
+                opener.join().unwrap();
+                let mut data = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut data)).unwrap();
+                let read = std::slice::from_raw_parts(data.cast::<u8>(), LEN as usize).to_vec();
+                readback.Unmap(0, None);
+                if planned {
+                    assert!(read.iter().all(|&b| b == 1), "behind the copy: the copy reads the bytes from before");
+                } else {
+                    assert!(read.iter().all(|&b| b == 2), "negative control: without the wait the write came first");
+                }
+                drop((first, copier, writer));
             }
         }
     }

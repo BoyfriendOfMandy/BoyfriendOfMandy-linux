@@ -492,11 +492,40 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Copies of textures in flight on the copy queue of [`with_copy_queue_sync`]
+/// (build plan part A4's texture half, at the title's reads,
+/// `crate::copyback::buffers`): each texture's host copy (its address) and the
+/// value signalled on that queue's fence behind its copy, with the fence.
+/// A submission that names one of them goes to the card behind the copy
+/// ([`Host::copy_backs_named`]): with D5's two host queues, or one, a list
+/// submitted while the copy runs is not ordered against it otherwise.
+static COPYING: Mutex<(Vec<(usize, u64)>, Option<ID3D12Fence>)> = Mutex::new((Vec::new(), None));
+
+/// Of `copying` (texture, value), the value a submission that names
+/// `named` (sorted textures) waits for: the highest of those it names.
+fn copies_in_flight(named: &[usize], copying: &[(usize, u64)]) -> Option<u64> {
+    copying.iter().filter(|(t, _)| named.binary_search(t).is_ok()).map(|&(_, v)| v).max()
+}
+
 /// Runs `f` on the dedicated `COPY` queue under `ASIDE`'s lock, then signals
 /// and waits for completion so GPU page-table updates (`UpdateTileMappings`)
 /// are visible to every queue before returning.
 pub(crate) fn with_copy_queue_sync(
     device: &ID3D12Device,
+    f: impl FnOnce(&ID3D12CommandQueue),
+) -> windows::core::Result<()> {
+    with_copy_queue_sync_naming(device, &[], f)
+}
+
+/// [`with_copy_queue_sync`] of a copy that reads the textures whose host
+/// copies are `textures` (their addresses): from the moment it goes to the
+/// queue until it has run, they are in [`COPYING`], so a submission that
+/// names one waits for the copy on the card. The copy goes to the queue and
+/// is noted there under one lock, which a submission's look holds too: the
+/// look sees it once it may run.
+pub(crate) fn with_copy_queue_sync_naming(
+    device: &ID3D12Device,
+    textures: &[usize],
     f: impl FnOnce(&ID3D12CommandQueue),
 ) -> windows::core::Result<()> {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -545,16 +574,68 @@ pub(crate) fn with_copy_queue_sync(
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        let mut copying = (!textures.is_empty()).then(|| COPYING.lock().unwrap_or_else(|e| e.into_inner()));
         f(&a.queue);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        if let Some(copying) = copying.as_mut() {
+            copying.0.extend(textures.iter().map(|&t| (t, a.value)));
+            copying.1.get_or_insert_with(|| a.fence.clone());
         }
+        drop(copying);
+        let waited = if a.fence.GetCompletedValue() < a.value {
+            a.fence.SetEventOnCompletion(a.value, a.event).map(|()| {
+                WaitForSingleObject(a.event, INFINITE);
+            })
+        } else {
+            Ok(())
+        };
+        if !textures.is_empty() {
+            let value = a.value;
+            COPYING.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|c| c.1 != value);
+        }
+        waited?;
     }
     Ok(())
 }
+
+impl Host {
+    /// The copy of the textures that `runs` name which is in flight on the
+    /// copy queue ([`COPYING`]): its fence and the value behind it, for the
+    /// submission's first part to wait for (build plan D5's ordering, with
+    /// part A4's texture half). `None` without one, and at once without the
+    /// part (`crate::copyback::buffers::any`).
+    fn copy_backs_named(&self, runs: &[&HostList]) -> Option<(ID3D12Fence, u64)> {
+        if !crate::copyback::buffers::any() {
+            return None;
+        }
+        let copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+        if copying.0.is_empty() {
+            return None;
+        }
+        let mut named: Vec<usize> = Vec::new();
+        for list in runs {
+            named.extend(list.states.lock().unwrap_or_else(|e| e.into_inner()).keys().copied());
+        }
+        named.sort_unstable();
+        let value = copies_in_flight(&named, &copying.0)?;
+        Some((copying.1.clone()?, value))
+    }
+
+    /// `queue` waits on the card for a copy of a texture its next lists name
+    /// ([`Host::copy_backs_named`]).
+    pub(super) fn wait_copy_back(&self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: our queue; the copy queue's fence at a value signalled.
+        if let Err(e) = unsafe { queue.Wait(fence, value) } {
+            fail(format_args!("a submission could not wait for a texture's copy on the copy queue ({e})"));
+        }
+        COPY_BACK_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Submissions that waited on the card for a texture's copy-back in flight
+/// ([`Host::copy_backs_named`]), since the start.
+pub(crate) static COPY_BACK_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
@@ -7376,6 +7457,24 @@ mod ownstamps;
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
+mod copy_back_order_tests {
+    use super::copies_in_flight;
+
+    /// Build plan D5's ordering with part A4's texture half: a submission that names a texture whose copy is in flight
+    /// on the copy queue waits for that copy's value (the highest, if two copies of its textures are); one that names
+    /// none of them waits for nothing; nothing in flight, nothing to wait for (negative control).
+    #[test]
+    fn a_submission_naming_a_texture_being_copied_waits_for_the_copy() {
+        let copying = [(0x1000, 5), (0x2000, 6), (0x1000, 7)];
+        assert_eq!(copies_in_flight(&[0x1000], &copying), Some(7));
+        assert_eq!(copies_in_flight(&[0x2000, 0x3000], &copying), Some(6));
+        assert_eq!(copies_in_flight(&[0x3000], &copying), None, "names none of them");
+        assert_eq!(copies_in_flight(&[], &copying), None);
+        assert_eq!(copies_in_flight(&[0x1000], &[]), None, "nothing in flight");
+    }
+}
+
+#[cfg(test)]
 mod late_tests {
     use super::{continues, join_ranges, touches};
 
@@ -9716,6 +9815,7 @@ impl Host {
             firsts.push(lists.len());
             if let Some(uploads) = mip_uploads.take() {
                 lists.push(Some(uploads));
+                engines.push(two_queues::Engine::Direct);
             }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let preluding = std::time::Instant::now();
@@ -9733,6 +9833,7 @@ impl Host {
         }
         if let Some(uploads) = mip_uploads.take() {
             lists.push(Some(uploads));
+            engines.push(two_queues::Engine::Direct);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -9771,6 +9872,9 @@ impl Host {
         let card = self.card_before(runs, &declared, &picked, flown);
         #[cfg(feature = "diagnostics")]
         crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
+        // A copy of a texture it names in flight on the copy queue (part A4's
+        // texture half): its first lists go to the card behind it.
+        let mut copy_wait = self.copy_backs_named(runs);
         // With the compute queue: the plan's wait before the first part
         // (the sends that went ahead to the direct queue are its first, if
         // any), and the plan told where the submission went once it has.
@@ -9825,6 +9929,8 @@ impl Host {
             engines.push(behind.0);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // (Every list's queue is known: whatever goes into `lists` goes into `engines` at its place.)
+        debug_assert_eq!(lists.len(), engines.len());
         #[cfg(feature = "diagnostics")]
         crate::re_frame::sent(&lists);
         #[cfg(feature = "diagnostics")]
@@ -9841,6 +9947,9 @@ impl Host {
                 let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
                 // SAFETY: closed lists; the fence is ours.
                 let signalled = unsafe {
+                    if let Some((fence, value)) = &copy_wait {
+                        self.wait_copy_back(&self.queue, fence, *value);
+                    }
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
                         self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -9873,7 +9982,8 @@ impl Host {
                 }
                 let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
                 // SAFETY: closed lists of their queues' types; the fences are ours.
-                let (end, signalled, waited) = unsafe { self.send_submission(&lists, &engines, &cuts, &mut submitted, first_wait) };
+                let (end, signalled, waited) =
+                    unsafe { self.send_submission(&lists, &engines, &cuts, &mut submitted, first_wait, copy_wait.take()) };
                 if let Some(probe) = real_plan.take() {
                     let steps = own.is_some();
                     two_queues::went(probe, this_submission, card.is_some(), steps, runs.len(), finished_now, signalled, end, waited);
@@ -9938,6 +10048,9 @@ impl Host {
             unsafe {
                 let waited = if self.compute.is_none() {
                     *submitted += 1;
+                    if let Some((fence, value)) = copy_wait.take() {
+                        self.wait_copy_back(&self.queue, &fence, value);
+                    }
                     self.queue.ExecuteCommandLists(&lists[group.clone()]);
                     self.card_sent();
                     end_all = (two_queues::Engine::Direct, *submitted);
@@ -9945,8 +10058,14 @@ impl Host {
                 } else {
                     // With the compute queue: in parts by queue, the first
                     // group behind the plan's wait ([`queues`]).
-                    let (end, signalled, waited) =
-                        self.send_submission(&lists[group.clone()], &engines[group.clone()], &[], &mut submitted, first_wait.take());
+                    let (end, signalled, waited) = self.send_submission(
+                        &lists[group.clone()],
+                        &engines[group.clone()],
+                        &[],
+                        &mut submitted,
+                        first_wait.take(),
+                        copy_wait.take(),
+                    );
                     for (all, one) in signalled_all.iter_mut().zip(signalled) {
                         *all = one.or(*all);
                     }
