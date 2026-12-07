@@ -7950,6 +7950,8 @@ impl Host {
                             if upq::on() && looks.is_none() {
                                 let (source, used) = own.source();
                                 if upq::wants(used) {
+                                    let sending = std::time::Instant::now();
+                                    let _span = crate::timeline::span("copy queue: sends (A2)");
                                     // The copy queue reads the memory.
                                     filled();
                                     // Copy sends: what may go straight into the
@@ -7968,6 +7970,7 @@ impl Host {
                                             upq::fallback();
                                         }
                                     }
+                                    crate::tiers::spent(crate::tiers::Spent::CopySend, sending);
                                 }
                             }
                             own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
@@ -13983,6 +13986,7 @@ impl Meter {
                     vram_terms: crate::resource::framelog_vram_terms(terms),
                     vram_held: crate::resource::framelog_vram_held(terms, crate::resource::vram_held),
                     arch: crate::tiers::window(),
+                    arch_ms: crate::tiers::window_spent(),
                     line,
                     prelude_ms,
                     walks_ms,

@@ -139,6 +139,8 @@
 #             viewtable, listcuts, planskip, relayshort, chunked, elide, merge2,
 #             clamp2, pairedall, computeq, threads16), arch without each part
 #             (archno...), and in-run A/B rows of arch (abarch...)
+#   archprofile, archoldprofile: arch and archold profiled (not timed): where the frame
+#             goes lane by lane from the run alone, and the wall (scripts/bench/lanes.py)
 #   pager     the streaming pager's resource maps from an arena of plain memory and
 #             streamed buffers as pieces of the layer's (the pager and pieces lines)
 #   gpurocheck, gpuroskip, lazycompare, lazynarrow, pagesbeside, abbeside: the
@@ -171,6 +173,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PLAY_SH="${PLAY_SH:-$SCRIPT_DIR/play.sh}"
 FRAMES_PY="$REPO_DIR/scripts/bench/frames.py"
+LANES_PY="$REPO_DIR/scripts/bench/lanes.py"
 
 # name|switches|in the default list|what it answers|compared with (default base; - not timed)
 RUNS_TABLE='base||yes|the baseline (008 run 1, 009 run 1)
@@ -353,6 +356,8 @@ arch|VICTORY_ARCH=new|no|every part of the build plan of 2026-12-06 at once (eve
 archold|VICTORY_ARCH=old|no|the build plan named and turned off: the layer of today, for the A against arch with the same build|base
 archchecks|VICTORY_ARCH=new VICTORY_ARCH_CHECK=1 VICTORY_FINALS_CHECK=1 VICTORY_HEAP_FEED_CHECK=1|no|as arch with every check on (diagnostics build, not timed): when arch shows a wrong picture, the check lines name the class, address and frame of a write the title never stated; watch the sea surface (batch mode 2)|-
 archbatch1|VICTORY_ARCH=new VICTORY_INDIRECT_BATCH=1|no|as arch on batch mode 1 (mode 2, the launcher value, lost the sea surface for a frame now and then): what the mode costs under the build plan|arch
+archprofile|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_OWN_STAMPS=1|no|arch profiled (not timed: the stamps cost a little): where its frame goes lane by lane, from this run alone (lanes.py): the title, the list threads, the submitting line by stage, the helpers, Wine, the card working and waiting for us, our own lists on the card, the relay; and the wall, the lane that takes most of the frame. Stay in the world on the street for the last minute|-
+archoldprofile|VICTORY_ARCH=old VICTORY_CARD_SPANS=1 VICTORY_OWN_STAMPS=1|no|archold profiled the same way: the lanes of the layer of today, against archprofile|-
 feednotes|VICTORY_FEED_NOTES=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A1: the written ranges of the fed heap noted on the title threads and copied by a drain at the submission and a worker, not on the title threads (heapfeed line; title thread time)|base
 copysend|VICTORY_COPY_SEND=1 VICTORY_UPLOAD_QUEUE=1|no|a part of the build plan alone on the layer of today, A2: copies a title event made final go on the copy queue straight into the card buffer when no list still to run reads them (submitting thread time, flights_wait)|base
 textures|VICTORY_TEXTURES=1|no|a part of the build plan alone on the layer of today, A3: textures and mip levels on the card fed at the title events, the pager in its full mode (texture lines; the picture: stale or missing textures, pop-in)|base
@@ -498,6 +503,12 @@ for run in "${RUNS[@]}"; do
         elif [ -f "$this_csv" ]; then
             echo "frame times against $against (frames.py compare, the last 60 s of each, ending 2 s before its end):"
             python3 "$FRAMES_PY" compare --a "$against_csv" --b "$this_csv" --last 60 2>&1 || true
+        fi
+        # A profile run (archprofile, archoldprofile): where its frame goes, lane by lane, and the
+        # wall (lanes.py, the last 60 s); the steps for the frame diagram beside the log.
+        if [ "${run%profile}" != "$run" ] && [ -f "$LOG_DIR/play-$stamp.log" ]; then
+            echo "where the frame goes (lanes.py, the last 60 s):"
+            python3 "$LANES_PY" "$LOG_DIR/play-$stamp.log" --json "$LOG_DIR/play-$stamp.lanes.json" 2>&1 || true
         fi
     } >> "$OUT"
 done

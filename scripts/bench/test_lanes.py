@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Tests of lanes.py: one profile run's logs to the lanes of its frame and the wall."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lanes  # noqa: E402
+
+
+def write_run(d, *, card=True, own=True, threads=True, framelog=True, list_pct=300.0, title_pct=40.0):
+    """A run's three files: the log, the per-second log (20 fps, 50 ms frames, for 80 s) and the threads file."""
+    log = os.path.join(d, "play-x.log")
+    with open(log, "w") as f:
+        f.write("# switches VICTORY_ARCH=new\n")
+        if card:
+            f.write("2026-12-07T10:00:00Z  INFO victory_gpu::host::spans: the card's own stamps per frame: 9.0 "
+                    "submissions, working inside their brackets 24.2 ms, between brackets 18.9 ms (includes "
+                    "unmeasured helpers and idle), the longest 6.0 ms, 0.0 samples skipped\n")
+        if own:
+            f.write("2026-12-07T10:00:01Z  INFO victory_gpu::host::ownstamps: the layer's own lists on the card per "
+                    "frame: sends 1.23 ms, compares 0.50 ms, preludes 2.00 ms, present 0.25 ms (lists per frame: "
+                    "sends 1.0, compares 1.0, preludes 40.0, present 1.0; VICTORY_OWN_STAMPS=1)\n")
+    if framelog:
+        columns = ["at_s", "frames", "fps", "frame_ms", "line_busy_ms", "line_wait_lists_ms", "plan_ms", "ask_ms",
+                   "refresh_ms", "send_ms", "title_present_ms", "protect_ms", "guards_wait_ms", "card_idle_ms",
+                   "feed_drain_ms", "tier1_mb", "indirect_merged_n"]
+        with open(os.path.join(d, "play-x.framelog.csv"), "w") as f:
+            f.write(",".join(columns) + "\n")
+            for s in range(1, 81):
+                values = [s, 20, 20, 50.0, 30.0, 3.0, 3.5, 6.0, 12.0, 0.2, 18.0, 4.0, 9.0, 18.9, 0.4, 174, 12]
+                f.write(",".join(str(v) for v in values) + "\n")
+    if threads:
+        with open(os.path.join(d, "play-x.threads.csv"), "w") as f:
+            f.write("# hz 100\n")
+            for s in range(0, 85, 5):
+                # Ticks so far at 100 a second: a thread at p % of a core gains p ticks a second.
+                rows = [("title", "11", "GameMain", title_pct), ("title", "12", "GameRender", title_pct / 2)]
+                rows += [("title", str(20 + i), f"victory-list-{i}", list_pct / 8) for i in range(8)]
+                rows += [("title", "40", "victory-relay", 19.0), ("title", "41", "victory-heap-sync", 30.0),
+                         ("title", "42", "vkd3d_queue", 90.0), ("wineserver", "50", "wineserver", 20.0)]
+                for kind, tid, name, pct in rows:
+                    f.write(f"{s},{kind},{tid},{name},{int(pct * s)}\n")
+    return log
+
+
+class Lanes(unittest.TestCase):
+    def test_a_run_gives_every_lane_and_the_wall(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = lanes.lanes(write_run(d))
+        self.assertAlmostEqual(result["frame"], 50.0)
+        by = {(s[0], s[1]): s[2] for s in result["steps"]}
+        # The title: its busiest thread (not a list thread, not vkd3d's) at 40 % of 50 ms.
+        self.assertEqual(by[("title", "busiest thread busy")], [20.0, "D"])
+        self.assertEqual(by[("title", "waits for our fence")], [18.0, "M"])
+        # A list thread: 300 % over 8 threads, 37.5 % of the frame each.
+        self.assertEqual(by[("xl", "translates lists (8 threads)")], [18.75, "D"])
+        self.assertEqual(by[("sub", "refreshes")], [12.0, "M"])
+        self.assertEqual(by[("sub", "drains the fed heap's notes")], [0.4, "M"])
+        self.assertEqual(by[("gpu", "working")], [24.2, "M"])
+        self.assertEqual(by[("gpu", "between submissions")], [18.9, "M"])
+        self.assertEqual(by[("gpu", "our preludes")], [2.0, "M"])
+        self.assertEqual(by[("land", "lands results")], [9.5, "D"])
+        self.assertEqual(by[("help", "victory-heap-sy")] if ("help", "victory-heap-sy") in by
+                         else by[("help", "victory-heap-sync")], [15.0, "D"])
+        self.assertEqual(by[("wine", "guard-lock waits")], [9.0, "M"])
+        # The wall: the submitting line (30 ms) before the card (24.2) and the title (20).
+        self.assertEqual(result["walls"][0], ("the submitting line", 30.0))
+        self.assertEqual([w[0] for w in result["walls"][1:3]], ["the card", "the title's busiest thread"])
+        self.assertEqual(result["missing"], [])
+        self.assertEqual(result["arch"]["tier1_mb"], 174)
+
+    def test_the_wall_moves_with_the_lanes(self):
+        # Negative control: the same run with busier list threads (600 % over 8: 37.5 ms each) has them as the
+        # wall, not the line.
+        with tempfile.TemporaryDirectory() as d:
+            result = lanes.lanes(write_run(d, list_pct=600.0))
+        self.assertEqual(result["walls"][0][0], "each list thread")
+
+    def test_what_a_run_lacks_is_said_not_guessed(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = lanes.lanes(write_run(d, card=False, own=False, threads=False))
+        self.assertIn("the card's own stamps (VICTORY_CARD_SPANS=1)", result["missing"])
+        self.assertIn("our own lists' stamps (VICTORY_OWN_STAMPS=1)", result["missing"])
+        self.assertIn("the threads file (FRAMES=1)", result["missing"])
+        lanes_seen = {s[0] for s in result["steps"]}
+        self.assertNotIn("xl", lanes_seen)
+        # Without the card's stamps, the card's idle time from the per-second log.
+        self.assertIn(("gpu", "idle, waits for us"), {(s[0], s[1]) for s in result["steps"]})
+
+    def test_the_text_names_the_wall_and_the_json_is_the_diagrams(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = write_run(d)
+            out = os.path.join(d, "lanes.json")
+            from io import StringIO
+            from contextlib import redirect_stdout
+            buf = StringIO()
+            with redirect_stdout(buf):
+                lanes.main([log, "--json", out])
+            with open(out) as f:
+                data = json.load(f)
+        text = buf.getvalue()
+        self.assertIn("frame 50.0 ms (20.0 fps)", text)
+        self.assertIn("the wall: the submitting line, 30.0 ms, 60 % of the frame", text)
+        self.assertEqual(data["frame"], 50.0)
+        # The diagram's form: [lane, name, [ms, label], kind, focus, full name, source].
+        first = data["steps"][0]
+        self.assertEqual(len(first), 7)
+        self.assertIn(first[3], ("w", "wait", "s", "u"))
+
+
+if __name__ == "__main__":
+    unittest.main()

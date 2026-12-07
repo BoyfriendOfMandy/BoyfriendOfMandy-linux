@@ -296,6 +296,9 @@ pub(crate) struct Window {
     /// executions joined, barriers left out (zeros while no part of the plan is on). The first three are levels; the
     /// others counts over the window, written a frame.
     pub(crate) arch: [u64; 8],
+    /// Time the build plan's parts take (`crate::tiers::window_spent`), ms over the window: the fed heap's drain
+    /// ahead of submissions, the copy queue's sends, the described tables (summed over the list threads).
+    pub(crate) arch_ms: [f64; 3],
     /// Counted beside the kernel calls on memory, over the window.
     pub(crate) counted: Counted,
     /// The line of submissions and its thread.
@@ -320,7 +323,7 @@ pub(crate) struct Window {
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began. New ones are
 /// added at the end only ([`RELEASED`] in the tests).
-pub(crate) const COLUMNS: [&str; 149] = [
+pub(crate) const COLUMNS: [&str; 152] = [
     "at_s",
     "frames",
     "fps",
@@ -496,6 +499,10 @@ pub(crate) const COLUMNS: [&str; 149] = [
     "compute_submits_n",
     "indirect_merged_n",
     "barriers_elided_n",
+    // The time the build plan's parts take, ms a frame (`Window::arch_ms`).
+    "feed_drain_ms",
+    "copy_send_ms",
+    "tables_ms",
 ];
 
 impl Window {
@@ -669,6 +676,9 @@ impl Window {
             self.arch[5] as f64 / frames,
             self.arch[6] as f64 / frames,
             self.arch[7] as f64 / frames,
+            self.arch_ms[0] / frames,
+            self.arch_ms[1] / frames,
+            self.arch_ms[2] / frames,
         ]
     }
 
@@ -879,8 +889,8 @@ mod tests {
             ("3100", "950", "97")
         );
         assert_eq!((get("vram_bar_windows_mb"), get("vram_blocks_total_mb")), ("6144", "4096"));
-        // They are the five columns after the stand-in's, and before the build plan's eight.
-        let held = COLUMNS.len() - 8 - 5;
+        // They are the five columns after the stand-in's, and before the build plan's eleven.
+        let held = COLUMNS.len() - 11 - 5;
         assert_eq!(&line.split(',').collect::<Vec<_>>()[held..held + 5], ["3100", "950", "97", "6144", "4096"]);
         assert_eq!(COLUMNS[held - 1], "standin_cause_stale_ms");
         assert_eq!(COLUMNS[held + 5], "tier1_mb");
@@ -970,7 +980,7 @@ mod tests {
         // holds and the build plan's eight; nothing of them in a column
         // before them.
         let n = COLUMNS.iter().position(|c| *c == "standin_read_n").unwrap();
-        assert_eq!(n + 17 + 28 + 5 + 8, COLUMNS.len());
+        assert_eq!(n + 17 + 28 + 5 + 11, COLUMNS.len());
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
         before.line(3.0, &mut plain);
@@ -1002,7 +1012,7 @@ mod tests {
             assert_eq!(by_name[format!("standin_cause_{name}_ms").as_str()], (1_000 * (i + 1) + 7).to_string());
         }
         let n = COLUMNS.iter().position(|c| *c == "standin_cause_queued").unwrap();
-        assert_eq!(n + 28 + 5 + 8, COLUMNS.len());
+        assert_eq!(n + 28 + 5 + 11, COLUMNS.len());
         assert_eq!(COLUMNS[n + 14], "standin_cause_queued_ms");
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
@@ -1015,7 +1025,13 @@ mod tests {
     /// The build plan's columns are written in their places, after every other column.
     #[test]
     fn the_build_plans_columns_are_written_in_their_place() {
-        let w = Window { frames: 2, secs: 1.0, arch: [174, 12, 3, 2, 40, 18, 154, 10], ..Window::default() };
+        let w = Window {
+            frames: 2,
+            secs: 1.0,
+            arch: [174, 12, 3, 2, 40, 18, 154, 10],
+            arch_ms: [3.0, 1.5, 9.0],
+            ..Window::default()
+        };
         let mut line = String::new();
         w.line(1.0, &mut line);
         let header = windows_header();
@@ -1034,7 +1050,9 @@ mod tests {
         for (name, want) in names.iter().zip(["174", "12", "3", "1", "20", "9", "77", "5"]) {
             assert_eq!(by_name[name], want, "{name}");
         }
-        assert!(header.ends_with("barriers_elided_n"));
+        // The parts' times, ms a frame, last.
+        assert_eq!((by_name["feed_drain_ms"], by_name["copy_send_ms"], by_name["tables_ms"]), ("1.500", "0.750", "4.500"));
+        assert!(header.ends_with("barriers_elided_n,feed_drain_ms,copy_send_ms,tables_ms"));
     }
 
     /// The header as builds before these columns wrote it: a reader of
@@ -1072,7 +1090,7 @@ mod tests {
              standin_cause_refused_ms,standin_cause_stale_ms,\
              vram_targets_held_mb,vram_card_copies_held_mb,card_copies_n,vram_bar_windows_mb,vram_blocks_total_mb,\
              tier1_mb,tier2_mb,tier_demotions_n,check_findings_n,relay_short_n,compute_submits_n,indirect_merged_n,\
-             barriers_elided_n"
+             barriers_elided_n,feed_drain_ms,copy_send_ms,tables_ms"
         );
         // The values of a window keep their places too: a window with only the old numbers set.
         let w = Window { frames: 10, secs: 1.0, vram_terms: [1, 2, 3, 4], ..Window::default() };

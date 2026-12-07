@@ -47,6 +47,9 @@ MEMORY_COLUMNS = ("ram_resident_mb", "ram_commit_mb", "vram_used_mb", "shared_us
 ARCH_LEVELS = ("tier1_mb", "tier2_mb", "tier_demotions_n")
 ARCH_COLUMNS = ARCH_LEVELS + (
     "check_findings_n", "relay_short_n", "compute_submits_n", "indirect_merged_n", "barriers_elided_n",
+    # The time its parts take, ms a frame: the fed heap's drain ahead of submissions, the copy queue's sends,
+    # the described tables (summed over the list threads).
+    "feed_drain_ms", "copy_send_ms", "tables_ms",
 )
 # Wine's calls the layer counts (VICTORY_WINE_COUNT=1; crates/victory-gpu/src/wincount.rs),
 # a <name>_n and a <name>_ms column each, per frame.
