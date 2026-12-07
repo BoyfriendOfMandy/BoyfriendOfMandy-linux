@@ -63,3 +63,23 @@ Outcome so far (runs rootsize-4, -5; not a protocol A/B):
 Status: **clean but no felt gain; 3+3 A/B not run.** Do not retry the per-thread
 rule. The address lookup is safe enough to keep behind the switch; it only pays
 if the join above is changed to keep separate ranges.
+
+## Attempt 3: refreshes of one copy kept apart (`VICTORY_REFRESH_APART`) — DROPPED, do not retry
+
+Commit 3cc4b52b (off by default). Up to 16 ranges per copy more than 64 KiB from
+the joined range kept separate, so root view sizes would not be joined back.
+
+- Run rootsize-6 (with `VICTORY_ROOT_SIZE`): first gameplay frame at 7.9 fps, then
+  no frame for 15 minutes; one title thread at 100 % CPU, our submit/queue threads
+  idle; no error, panic or device removal. Killed. Runs 4–5 (same exe and settings
+  without this switch) did not freeze.
+- Suspected (not proven, no debugger could attach): a range kept apart is not
+  refreshed before the card reads it on some path (e.g. dropped when the batch is
+  emptied), the title waits on a result that never comes.
+- Not worth fixing: at best part of ~25 ms of copying, while the cost outdoors is the
+  checking (guards, faults), not the copying (~20–28 MB a frame).
+
+## Conclusion
+
+Root view sizes do not pay off in this layer. Keep `VICTORY_ROOT_SIZE` off; do not
+retry attempts 1 or 3. Next target: guard/fault cost on the title's streaming area.
