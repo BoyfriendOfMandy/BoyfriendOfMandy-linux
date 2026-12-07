@@ -83,3 +83,11 @@ the joined range kept separate, so root view sizes would not be joined back.
 
 Root view sizes do not pay off in this layer. Keep `VICTORY_ROOT_SIZE` off; do not
 retry attempts 1 or 3. Next target: guard/fault cost on the title's streaming area.
+
+## Build caveat (found afterwards)
+
+Runs rootsize-1..6 used an exe built with plain `cargo xwin build --profile diag`,
+without the `diagnostics` and `mimalloc` features `scripts/linux/build-xwin.sh --diag`
+adds. They compare with each other, not with earlier baselines. The verdicts above
+do not rest on that (0 binds matched; the freeze). Build test exes with
+`build-xwin.sh --diag` only.
