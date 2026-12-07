@@ -139,6 +139,8 @@
 #             viewtable, listcuts, planskip, relayshort, chunked, elide, merge2,
 #             clamp2, pairedall, computeq, threads16), arch without each part
 #             (archno...), and in-run A/B rows of arch (abarch...)
+#   archgputiming: arch's card time by command and pipeline (not timed); archdred: arch
+#             naming where the card stopped if it hangs or faults (not timed)
 #   archprofile, archoldprofile: arch and archold profiled (not timed): where the frame
 #             goes lane by lane from the run alone, and the wall (scripts/bench/lanes.py)
 #   pager     the streaming pager's resource maps from an arena of plain memory and
@@ -358,6 +360,8 @@ archchecks|VICTORY_ARCH=new VICTORY_ARCH_CHECK=1 VICTORY_FINALS_CHECK=1 VICTORY_
 archbatch1|VICTORY_ARCH=new VICTORY_INDIRECT_BATCH=1|no|as arch on batch mode 1 (mode 2, the launcher value, lost the sea surface for a frame now and then): what the mode costs under the build plan|arch
 archprofile|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_OWN_STAMPS=1|no|arch profiled (not timed: the stamps cost a little): where its frame goes lane by lane, from this run alone (lanes.py): the title, the list threads, the submitting line by stage, the helpers, Wine, the card working and waiting for us, our own lists on the card, the relay; and the wall, the lane that takes most of the frame. Stay in the world on the street for the last minute|-
 archoldprofile|VICTORY_ARCH=old VICTORY_CARD_SPANS=1 VICTORY_OWN_STAMPS=1|no|archold profiled the same way: the lanes of the layer of today, against archprofile|-
+archgputiming|VICTORY_ARCH=new VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|arch with each list of a submission run and timed on its own, every command noted: the card time of the new layer by command and by pipeline in the report, the heaviest first, beside that of gputiming on the layer of today; slow, so not timed|-
+archdred|VICTORY_ARCH=new VICTORY_D3D12_DRED=light|no|arch with the breadcrumbs of the card and the faulting address kept: if the card hangs or faults, the report names the list and the command it stopped in, and the address it faulted at; not timed|-
 feednotes|VICTORY_FEED_NOTES=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A1: the written ranges of the fed heap noted on the title threads and copied by a drain at the submission and a worker, not on the title threads (heapfeed line; title thread time)|base
 copysend|VICTORY_COPY_SEND=1 VICTORY_UPLOAD_QUEUE=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A2: copies a title event made final go on the copy queue straight into the card buffer when no list still to run reads them with the fed heap on to give it title-final ranges (without one nothing goes straight) (submitting thread time, flights_wait; against heapfeed)|heapfeed
 textures|VICTORY_TEXTURES=1|no|a part of the build plan alone on the layer of today, A3: textures and mip levels on the card fed at the title events, the pager in its full mode (texture lines; the picture: stale or missing textures, pop-in)|base
