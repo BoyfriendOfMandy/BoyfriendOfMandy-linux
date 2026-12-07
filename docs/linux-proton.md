@@ -323,6 +323,14 @@ switches on as it finds them.
     submission whose lists are translated on the list threads in chunks: each
     host list goes to the line as soon as it and every list before it is
     translated, in the lists' order. The title's signals stay behind the last.
+- `VICTORY_LIST_CUTS=1` (it needs `VICTORY_THIN=1`) cuts a long title list
+  into parts as it is written down, so that several list threads translate
+  it at once. A cut falls only before a draw or dispatch, once the part has
+  some thousand calls, and never among queries begun and not ended. The next
+  part begins as the list began and makes the binding state of the cut again
+  from the calls that made it. Each part is a host list of its own: a run of
+  indirect executions held back and a batch of clamped arguments end at a
+  cut. The parts go to the queue in order.
 - Under `new` the plan also sets the older switches its parts need:
   `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
   ask for a part on its own and one of these is missing, the part stays off and
