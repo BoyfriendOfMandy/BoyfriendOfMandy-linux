@@ -39,6 +39,27 @@ Risk (why larp dropped a map): a bind the setters never made, or a buffer reused
 the address with a bigger view, gets refreshed short → stale geometry (meshes
 without bodies, exploded triangles).
 
-Outcome: _to be filled in after the run: sized share, MB spared, any broken
-geometry, then 3+3 A/B if clean. If geometry breaks or the A/B is null, mark this
-attempt DROPPED here and do not retry it._
+Outcome so far (runs rootsize-4, -5; not a protocol A/B):
+
+- Sizes used: run 4 (intro) ~79 % of graphics root view binds sized, 50–53k a
+  second; run 5 (intro to outdoors) ~13 % in some intro windows, ~40 % over the
+  last 3 minutes. 0 compute setter calls seen. 4–5.3k addresses known.
+- Addresses stored again with a larger size: 0 in run 4, 81 over all of run 5 (the
+  reuse risk is real but rare).
+- Picture: owner saw no broken meshes or textures in either run. Opening cutscenes
+  still skipped in run 5, as in runs without it (not related).
+- Report figures (median of last 60 frame lines; different scenes, so not
+  comparable to runs 1–2): run 4 15.6 fps / 64.3 ms, preparing 54.7, refresh asked
+  3505 MB, copied 20.7 MB; run 5 14.1 fps / 70.6 ms, preparing 55.2, refresh asked
+  2539 MB, copied 28.3 MB. Runs 1–2 (sizes doing nothing): 12.9–13.6 fps, preparing
+  59.9–61.4 ms, asked 3341–3529 MB.
+- Owner: "not an improvement" by feel.
+- Why the cut barely moves "refresh asked": refreshes of one buffer within a
+  submission are joined into one range, lowest start to furthest end
+  (`crates/victory-gpu/src/host.rs`, the pending refreshes by shadow), so one
+  unsized bind or two sized views far apart in a buffer bring the joined range back
+  near its old size. ~60 % of binds also stay unsized.
+
+Status: **clean but no felt gain; 3+3 A/B not run.** Do not retry the per-thread
+rule. The address lookup is safe enough to keep behind the switch; it only pays
+if the join above is changed to keep separate ranges.
