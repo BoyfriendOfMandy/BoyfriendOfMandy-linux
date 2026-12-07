@@ -7207,6 +7207,7 @@ mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod upq;
+pub(crate) use upq::copy_sends_tracked;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 // What the layer's own lists take of the card (`VICTORY_OWN_STAMPS=1`).
@@ -7312,6 +7313,37 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 fn declare_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
+}
+
+/// What `runs` read or write of the copies a send may go straight into
+/// (build plan part A2, `upq`'s rule), as (the copy's address, title from,
+/// title to): of the fed copy, the blocks their lists touched
+/// (`crate::heapfeed::touched`); with final ranges about
+/// (`crate::finals::any`), of each other copy in the card's memory the span
+/// of what its lists asked for or declared written.
+fn touched_by(runs: &[&HostList]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    if let Some(fed) = crate::heapfeed::copy_key() {
+        out.extend(crate::heapfeed::touched(runs).into_iter().map(|(a, b)| (fed, a, b)));
+    }
+    if crate::finals::any() {
+        let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+        for list in runs {
+            for step in &list.deferred().copies {
+                let (Step::Refresh(shadow, address, len) | Step::GpuWrite(shadow, address, len)) = step else {
+                    continue;
+                };
+                if shadow.fed() || !shadow.carded() {
+                    continue;
+                }
+                let (from, to) = (*address, *address + *len);
+                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((from, to));
+                *span = (span.0.min(from), span.1.max(to));
+            }
+        }
+        out.extend(spans.into_iter().map(|(copy, (from, to))| (copy, from, to)));
+    }
+    out
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
@@ -7783,10 +7815,38 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    ///
+    /// `runs`: the submission's lists. Build plan part A1: the fed heap's
+    /// notes are drained first (`crate::heapfeed`, `VICTORY_FEED_NOTES`).
+    /// Part A2: sends of bytes a title event made final go straight into
+    /// the card buffers on the copy queue where no submission in the air
+    /// touches them (`upq`, `VICTORY_COPY_SEND`), and what this one touches
+    /// stays in the air with it.
+    fn card_before(
+        &self,
+        runs: &[&HostList],
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
+        // heap feed's notes: what the title stated so far goes into the fed
+        // copy's CPU side before what changed is taken below (nothing
+        // without them).
+        crate::heapfeed::drain_before_submission();
         if !crate::shadow::cards() {
             return None;
+        }
+        // Copy sends' rule: the submissions in the air, and what this one
+        // touches (nothing without the switch).
+        let mut air = upq::copy_sends_tracked().then(|| upq::air(FINISHED.load(Ordering::Acquire)));
+        let number = STARTED.load(Ordering::Acquire);
+        let mut touches = if air.is_some() { touched_by(runs) } else { Vec::new() };
+        if air.is_some() {
+            touches.extend(declared.iter().flat_map(|(shadow, ranges)| {
+                let key = Arc::as_ptr(shadow) as usize;
+                ranges.iter().map(move |&(a, b)| (key, a, b))
+            }));
         }
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
@@ -7808,10 +7868,18 @@ impl Host {
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+            if let Some(air) = air.as_mut() {
+                air.flew(number, upq::Touches::new(touches));
+            }
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let Some(work) = work.as_mut() else {
+            if let Some(air) = air.as_mut() {
+                air.flew(number, upq::Touches::new(touches));
+            }
+            return None;
+        };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -7830,6 +7898,17 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut upload_slot = None;
+        // Copy sends: whether a run of a send goes straight in (`upq`'s
+        // rule); runs the air alone kept staged are counted.
+        let kept_for_air = std::cell::Cell::new(0u64);
+        let go_straight = |air: &upq::Air, shadow: &crate::shadow::Shadow, a: usize, b: usize| {
+            let start = shadow.span().0 as usize;
+            let title_final = shadow.fed() || crate::finals::event_final(start + a, b - a);
+            let compared = shadow.card_has_before();
+            let clear = air.clear(std::ptr::from_ref(shadow) as usize, start + a, start + b);
+            kept_for_air.set(kept_for_air.get() + u64::from(title_final && !compared && !clear));
+            upq::straight(true, title_final, compared, clear)
+        };
         // The list that sends what changed. `own`: the submission's own bytes
         // (`send`), which the list reads, and the copy queue first when it
         // takes them up; `filled` returns once they are all in their memory
@@ -7866,9 +7945,21 @@ impl Host {
                                 if upq::wants(used) {
                                     // The copy queue reads the memory.
                                     filled();
-                                    upload_slot = upq::send(self, &self.queue, source, used);
-                                    if upload_slot.is_none() && used != 0 {
-                                        upq::fallback();
+                                    // Copy sends: what may go straight into the
+                                    // card buffers goes so, in the same list.
+                                    let straight = match &air {
+                                        Some(air) if upq::copy_send() => {
+                                            own.straight(&dirty, |shadow, a, b| go_straight(air, shadow, a, b))
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    let staged = if own.staged_left() { used } else { 0 };
+                                    upload_slot = upq::send(self, &self.queue, source, staged, &straight);
+                                    if upload_slot.is_none() {
+                                        own.unstraight();
+                                        if used != 0 {
+                                            upq::fallback();
+                                        }
                                     }
                                 }
                             }
@@ -7978,6 +8069,20 @@ impl Host {
             own
         };
         drop(order);
+        // Copy sends' rule: what this submission's sends wrote at its place
+        // on the direct queue stays in the air with it, with what its lists
+        // touch.
+        if let Some(air) = air.as_mut() {
+            match &own {
+                Some(own) => touches.extend(own.staged(&dirty)),
+                None => touches.extend(dirty.iter().flat_map(|(shadow, ranges)| {
+                    let (key, start) = (Arc::as_ptr(shadow) as usize, shadow.span().0 as usize);
+                    ranges.iter().map(move |&(a, b)| (key, start + a, start + b))
+                })),
+            }
+            air.flew(number, upq::Touches::new(touches));
+            upq::kept_for_air(kept_for_air.get());
+        }
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -9433,7 +9538,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = walked(|| declared_writes(runs));
-        let card = self.card_before(&declared, &picked, flown);
+        let card = self.card_before(runs, &declared, &picked, flown);
         #[cfg(feature = "diagnostics")]
         crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
         if let Some(probe) = probe {
@@ -10406,8 +10511,8 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        // heap feed, its check: what this list asked of the fed heap goes.
-        #[cfg(feature = "diagnostics")]
+        // heap feed: what this list asked of the fed heap (its check) and
+        // touched of it (the copy sends' rule, `upq`) goes.
         crate::heapfeed::list_reset(self);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();

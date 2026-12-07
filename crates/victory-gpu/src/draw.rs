@@ -6356,7 +6356,7 @@ impl State {
                         // heap feed (`crate::heapfeed`): constants of the fed
                         // graphics heap on 256 bytes are bound where they are
                         // in its card buffer (one load without the switch).
-                        if let Some((buffer, gpu)) = crate::heapfeed::constants_in_place(address, size) {
+                        if let Some((buffer, gpu)) = crate::heapfeed::constants_in_place(list, address, size) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
                         }

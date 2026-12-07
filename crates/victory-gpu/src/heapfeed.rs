@@ -74,6 +74,22 @@
 //! difference: bytes a list was sent to read that had not gone up as they
 //! are). Larp's following of each difference to the statements after it,
 //! and its naming of the program and queue that read it, are left out.
+//! With notes (below) the model takes the bytes at the drain, where they
+//! go up, and each submission's check drains first.
+//!
+//! **Notes** (`VICTORY_FEED_NOTES`, part A1 of the build plan of
+//! 2026-12-06; nothing without the heap fed): a statement no longer copies
+//! on the title's thread. It leaves a note on a ring of its thread's own,
+//! and a drain does the copies: ahead of each submission, on a worker of
+//! ours in between, and before the card's own ranges change ([`notes`]).
+//! A full ring copies in place, as before. Read once, as the feed is.
+//!
+//! **What lists touch** (part A2, `VICTORY_COPY_SEND`, `crate::host`'s
+//! `upq`): what each list reads or writes of the fed copy, by 64 KiB block
+//! ([`touched`]), so that a send goes straight into the card buffer on the
+//! copy queue only where no submission still in the air touches it.
+
+mod notes;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{OnceLock, RwLock};
@@ -147,6 +163,14 @@ impl Event {
 /// read once, not by the A/B).
 pub fn wanted() -> bool {
     crate::larp_part_fixed!("VICTORY_HEAP_FEED")
+}
+
+/// Whether the title's statements leave notes that a drain copies
+/// (`VICTORY_FEED_NOTES`, build plan part A1; [`notes`]), rather than
+/// copying on the title's thread. Read once and not by the A/B: the fed
+/// heap is fixed for the run.
+pub(crate) fn notes_on() -> bool {
+    crate::larp_part_fixed!("VICTORY_FEED_NOTES")
 }
 
 /// `VICTORY_HEAP_FEED_FILLS=1`: a table's constants in the heap are filled
@@ -290,6 +314,12 @@ static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// statement holds there is refused ([`written`]). The flip tells it.
 pub fn cards_own(ranges: &[(usize, usize)]) {
     let ranges = joined(ranges);
+    // With notes: those left so far are cut by the ranges in force when
+    // they were stated, as a statement copied in place is.
+    #[cfg(windows)]
+    if notes_on() && *CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()) != ranges {
+        card::drain(Drained::Flip);
+    }
     let mut own = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
     if *own != ranges {
         *own = ranges;
@@ -320,7 +350,14 @@ pub fn regions(named: &[(&'static str, usize, usize)]) {
 pub fn flipped() {
     COUNTS.add(FLIPS, 1);
     #[cfg(all(windows, feature = "diagnostics"))]
-    check::flipped();
+    {
+        // (With notes, what went up is what was drained: the check drains
+        // first.)
+        if notes_on() && check::on() {
+            card::drain(Drained::Check);
+        }
+        check::flipped();
+    }
 }
 
 /// The heap's title range `[start, end)` once its copy is made (0, 0
@@ -380,7 +417,33 @@ const FILLED: usize = REFUSED_RANGES + 11;
 const OWN_FILLED: usize = REFUSED_RANGES + 12;
 /// Flips.
 const FLIPS: usize = REFUSED_RANGES + 13;
-const COUNT: usize = REFUSED_RANGES + 14;
+/// With notes ([`notes`]): statements noted; statements copied in place
+/// for want of room in their thread's ring; drains, by where they ran
+/// ([`Drained`]); notes drained; the copies they made after joining them;
+/// nanoseconds the drains held the feed's lock.
+const NOTED: usize = REFUSED_RANGES + 14;
+const RING_FULL: usize = REFUSED_RANGES + 15;
+const DRAINS: usize = REFUSED_RANGES + 16;
+const DRAINED: usize = DRAINS + DRAIN_KINDS;
+const DRAIN_COPIES: usize = DRAINED + 1;
+const DRAIN_NS: usize = DRAINED + 2;
+const COUNT: usize = DRAINED + 3;
+
+/// Where a drain of the notes ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Drained {
+    /// Ahead of a submission (`crate::host` `card_before`).
+    Submission = 0,
+    /// On the worker, in between.
+    Worker = 1,
+    /// Before the card's own ranges changed ([`cards_own`]).
+    Flip = 2,
+    /// Before the check compared (diagnostics).
+    Check = 3,
+}
+
+const DRAIN_KINDS: usize = 4;
 
 impl Counts {
     const fn new() -> Counts {
@@ -442,6 +505,29 @@ fn line(c: &[u64; COUNT], frames: f64, state: &str) -> String {
     )
 }
 
+/// The notes' line ([`notes`]) of the counts `c` over `frames` frames.
+fn notes_line(c: &[u64; COUNT], frames: f64) -> String {
+    let f = frames.max(1.0);
+    let n = |v: u64| v as f64 / f;
+    let drains: u64 = (0..DRAIN_KINDS).map(|k| c[DRAINS + k]).sum();
+    format!(
+        "the fed graphics heap's notes (VICTORY_FEED_NOTES) per frame: {:.1} statements noted, {:.2} copied in place \
+         for a full ring; {:.1} drains ({:.1} ahead of submissions, {:.1} on the worker, {:.2} before the card's own \
+         ranges changed, {:.2} for the check) of {:.1} notes, {:.1} copies after joining them; the drains held the \
+         feed's lock {:.0} us",
+        n(c[NOTED]),
+        n(c[RING_FULL]),
+        n(drains),
+        n(c[DRAINS + Drained::Submission as usize]),
+        n(c[DRAINS + Drained::Worker as usize]),
+        n(c[DRAINS + Drained::Flip as usize]),
+        n(c[DRAINS + Drained::Check as usize]),
+        n(c[DRAINED]),
+        n(c[DRAIN_COPIES]),
+        c[DRAIN_NS] as f64 / 1e3 / f,
+    )
+}
+
 /// What the heap is now, for the line.
 fn state() -> String {
     if let Some(why) = WHY.get() {
@@ -463,6 +549,9 @@ pub(crate) fn presented() {
     }
     let c = COUNTS.take();
     tracing::info!("{}", line(&c, LINE_PRESENTS as f64, &state()));
+    if notes_on() {
+        tracing::info!("{}", notes_line(&c, LINE_PRESENTS as f64));
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     check::report(LINE_PRESENTS as f64);
 }
@@ -484,6 +573,9 @@ pub fn written_code(address: usize, len: usize, code: u8) {
 /// of the next submission; what lies in the card's own ranges
 /// ([`cards_own`]) is refused (counted). Before the copy is made they are
 /// dropped (counted): its first fill carries them. From any title thread.
+///
+/// With notes ([`notes_on`]) the statement is noted on this thread's ring
+/// and the bytes are taken at the next drain; a full ring takes them now.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -496,16 +588,32 @@ pub fn written(address: usize, len: usize, event: Event) {
             COUNTS.add(OUTSIDE, 1);
             return;
         }
-        let held = std::time::Instant::now();
-        let mut feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
-        let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-        feed.state(address, len, event, &own, &COUNTS);
-        drop(own);
-        drop(feed);
-        COUNTS.add(HELD_NS, held.elapsed().as_nanos() as u64);
+        // The check of every tier 1 class (`VICTORY_ARCH_CHECK`, diagnostics
+        // builds): the bytes stated, hashed now (inside the copy, once made).
+        if crate::check::on() && stop != 0 {
+            let (from, to) = (address.max(start), address.saturating_add(len).min(stop));
+            let class = crate::tiers::Class::GraphicsHeap;
+            crate::check::stated(class, from as u64, (to - from) as u64, crate::frame::current());
+        }
+        statement(
+            notes_on(),
+            || card::noted(&card::NOTES, address, len, event),
+            || card::in_place(&card::FEED, address, len, event),
+        );
     }
     #[cfg(not(windows))]
     let _ = address;
+}
+
+/// A statement goes to its thread's notes with `notes` on (`note`: false if
+/// the ring was full); else, and always without the switch, its bytes are
+/// copied now, as before (`in_place`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn statement(notes: bool, note: impl FnOnce() -> bool, in_place: impl FnOnce()) {
+    if notes && note() {
+        return;
+    }
+    in_place();
 }
 
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a title
@@ -517,6 +625,38 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
+}
+
+/// Bytes per block in which what lists touch of the fed copy is noted
+/// (part A2, [`touched`]).
+const BLOCK: u64 = 1 << 16;
+/// A touch of more blocks at once is a touch of the whole copy (a view over
+/// a pool).
+const WIDE_BLOCKS: u64 = 256;
+/// The block that stands for the whole copy.
+const WHOLE: u32 = u32::MAX;
+
+/// The blocks of a copy that starts at `start` holding `[from, to)` (inside
+/// it, not empty): [`WHOLE`] for more than [`WIDE_BLOCKS`] of them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn blocks_of(from: u64, to: u64, start: u64) -> Vec<u32> {
+    let (first, last) = ((from - start) / BLOCK, (to - 1 - start) / BLOCK);
+    if last - first >= WIDE_BLOCKS { vec![WHOLE] } else { (first..=last).map(|b| b as u32).collect() }
+}
+
+/// `blocks` of the copy of title memory `[start, end)` as title ranges,
+/// sorted and apart (cut at its end); [`WHOLE`] is all of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn blocks_to_ranges(blocks: impl Iterator<Item = u32>, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for block in blocks {
+        if block == WHOLE {
+            return vec![(start, end)];
+        }
+        let from = start + block as usize * BLOCK as usize;
+        ranges.push((from, (from + BLOCK as usize).min(end)));
+    }
+    joined(&ranges)
 }
 
 #[cfg(windows)]
@@ -589,6 +729,25 @@ mod card {
         /// A statement of `[address, address + len)`, `event`, with the
         /// card's own ranges `own`: see [`written`]. Counted in `counts`.
         pub(super) fn state(&mut self, address: usize, len: usize, event: Event, own: &[(usize, usize)], counts: &Counts) {
+            let mut pieces = Vec::new();
+            self.cut(address, len, event, own, counts, &mut pieces);
+            for (a, b) in pieces {
+                self.take(a, b);
+            }
+        }
+
+        /// What of a statement of `[address, address + len)`, `event`, is
+        /// taken, with the card's own ranges `own`: into `pieces` (sorted and
+        /// apart). Counted in `counts`; none before the copy is made.
+        fn cut(
+            &self,
+            address: usize,
+            len: usize,
+            event: Event,
+            own: &[(usize, usize)],
+            counts: &Counts,
+            pieces: &mut Vec<(usize, usize)>,
+        ) {
             if self.copy.is_none() {
                 counts.add(DROPPED, 1);
                 counts.add(DROPPED_BYTES, len as u64);
@@ -601,7 +760,7 @@ mod card {
             }
             let mut kept = 0;
             for (a, b) in outside(from, to, own) {
-                self.take(a, b);
+                pieces.push((a, b));
                 kept += b - a;
                 counts.add(RANGES + event as usize, 1);
                 counts.add(BYTES + event as usize, (b - a) as u64);
@@ -611,9 +770,208 @@ mod card {
                 counts.add(REFUSED_BYTES, (to - from - kept) as u64);
             }
         }
+
+        /// The notes `notes` drained (part A1): each cut as its statement
+        /// would have been, then what they hold copied once, those that
+        /// overlap or touch joined. A note the first fill (numbered `fill`)
+        /// carries is dropped ([`notes::carried`]), as a statement before
+        /// the copy was made is. Counted in `counts`.
+        pub(super) fn drain(&mut self, notes: &[notes::Note], fill: u64, own: &[(usize, usize)], counts: &Counts) {
+            let mut pieces = Vec::with_capacity(notes.len());
+            for note in notes {
+                if notes::carried(note, fill) {
+                    counts.add(DROPPED, 1);
+                    counts.add(DROPPED_BYTES, note.len as u64);
+                    continue;
+                }
+                let event = Event::ALL.get(usize::from(note.event)).copied().unwrap_or(Event::Layer);
+                self.cut(note.start, note.len, event, own, counts, &mut pieces);
+            }
+            let copies = joined(&pieces);
+            counts.add(DRAINED, notes.len() as u64);
+            counts.add(DRAIN_COPIES, copies.len() as u64);
+            for (a, b) in copies {
+                self.take(a, b);
+            }
+        }
     }
 
     pub(super) static FEED: Mutex<Feed> = Mutex::new(Feed::new());
+
+    // -----------------------------------------------------------------------------------------------------------
+    // The notes (part A1).
+
+    /// The title's statements' notes ([`notes`]).
+    pub(super) static NOTES: notes::Notes = notes::Notes::new(notes::RING);
+
+    /// The number of the copy's first fill in [`NOTES`]' sequence (0: none
+    /// has begun). Set under the feed's lock, as the drains read it.
+    static FILL: AtomicU64 = AtomicU64::new(0);
+
+    /// How long the worker sleeps between drains, unless a ring a quarter
+    /// full wakes it.
+    const WORKER_EVERY: std::time::Duration = std::time::Duration::from_millis(2);
+
+    /// A statement noted on this thread's ring of `notes` (counted): false
+    /// if the ring is full (also counted), and its bytes are to be copied in
+    /// place. The worker is woken once a ring is a quarter full.
+    pub(super) fn noted(notes: &notes::Notes, address: usize, len: usize, event: Event) -> bool {
+        match notes.note(address, len, event as u8) {
+            Some(held) => {
+                COUNTS.add(NOTED, 1);
+                if let Some(worker) = worker()
+                    && held >= notes::RING / 4
+                {
+                    worker.unpark();
+                }
+                true
+            }
+            None => {
+                COUNTS.add(RING_FULL, 1);
+                false
+            }
+        }
+    }
+
+    /// A statement's bytes copied now, under the lock of `feed`: the way
+    /// without notes, and with them for a full ring.
+    pub(super) fn in_place(feed: &Mutex<Feed>, address: usize, len: usize, event: Event) {
+        let held = std::time::Instant::now();
+        let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+        let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+        feed.state(address, len, event, &own, &COUNTS);
+        drop(own);
+        drop(feed);
+        COUNTS.add(HELD_NS, held.elapsed().as_nanos() as u64);
+    }
+
+    /// The notes of every thread copied into the fed copy (`at`: where the
+    /// drain runs; counted), under the feed's lock. Nothing without the
+    /// switch, or with no note waiting.
+    pub(crate) fn drain(at: Drained) {
+        if notes_on() {
+            drain_into(&NOTES, &FEED, &FILL, at);
+        }
+    }
+
+    /// [`drain`] of `notes` into `feed`, whose first fill's number `fill`
+    /// holds (read under the feed's lock, which the fill holds).
+    pub(super) fn drain_into(notes: &notes::Notes, feed: &Mutex<Feed>, fill: &AtomicU64, at: Drained) {
+        if !notes.waiting() {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = Vec::new();
+        notes.take(&mut taken);
+        if taken.is_empty() {
+            return;
+        }
+        let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+        feed.drain(&taken, fill.load(std::sync::atomic::Ordering::SeqCst), &own, &COUNTS);
+        drop(own);
+        drop(feed);
+        COUNTS.add(DRAINS + at as usize, 1);
+        COUNTS.add(DRAIN_NS, began.elapsed().as_nanos() as u64);
+    }
+
+    /// The worker that drains between submissions: started at the first
+    /// note, woken by a ring a quarter full, else every [`WORKER_EVERY`].
+    fn worker() -> Option<&'static std::thread::Thread> {
+        static WORKER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+        WORKER
+            .get_or_init(|| {
+                let spawned = std::thread::Builder::new().name("victory-feed-notes".into()).spawn(|| {
+                    loop {
+                        std::thread::park_timeout(WORKER_EVERY);
+                        drain(Drained::Worker);
+                    }
+                });
+                match spawned {
+                    Ok(handle) => Some(handle.thread().clone()),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "the fed heap's notes: no worker; they are drained ahead of submissions only"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Ahead of a submission (`crate::host` `card_before`): every note so
+    /// far drained, so that what the submission's lists read of the fed
+    /// buffer goes up with it. Nothing without the switch.
+    pub(crate) fn drain_before_submission() {
+        drain(Drained::Submission);
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // What lists touch (part A2).
+
+    /// A list's key for [`crate::host::HostList::first_use`]: it touched
+    /// this block (below), or the whole copy ([`WHOLE`]).
+    const TOUCH_KEY: usize = 1 << 60;
+
+    /// The blocks of the fed copy each list touched since its reset, by the
+    /// list's address ([`WHOLE`]: all of it).
+    static TOUCHED: Mutex<Option<std::collections::HashMap<usize, Vec<u32>>>> = Mutex::new(None);
+
+    fn list_key(list: &crate::host::HostList) -> usize {
+        std::ptr::from_ref(list) as usize
+    }
+
+    /// `list` reads or writes `[address, address + len)` of the fed copy:
+    /// noted by block while the copy sends' rule needs it
+    /// (`crate::host::copy_sends_tracked`). A block is noted once per list.
+    fn touch(list: &crate::host::HostList, address: u64, len: u64) {
+        if !crate::host::copy_sends_tracked() {
+            return;
+        }
+        let (start, end) = (RANGE[0].load(Acquire), RANGE[1].load(Acquire));
+        let (from, to) = (address.max(start), address.saturating_add(len.max(1)).min(end));
+        if end == 0 || from >= to {
+            return;
+        }
+        let new: Vec<u32> =
+            blocks_of(from, to, start).into_iter().filter(|&b| list.first_use(TOUCH_KEY | b as usize)).collect();
+        if !new.is_empty() {
+            let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+            touched.get_or_insert_with(Default::default).entry(list_key(list)).or_default().extend(new);
+        }
+    }
+
+    /// What the lists `runs` touched of the fed copy since their reset
+    /// ([`touch`]): title ranges, by whole blocks, sorted and apart.
+    pub(crate) fn touched(runs: &[&crate::host::HostList]) -> Vec<(usize, usize)> {
+        let (start, end) = (RANGE[0].load(Acquire) as usize, RANGE[1].load(Acquire) as usize);
+        if end == 0 {
+            return Vec::new();
+        }
+        let touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(touched) = touched.as_ref() else { return Vec::new() };
+        let blocks = runs.iter().filter_map(|list| touched.get(&list_key(list))).flatten();
+        blocks_to_ranges(blocks.copied(), start, end)
+    }
+
+    /// The fed copy's key in the copy sends' rule (its address), once made.
+    pub(crate) fn copy_key() -> Option<usize> {
+        FED.get().map(|fed| Arc::as_ptr(fed) as usize)
+    }
+
+    /// `list` is reset: what it touched goes (and, with the check, what it
+    /// asked for).
+    pub(crate) fn list_reset(list: &crate::host::HostList) {
+        if crate::host::copy_sends_tracked()
+            && let Some(touched) = TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            touched.remove(&list_key(list));
+        }
+        #[cfg(feature = "diagnostics")]
+        super::check::list_reset(list);
+    }
 
     /// The fed heap's copy once made, with no lock: made once and kept for
     /// the run.
@@ -675,6 +1033,9 @@ mod card {
             let model = super::check::on();
             #[cfg(not(feature = "diagnostics"))]
             let model = false;
+            // (Notes numbered before this are carried by the fill: their
+            // bytes were written before it reads title memory.)
+            FILL.store(NOTES.sequence(), std::sync::atomic::Ordering::SeqCst);
             feed.fill(copy.clone(), model);
             // (Before the range: a caller that finds the range finds the copy.)
             let _ = FED.set(copy.clone());
@@ -699,23 +1060,24 @@ mod card {
         FED.get()
     }
 
-    /// A shader write of `bytes` declared on the fed copy, left on the card
-    /// (`Shadow::gpu_writes`).
-    pub(crate) fn writes_left(bytes: u64) {
+    /// A shader write of `bytes` at `address` declared on the fed copy by
+    /// `list`, left on the card (`Shadow::gpu_writes`); noted as touched
+    /// ([`touch`]).
+    pub(crate) fn writes_left(list: &crate::host::HostList, address: u64, bytes: u64) {
         COUNTS.add(WRITES_LEFT, 1);
         COUNTS.add(WRITES_LEFT_BYTES, bytes);
+        touch(list, address, bytes);
     }
 
     /// `list` asked for `[address, address + len)` of the fed copy to be up
     /// to date (`Shadow::refresh`): nothing to copy, what went up at the
     /// statements is there. With the check, the range is noted for the
-    /// list's submission.
+    /// list's submission; for the copy sends' rule, as touched ([`touch`]).
     pub(crate) fn refreshed(list: &crate::host::HostList, address: u64, len: u64) {
         COUNTS.add(REFRESHES, 1);
         #[cfg(feature = "diagnostics")]
         super::check::read(list, address, len);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (list, address, len);
+        touch(list, address, len);
     }
 
     /// Whether a constant view of `size` bytes at `offset` of a copy whose
@@ -730,8 +1092,13 @@ mod card {
     /// the card buffer and its address there if it lies in the fed heap and
     /// can be bound where it is ([`in_place_at`]); unless
     /// `VICTORY_HEAP_FEED_FILLS=1`, and then only for the card's own ranges.
-    /// `None`: filled from title memory as before (counted).
-    pub(crate) fn constants_in_place(address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
+    /// `None`: filled from title memory as before (counted). One bound so is
+    /// read by `list` ([`touch`]).
+    pub(crate) fn constants_in_place(
+        list: &crate::host::HostList,
+        address: u64,
+        size: u32,
+    ) -> Option<(ID3D12Resource, u64)> {
         let fed = copy_holding(address, u64::from(size))?;
         let own = touches(
             &CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()),
@@ -741,6 +1108,7 @@ mod card {
         let gpu = fed.gpu(address);
         if (own || !fills()) && in_place_at(gpu, fed.offset(address), size, fed.width()) {
             COUNTS.add(IN_PLACE, 1);
+            touch(list, address, u64::from(size));
             return Some((fed.buffer.clone(), gpu));
         }
         COUNTS.add(FILLED, 1);
@@ -944,9 +1312,15 @@ mod check {
         std::ptr::from_ref(list) as usize
     }
 
+    /// Whether what lists ask for is noted: for this check, or for the
+    /// check of every tier 1 class (`crate::check`, `VICTORY_ARCH_CHECK`).
+    fn noting() -> bool {
+        on() || crate::check::on()
+    }
+
     /// `list` asked for `[address, address + len)` of the fed copy.
     pub(super) fn read(list: &crate::host::HostList, address: u64, len: u64) {
-        if !on() {
+        if !noting() {
             return;
         }
         if len <= 1 {
@@ -965,8 +1339,8 @@ mod check {
     }
 
     /// `list` is reset: what it asked for goes.
-    pub(crate) fn list_reset(list: &crate::host::HostList) {
-        if on()
+    pub(super) fn list_reset(list: &crate::host::HostList) {
+        if noting()
             && let Some(reads) = READS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
             reads.remove(&key(list));
@@ -977,9 +1351,11 @@ mod check {
     /// copy, title memory against the model, under the feed's lock (every
     /// statement so far is in the model, and goes up ahead of this
     /// submission). The first [`SAID_MOST`] that differ between two reports
-    /// are said.
+    /// are said. With notes, they are drained first: the model takes what
+    /// goes up at the drain. With the check of every tier 1 class, each
+    /// range is checked against its last statement there.
     pub(crate) fn submitted(runs: &[&crate::host::HostList]) {
-        if !on() || !made() {
+        if !noting() || !made() {
             return;
         }
         let asked: Vec<(u64, u64)> = {
@@ -989,6 +1365,21 @@ mod check {
         };
         if asked.is_empty() {
             return;
+        }
+        if crate::check::on() {
+            let (start, end) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
+            for &(address, len) in &asked {
+                let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+                if from < to {
+                    crate::check::read_by_submission(from, to - from);
+                }
+            }
+        }
+        if !on() {
+            return;
+        }
+        if notes_on() {
+            super::card::drain(Drained::Check);
         }
         let feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(model) = &feed.model else { return };
@@ -1061,7 +1452,7 @@ mod check {
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use check::{list_reset, submitted};
+pub(crate) use check::submitted;
 
 #[cfg(test)]
 mod tests {
@@ -1212,6 +1603,277 @@ mod tests {
         feed.state(start - 0x10, 0x20, Event::Material, &[], &counts);
         assert_eq!(copy.take_dirty(), vec![(0, 0x10)]);
         drop(title);
+    }
+
+    /// Part A1's decision: without the switch a statement is copied in
+    /// place and leaves no note; with it, it leaves a note, and is copied in
+    /// place only when its ring is full.
+    #[test]
+    fn without_notes_a_statement_takes_todays_path() {
+        use std::cell::Cell;
+        let (noted, placed) = (&Cell::new(0), &Cell::new(0));
+        let note = |room: bool| {
+            move || {
+                noted.set(noted.get() + 1);
+                room
+            }
+        };
+        let place = || placed.set(placed.get() + 1);
+        statement(false, note(true), place);
+        assert_eq!((noted.get(), placed.get()), (0, 1), "off: in place, as before");
+        statement(true, note(true), place);
+        assert_eq!((noted.get(), placed.get()), (1, 1), "on: noted");
+        statement(true, note(false), place);
+        assert_eq!((noted.get(), placed.get()), (2, 2), "on, the ring full: in place");
+    }
+
+    #[test]
+    fn what_a_list_touches_is_kept_by_block() {
+        let start = 0x10_0000u64;
+        assert_eq!(blocks_of(start, start + 1, start), [0]);
+        assert_eq!(blocks_of(start + BLOCK - 1, start + 2 * BLOCK + 1, start), [0, 1, 2]);
+        let pool = start + (WIDE_BLOCKS + 1) * BLOCK;
+        assert_eq!(blocks_of(start, pool, start), [WHOLE], "a view over a pool: all of it");
+        let start = start as usize;
+        let end = start + 0x5_8000;
+        let ranges = blocks_to_ranges([2, 0, 1, 5].into_iter(), start, end);
+        assert_eq!(ranges, [(start, start + 0x3_0000), (start + 0x5_0000, end)]);
+        assert_eq!(blocks_to_ranges([3, WHOLE].into_iter(), start, end), [(start, end)]);
+        assert!(blocks_to_ranges(std::iter::empty(), start, end).is_empty());
+    }
+
+    #[test]
+    fn the_notes_line_says_where_they_were_drained() {
+        let mut c = [0u64; COUNT];
+        c[NOTED] = 3000;
+        c[RING_FULL] = 3;
+        c[DRAINS + Drained::Submission as usize] = 600;
+        c[DRAINS + Drained::Worker as usize] = 2400;
+        c[DRAINED] = 3000;
+        c[DRAIN_COPIES] = 1500;
+        c[DRAIN_NS] = 30_000_000;
+        let text = notes_line(&c, 300.0);
+        assert!(text.contains("10.0 statements noted, 0.01 copied in place"), "{text}");
+        assert!(text.contains("10.0 drains (2.0 ahead of submissions, 8.0 on the worker"), "{text}");
+        assert!(text.contains("of 10.0 notes, 5.0 copies after joining them"), "{text}");
+        assert!(text.contains("held the feed's lock 100 us"), "{text}");
+    }
+
+    /// A fed copy over memory of ours (`len` bytes, title memory zeros), its
+    /// first fill done and numbered in `notes`' sequence: (title memory, the
+    /// CPU side, the copy, the feed, the fill's number).
+    #[cfg(windows)]
+    #[allow(clippy::type_complexity)]
+    fn fed_test_copy(
+        len: usize,
+        notes: &notes::Notes,
+    ) -> (Vec<u8>, Vec<u8>, std::sync::Arc<crate::shadow::Shadow>, std::sync::Mutex<card::Feed>, AtomicU64) {
+        let title = vec![0u8; len];
+        let mut side = vec![0u8; len];
+        let copy = crate::shadow::fed_unbacked(title.as_ptr() as u64, side.as_mut_ptr(), len as u64);
+        let feed = std::sync::Mutex::new(card::Feed::new());
+        let fill = AtomicU64::new(notes.sequence());
+        feed.lock().unwrap().fill(copy.clone(), false);
+        copy.take_dirty();
+        (title, side, copy, feed, fill)
+    }
+
+    /// Notes from eight threads, some in rings that fill (and so copied in
+    /// place), drained by another thread meanwhile: each note is taken once,
+    /// every byte stated is in the copy as the title wrote it, and a byte
+    /// written with no statement is not (property test against title memory
+    /// as the byte map).
+    #[cfg(windows)]
+    #[test]
+    fn notes_from_eight_threads_are_applied_exactly_once() {
+        use std::sync::atomic::AtomicBool;
+        const THREADS: usize = 8;
+        const PART: usize = 0x2_0000;
+        /// The end of each thread's part, written and never stated.
+        const UNSTATED: usize = 0x100;
+        let notes = notes::Notes::new(64);
+        let (mut title, side, _copy, feed, fill) = fed_test_copy(THREADS * PART, &notes);
+        let title_at = title.as_mut_ptr() as usize;
+        let stop = AtomicBool::new(false);
+        let drained = std::sync::Mutex::new(Vec::<u64>::new());
+        let drain = || {
+            let mut taken = Vec::new();
+            notes.take(&mut taken);
+            drained.lock().unwrap().extend(taken.iter().map(|n| n.seq));
+            feed.lock().unwrap().drain(&taken, fill.load(Relaxed), &[], &Counts::new());
+        };
+        let noted: usize = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Relaxed) {
+                    drain();
+                    std::thread::yield_now();
+                }
+            });
+            let producers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (notes, feed) = (&notes, &feed);
+                    scope.spawn(move || {
+                        let part = title_at + t * PART;
+                        let mut random = 0x9E37_79B9_7F4A_7C15u64 ^ (t as u64 + 1);
+                        let mut next = || {
+                            random ^= random << 13;
+                            random ^= random >> 7;
+                            random ^= random << 17;
+                            random as usize
+                        };
+                        // SAFETY (the writes): this thread's own part of the
+                        // test's memory, each byte written once, before the
+                        // statement that covers it.
+                        for i in 0..UNSTATED {
+                            unsafe { ((part + PART - UNSTATED + i) as *mut u8).write(0xee) };
+                        }
+                        let (mut at, mut noted) = (next() % 16, 0);
+                        while at < PART - UNSTATED {
+                            let n = (1 + next() % 255).min(PART - UNSTATED - at);
+                            for k in 0..n {
+                                unsafe { ((part + at + k) as *mut u8).write(1 + (next() % 255) as u8) };
+                            }
+                            statement(
+                                true,
+                                || {
+                                    let ok = card::noted(notes, part + at, n, Event::WriteBack);
+                                    noted += usize::from(ok);
+                                    ok
+                                },
+                                || card::in_place(feed, part + at, n, Event::WriteBack),
+                            );
+                            at += n + next() % 16;
+                        }
+                        noted
+                    })
+                })
+                .collect();
+            let noted = producers.into_iter().map(|p| p.join().unwrap()).sum();
+            stop.store(true, Relaxed);
+            noted
+        });
+        drain();
+        let mut drained = drained.into_inner().unwrap();
+        assert!(noted > 0, "some statements were noted");
+        assert_eq!(drained.len(), noted, "every note taken");
+        drained.sort_unstable();
+        drained.dedup();
+        assert_eq!(drained.len(), noted, "and each once");
+        for t in 0..THREADS {
+            let part = t * PART;
+            let stated = part..part + PART - UNSTATED;
+            assert_eq!(side[stated.clone()], title[stated], "thread {t}: every byte stated is there");
+            let unstated = &side[part + PART - UNSTATED..part + PART];
+            assert!(unstated.iter().all(|&b| b == 0), "thread {t}: no byte unstated is");
+        }
+    }
+
+    /// A ring that fills sends its statements in place, now, and loses
+    /// none: the noted ones come at the drain.
+    #[cfg(windows)]
+    #[test]
+    fn a_full_ring_copies_in_place_and_loses_nothing() {
+        let notes = notes::Notes::new(4);
+        let (mut title, side, _copy, feed, fill) = fed_test_copy(0x1000, &notes);
+        let start = title.as_ptr() as usize;
+        let mut ok = Vec::new();
+        for i in 0..10 {
+            title[i * 0x100] = 0x40 + i as u8;
+            let mut noted = false;
+            statement(true, || {
+                noted = card::noted(&notes, start + i * 0x100, 1, Event::Material);
+                noted
+            }, || card::in_place(&feed, start + i * 0x100, 1, Event::Material));
+            ok.push(noted);
+        }
+        assert_eq!(ok, [true, true, true, true, false, false, false, false, false, false]);
+        for i in 0..10 {
+            assert_eq!(side[i * 0x100] == title[i * 0x100], !ok[i], "{i}: in place now, or waiting for the drain");
+        }
+        card::drain_into(&notes, &feed, &fill, Drained::Worker);
+        assert_eq!(side, title, "nothing lost");
+    }
+
+    /// The sequence: a note older than the copy's first fill is carried by
+    /// it, so a fill after a note leaves the fill's bytes, even where title
+    /// memory changed since with no statement; a note after the fill is
+    /// drained.
+    #[cfg(windows)]
+    #[test]
+    fn a_fill_after_a_note_leaves_the_fills_bytes() {
+        let notes = notes::Notes::new(8);
+        let len = 0x2000;
+        let mut title: Vec<u8> = (0..len).map(|i| i as u8 | 1).collect();
+        let mut side = vec![0u8; len];
+        let start = title.as_ptr() as usize;
+        let copy = crate::shadow::fed_unbacked(start as u64, side.as_mut_ptr(), len as u64);
+        let feed = std::sync::Mutex::new(card::Feed::new());
+        // Stated before the copy is made.
+        assert!(card::noted(&notes, start + 0x100, 0x10, Event::Flip));
+        let fill = AtomicU64::new(notes.sequence());
+        feed.lock().unwrap().fill(copy.clone(), false);
+        copy.take_dirty();
+        let filled = title.clone();
+        // Written again with no statement: the fill's bytes stand.
+        title[0x100..0x110].fill(0xaa);
+        card::drain_into(&notes, &feed, &fill, Drained::Worker);
+        assert_eq!(side[0x100..0x110], filled[0x100..0x110], "the note before the fill is carried by it");
+        assert!(copy.take_dirty().is_empty());
+        // Stated after it: drained.
+        assert!(card::noted(&notes, start + 0x100, 0x10, Event::Flip));
+        card::drain_into(&notes, &feed, &fill, Drained::Worker);
+        assert_eq!(side[0x100..0x110], [0xaa; 0x10]);
+        assert_eq!(copy.take_dirty(), [(0x100, 0x110)]);
+        drop(title);
+    }
+
+    /// The negative control: a submission prepared without the drain finds
+    /// nothing to send and the CPU side stale, so its lists would read the
+    /// old bytes; the drain the submission makes first (`crate::host`
+    /// `card_before`, [`drain_before_submission`]) brings the statement in.
+    #[cfg(windows)]
+    #[test]
+    fn a_submission_prepared_without_the_drain_reads_stale_bytes() {
+        let notes = notes::Notes::new(8);
+        let (mut title, side, copy, feed, fill) = fed_test_copy(0x2000, &notes);
+        let start = title.as_ptr() as usize;
+        title[0x800..0x900].fill(0x5a);
+        assert!(card::noted(&notes, start + 0x800, 0x100, Event::RecordPool));
+        // Without the drain: nothing taken, the side stale.
+        assert!(copy.take_dirty().is_empty(), "nothing to send");
+        assert_ne!(side[0x800..0x900], title[0x800..0x900], "its lists would read stale bytes");
+        // With it.
+        card::drain_into(&notes, &feed, &fill, Drained::Submission);
+        assert_eq!(copy.take_dirty(), [(0x800, 0x900)]);
+        assert_eq!(side[0x800..0x900], title[0x800..0x900]);
+    }
+
+    /// A drain cuts each note as its statement would have been cut (the
+    /// card's own ranges refused, outside the copy left out, all counted),
+    /// and copies what overlaps or touches once.
+    #[cfg(windows)]
+    #[test]
+    fn a_drain_joins_what_overlaps_and_refuses_the_cards_own() {
+        let notes = notes::Notes::new(16);
+        let (title, _side, copy, feed, fill) = fed_test_copy(0x2000, &notes);
+        let start = title.as_ptr() as usize;
+        for (at, len) in [(0x100, 0x100), (0x180, 0x180), (0x300, 0x40), (0x1000, 0x10), (0x3000, 0x10)] {
+            assert!(card::noted(&notes, start + at, len, Event::WriteBack));
+        }
+        let mut taken = Vec::new();
+        notes.take(&mut taken);
+        let counts = Counts::new();
+        let own = [(start + 0x1004, start + 0x1008)];
+        feed.lock().unwrap().drain(&taken, fill.load(Relaxed), &own, &counts);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [(0x100, 0x340), (0x1000, 0x1004), (0x1008, 0x1010)]);
+        let c = counts.take();
+        assert_eq!(c[DRAINED], 5);
+        assert_eq!(c[DRAIN_COPIES], 3, "the first three joined; the card's own cut out of the fourth");
+        assert_eq!((c[REFUSED_RANGES], c[REFUSED_BYTES]), (1, 4));
+        assert_eq!(c[OUTSIDE], 1, "the last lies outside the copy");
+        assert_eq!(c[RANGES + Event::WriteBack as usize], 5);
     }
 
     /// The fed copy copies nothing at a refresh, asks nothing, and finds

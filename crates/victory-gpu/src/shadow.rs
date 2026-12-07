@@ -5090,7 +5090,7 @@ impl Shadow {
         // its only copy: no snapshot, compare, fetch or landing, and no wait.
         if self.fed {
             self.written.store(true, Ordering::Relaxed);
-            crate::heapfeed::writes_left(len.min(self.left(address)));
+            crate::heapfeed::writes_left(list, address, len.min(self.left(address)));
             return;
         }
         // Write-combined title memory, which the title's CPU does not read

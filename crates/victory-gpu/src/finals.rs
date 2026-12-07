@@ -388,6 +388,20 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     TAKEN.meeting(at, at.saturating_add(len.max(1))).iter().map(|f| f.start).collect()
 }
 
+/// Whether all of `[at, at + len)` lies in one buffer object's final range (while its class is on) or in one taken
+/// buffer: bytes a title event made final, which the copy sends of the build plan's part A2 (`crate::host`'s `upq`)
+/// may send straight into the card buffer. One relaxed load while no range was ever made.
+pub(crate) fn event_final(at: usize, len: usize) -> bool {
+    if !any() {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    let inside = |r: &Registry, class: Class| {
+        matches!(r.meeting(at, end).as_slice(), [f] if f.class == class && f.start <= at && end <= f.end)
+    };
+    (class_now(Class::Object) && inside(&SHARED, Class::Object)) || inside(&TAKEN, Class::Taken)
+}
+
 /// For tests of the classes: the generation of the final range (not a taken one) starting at `start`, if any.
 #[cfg(test)]
 pub(crate) fn shared_generation_at(start: usize) -> Option<u64> {
