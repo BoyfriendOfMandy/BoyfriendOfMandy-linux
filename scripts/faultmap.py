@@ -66,6 +66,8 @@ def faultmap(rs, areas, top=12):
     taken = collections.Counter()  # block -> times made read-only
     churn = collections.Counter()  # block -> frames in which it faulted 2+ times
     in_frame = collections.Counter()
+    frames_of = collections.defaultdict(set)  # block -> frames it faulted in
+    aliases = 0  # other views of a page made read-only again (a protect call each)
     by_area = collections.defaultdict(lambda: [0, 0, 0.0])  # faults, takings, ms
     for r in rs:
         what = r[5]
@@ -78,25 +80,30 @@ def faultmap(rs, areas, top=12):
             ms = ((r[2] & 0xFFFFFFFF) + r[3]) / 1e6 if what == FAULT else (r[3] if what == UNLOCKED else r[2]) / 1e6
             faults[block] += 1
             in_frame[block] += 1
+            frames_of[block].add(frame_at)
             a = by_area[area(areas, block * BLOCK)]
             a[0] += 1
             a[2] += ms
+        elif what == ALIAS:
+            aliases += 1
         elif what == TAKEN:
             for b in range(r[1], max(r[2], r[1] + 1)):
                 taken[b] += 1
                 by_area[area(areas, b * BLOCK)][1] += 1
     churn.update(b for b, n in in_frame.items() if n > 1)
 
-    say("frames %d; faults %.1f, blocks made read-only %.1f per frame" % (
-        n_frames, sum(faults.values()) / n_frames, sum(taken.values()) / n_frames))
+    say("frames %d; faults %.1f, blocks made read-only %.1f, other views made read-only again %.1f per frame" % (
+        n_frames, sum(faults.values()) / n_frames, sum(taken.values()) / n_frames, aliases / n_frames))
     say("by area (faults, made read-only, ms in fault handling, per frame):")
     for name, (f, t, ms) in sorted(by_area.items(), key=lambda kv: -kv[1][0] - kv[1][1]):
         say("  %-48s %8.1f %8.1f %8.2f" % (name, f / n_frames, t / n_frames, ms / n_frames))
 
-    # Ping-pong: blocks made read-only and faulting in most frames.
-    every = [b for b in faults if faults[b] >= n_frames * 3 // 4 and taken[b] >= n_frames * 3 // 4]
-    say("ping-pong blocks (taken and faulting in 3 of 4 frames or more): %d, %.1f faults a frame of %.1f" % (
-        len(every), sum(faults[b] for b in every) / n_frames, sum(faults.values()) / n_frames))
+    # Ping-pong: blocks faulting in most frames, so guarded again every frame
+    # (by a taking, or by the settling of opened blocks, which the book does
+    # not record as a taking).
+    every = [b for b in faults if len(frames_of[b]) >= n_frames * 3 // 4]
+    say("ping-pong blocks (faulting in 3 of 4 frames or more): %d (%.1f MB), %.1f faults a frame of %.1f" % (
+        len(every), len(every) * BLOCK / 1048576, sum(faults[b] for b in every) / n_frames, sum(faults.values()) / n_frames))
     multi = sum(churn.values())
     say("block-frames with 2+ faults in one frame: %d (%.1f per frame) -- re-taken within the frame" % (
         multi, multi / n_frames))

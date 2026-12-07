@@ -47,11 +47,28 @@ lock waits per thread. `faultmap.py` answers *where* they land.
    ```
 3. Check the script itself: `python3 -m unittest scripts/test_faultmap.py`
 
+## First real result (RTX 5060 Ti, i5-10400, GE-Proton11-15, outdoors after the prison)
+
+Three books of 40 frames each, at about 9, 11 and 13 minutes into the run:
+
+| book | faults/frame | ms in fault handling/frame | ping-pong blocks | their share of faults | other views re-protected/frame |
+|---|---|---|---|---|---|
+| 3 | 124.7 | 16.4 | 81 (5.1 MB) | 83 % | 112.7 |
+| 4 | 136.8 | 18.9 | 92 (5.8 MB) | 77 % | 125.9 |
+| 5 | 156.3 | 19.7 | 109 (6.8 MB) | 85 % | 141.1 |
+
+- Every fault was in the title's 16 GiB streaming placeholder (prot 0x4 at
+  0x300200000). Every re-protection was of its other view (+0x400000000).
+- About 100 blocks (5–7 MB) are written by the title nearly every frame and
+  cause about 80 % of the faults. Guarding them is paid for every frame and
+  finds nothing new.
+- Three places in the title code cause about 75 % of the faults
+  (`faultbook.py`'s "busiest places").
+
 ## Status / honesty notes
 
-- Tested on synthetic records only (the unit test). We have not yet captured a
-  real fault book on our machine with this exact tree, so treat the first real
-  output with care. If the record layout in `faultbook.rs` changes, this needs
+- The table above comes from one run (our tree, not this branch's exact build).
+  The unit test uses synthetic records. If the record layout in `faultbook.rs` changes, this needs
   updating together with `faultbook.py`; it imports `records()` from there.
 - Related findings on our side, all on the korvaxblack fork branches:
   - **Root view sizes (larp's idea): dropped.** Per-thread pairing never matched.

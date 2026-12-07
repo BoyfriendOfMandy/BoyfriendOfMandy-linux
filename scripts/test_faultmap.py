@@ -22,9 +22,9 @@ class FaultMap(unittest.TestCase):
                    rec(fm.FAULT, base + 1, 0, 1000), rec(fm.FRAME)]
         areas = [(0x300200000, 0x700200000, "streaming")]
         out = "\n".join(fm.faultmap(rs, areas))
-        self.assertIn("faults 3.0, blocks made read-only 3.0 per frame", out)
+        self.assertIn("faults 3.0, blocks made read-only 3.0, other views made read-only again 0.0 per frame", out)
         self.assertIn("streaming", out)
-        self.assertIn("ping-pong blocks (taken and faulting in 3 of 4 frames or more): 2, 3.0", out)
+        self.assertIn("ping-pong blocks (faulting in 3 of 4 frames or more): 2 (0.1 MB), 3.0", out)
         self.assertIn("2+ faults in one frame: 4 (1.0 per frame)", out)
         self.assertIn("+    128 KiB", out)
 
