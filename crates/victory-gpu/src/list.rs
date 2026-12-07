@@ -1029,6 +1029,40 @@ const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
 const COPY_SOURCE: u32 = 0x800;
 
+/// Build plan part A4 (`crate::copyback::buffers`): the title records its copy of a readback item's level, whose
+/// destination is a block of the layer's, in title list `list`: the copy of subresource `subresource` of texture
+/// `resource` into `block` at `footprint`, recorded there, the texture in the copy source state. False if the list or
+/// the texture's host copy is not there.
+#[cfg(windows)]
+pub(crate) fn copy_into_block(
+    list: This,
+    resource: This,
+    subresource: u32,
+    block: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = host_list(list) else { return false };
+    let Some(copy) = crate::resource::host_copy(resource) else { return false };
+    ensure_state(host, resource, COPY_SOURCE);
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(block) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+    };
+    // SAFETY: an open list; the block is kept by it until it is reset, the texture by its states.
+    unsafe { host.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    host.keep(block);
+    true
+}
+
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {

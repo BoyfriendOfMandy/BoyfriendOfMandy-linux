@@ -5083,7 +5083,7 @@ impl Shadow {
             // (Build plan part A4: a readback object's writes are noted for its copy-back at the title's read lock,
             // `crate::copyback`; one load without the part.)
             if self.taken {
-                crate::copyback::recorded(windows::core::Interface::as_raw(&list.list) as usize, address as usize, len as usize);
+                crate::copyback::recorded(self, windows::core::Interface::as_raw(&list.list) as usize, address as usize, len as usize);
             }
             // (A piece's, `crate::pieces`: the card's bytes are its own from now on.)
             if self.gpu_only && crate::pieces::holds(address) {

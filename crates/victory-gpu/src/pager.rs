@@ -16,16 +16,22 @@
 //! memory, `xmem_pager_alloc_resource_map` and
 //! `xmem_pager_free_resource_map`, and they call this module.
 //!
-//! **What stays the title's.** Unlike larp, which publishes the arena as
-//! both windows and replaces the title's mip streaming too, the title's own
-//! windows, pool and copy queue are kept (its `xmem_pager_init` runs as it
-//! was): its mip streaming maps pool pages into its windows through its own
-//! queue (pager ops issued by `tex_mip_commit_levels_q` and the drops), and
-//! those functions are not replaced here. So mip levels stay in the title's
-//! windows as before, and only the resource maps' chunks (meshes, buffers,
-//! loaded textures, the tiny slab's blocks) move to the arena, an address
-//! range of its own that no conversion between window A and window B
-//! touches.
+//! **What stays the title's.** In the group's own mode (`VICTORY_PAGER`
+//! without `VICTORY_TEXTURES`), unlike larp, the title's own windows, pool
+//! and copy queue are kept (its `xmem_pager_init` runs as it was): its mip
+//! streaming maps pool pages into its windows through its own queue (pager
+//! ops issued by `tex_mip_commit_levels_q` and the drops). So mip levels
+//! stay in the title's windows as before, and only the resource maps'
+//! chunks (meshes, buffers, loaded textures, the tiny slab's blocks) move
+//! to the arena, an address range of its own that no conversion between
+//! window A and window B touches.
+//!
+//! **The full mode** (build plan part A3, `VICTORY_TEXTURES`, as larp): the
+//! title's mip streaming is replaced (`crate::mips`, victory-hle
+//! `mips_front`) and its levels are the layer's handles, so the pager has no
+//! pages to map: its init is replaced, the arena is published as both
+//! windows ([`open_full`]: a move from window A to window B is the identity
+//! on it), and the title's pool, its view and its copy queue are not made.
 //!
 //! **The arena.** A reservation of the windows' size in the title's address
 //! range (XMem flags 0x21: from 4 GiB to 2^40), made by the front end at the
@@ -45,18 +51,17 @@
 //! **Textures.** Larp keeps no texture in its arena: mip levels under
 //! handles of its own and loaded textures' bytes on the card at their
 //! place (its `mips.rs` and `texevents.rs`, with the title's mip functions
-//! replaced, some 10,000 lines). Here the title's mip streaming is the
-//! title's, in its windows, as before; a texture placed in the arena (a
-//! loaded texture's chunk) is the layer's texture at an address, as in any
-//! title memory: made from the bytes there and brought up to date where the
-//! storage reads and the write watch say they changed (`crate::resource`
-//! `texture_at`, `crate::descriptor::host`). Its release events are its
-//! memory's: at a decommit the layer forgets what it noted of the pages and
-//! copies no texture back into them (the host's `decommit` below), and a
-//! slot that shows a texture whose memory is gone finds it not mapped at
-//! its next use (`crate::texture::mapped_bytes`), as a streamed-out texture
-//! in the windows. What larp's texture events and handles add (no texture
-//! read from title memory, no upload twice) is an optimisation, left out.
+//! replaced). Here, in the full mode, the mip levels are under handles too
+//! (`crate::mips`); in either mode a texture placed in the arena (a loaded
+//! texture's chunk) is the layer's texture at an address, as in any title
+//! memory: made from the bytes there and brought up to date at the title's
+//! events (`crate::texevents`) or where the write watch says it changed
+//! (`crate::resource` `texture_at`, `crate::descriptor::host`). Its release
+//! events are its memory's: at a decommit the layer forgets what it noted of
+//! the pages and copies no texture back into them (the host's `decommit`
+//! below), and a slot that shows a texture whose memory is gone finds it not
+//! mapped at its next use (`crate::texture::mapped_bytes`), as a
+//! streamed-out texture in the windows.
 //!
 //! **The shapes**, as the title's pager hands them out:
 //! - a chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a
@@ -78,7 +83,8 @@
 //! `g_mem_stream_pool_budget` is refused and sets `g_mem_stream_starved`; a
 //! new small page is refused when the counter stands at the budget. The
 //! peak is kept. The mip streaming's counts go into the same counter, by
-//! the title's own code.
+//! the title's own code, and in the full mode by the layer's feed of the
+//! small ranges the title's buckets held ([`feed`]).
 //!
 //! **Reads in flight.** The title's pager counts a block's users: a storage
 //! read into a block holds it from its enqueue to its batch's poll. Here a
@@ -166,6 +172,26 @@ pub fn open(base: usize, len: usize) {
          the title's windows and pool stay for its mip streaming"
     );
 }
+
+/// The full mode's arena `[base, base + len)` was reserved (at the pager's replaced init, build plan part A3): as
+/// [`open`], and it is both of the pager's windows; the title's pool, its view and its copy queue are not made, and the
+/// mip levels are the layer's handles (`crate::mips`).
+#[cfg(windows)]
+pub fn open_full(base: usize, len: usize) {
+    FULL.store(true, Relaxed);
+    open(base, len);
+    tracing::info!(
+        "streamed memory (VICTORY_TEXTURES): the pager in its full mode: the arena is both windows, the title's pool \
+         is not made, the mip levels are the layer's handles"
+    );
+}
+
+/// Whether the arena is both of the pager's windows ([`open_full`]).
+pub fn full() -> bool {
+    FULL.load(Relaxed)
+}
+
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The arena of `len` bytes could not be reserved: every map's hand-out is
 /// refused from now on, which the title takes as a pool that is full (said).
@@ -932,18 +958,27 @@ fn trim(st: &mut State, t: &dyn Counters, at: usize, size: u64, kept: u16) {
 
 /// The layer streams in `bytes` of mip levels in the title's place: added to the title's stream-pool counter, as the
 /// title's mip code added them when it was the title's (`g_mem_stream_pool_used`, under the title's lock; the peak
-/// kept). Once the title's mip streaming is replaced (the pager's full mode, with larp's mip replacement: not ported),
-/// the title's code no longer counts the levels, and its release (`xmem_stream_pool_release`) still takes each off.
-#[cfg_attr(not(test), allow(dead_code))]
+/// kept). With the title's mip streaming replaced (the pager's full mode, `crate::mips`), the title's code no longer
+/// counts the small ranges its allocator's buckets held, and its release (`xmem_stream_pool_release`) still takes
+/// each off: the layer counts them ([`feed`]).
 pub(crate) fn fed_in(t: &dyn Counters, bytes: u64) {
     t.set_used(t.used().wrapping_add(bytes));
     t.peak();
 }
 
 /// The layer lets `bytes` of mip levels go in the title's place: taken off the title's counter ([`fed_in`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fed_out(t: &dyn Counters, bytes: u64) {
     t.set_used(t.used().wrapping_sub(bytes));
+}
+
+/// The layer's feed of the title's stream-pool counter, from the replaced mip streaming (`crate::mips::Small`): in
+/// (`bytes` above 0, [`fed_in`]) or out ([`fed_out`]), under the title's lock. Nothing before the group is installed.
+pub(crate) fn feed(bytes: i64) {
+    if TITLE.get().is_none() || bytes == 0 {
+        return;
+    }
+    let t = Locked::take();
+    if bytes > 0 { fed_in(&t, bytes.unsigned_abs()) } else { fed_out(&t, bytes.unsigned_abs()) }
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1060,6 +1095,7 @@ pub(crate) fn presented() {
     // while there is anything to say.)
     crate::copyback::presented();
     crate::texevents::presented();
+    crate::mips::presented();
     crate::slotfree::presented();
     #[cfg(windows)]
     crate::cardmem::presented();

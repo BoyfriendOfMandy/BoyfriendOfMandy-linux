@@ -58,6 +58,9 @@ pub mod write_sites;
 #[cfg(windows)]
 mod windows;
 
+/// The title's static TLS block on the calling thread (victory-hle's replacements of title functions read it).
+#[cfg(windows)]
+pub use tls::title_block;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

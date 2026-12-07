@@ -9,10 +9,10 @@
 //!   that group's handlers (victory-gpu `wcheap`). So with the part on, that group is placed for it when no part of
 //!   its own wants it ([`needs_finals`]).
 //! - **Textures the card writes and the processor reads** (the ocean's region maps, the water sets' targets and query
-//!   items, the readback items over such textures): the functions below, which larp replaces whole so that the
-//!   title's readers read a readback buffer of the layer's where they took the texture's memory. Not ported yet (the
-//!   tracked path's copy of those textures back into title memory, victory-gpu `texback`, serves them meanwhile): the
-//!   table is here for the test that no two groups write the same bytes, and the group is not placed.
+//!   items, the readback items over such textures): the functions below, replaced whole so that the title's readers
+//!   read a readback buffer of the layer's where they took the texture's memory, the query step's one call aimed at
+//!   the layer, and the water's three samplers detoured as the read points where a buffer is brought up to date
+//!   (victory-hle `copyback_front`). Placed whole or not at all ([`texture_half`]), with the part on.
 
 use crate::detour::Site;
 
@@ -150,6 +150,47 @@ pub const GLOBALS: Globals = Globals {
     tls_thread_id_set: 0x1440,
 };
 
+/// The water's set B as its sampler reads it (larp's `WaterSetB`): the slot global (the slot written last; the sampler
+/// reads `(slot + 1) % 3`), per kind the first record's global, the stride between slots and the records a slot has,
+/// a record's bytes, the offsets of the processor pointers in a record and of its written flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetB {
+    pub slot: usize,
+    pub kinds: [(usize, usize, usize); 3],
+    pub record: usize,
+    pub pointers: [usize; 2],
+    pub written: usize,
+}
+
+pub const SET_B: SetB = SetB {
+    slot: 0x7B9_9A38,
+    kinds: [(0x7B9_96B0, 0x40, 1), (0x7B9_9770, 0x78, 2), (0x7B9_98D8, 0x40, 1)],
+    record: 0x38,
+    pointers: [0x10, 0x28],
+    written: 0x30,
+};
+
+/// The offsets of the set A targets' processor pointers in a query entry (larp's `set_a_pointers`).
+pub const SET_A_POINTERS: [usize; 6] = [0x20, 0x38, 0x60, 0x78, 0xA0, 0xB8];
+
+/// The texture half's group as the front end places it, by name: the seven functions replaced, the query step's call
+/// aimed elsewhere, the three samplers detoured.
+pub fn texture_half() -> [(&'static str, &'static Site); 11] {
+    [
+        ("tex_water_query_item_create", &QUERY_ITEM_CREATE),
+        ("tex_rtgt_cpu_view_init_q", &VIEW_INIT),
+        ("tex_water_query_cpu_views_setup_q", &VIEWS_SETUP),
+        ("tex_water_uav_target_create_cpu_view_q", &TARGET_CREATE),
+        ("tex_water_targets_a_clear_cpu_q", &TARGETS_A_CLEAR),
+        ("gctx_copy_from_texture_memory_q", &COPY_FROM_TEXTURE),
+        ("tex_readback_item_free_copy_dest_q", &FREE_COPY_DEST),
+        ("the query step's call of tex_cpu_address_of_q", &QUERY_READ),
+        ("tex_water_region_map_sample_q", &REGION_SAMPLE),
+        ("tex_water_set_b_sample_cpu", &SET_B_SAMPLE),
+        ("tex_water_query_sample_set_a_q", &SET_A_SAMPLE),
+    ]
+}
+
 /// The group's sites, by name, for the test that no two groups placed together write the same bytes
 /// (`finals::tests::no_two_groups_placed_together_write_the_same_bytes`).
 pub fn sites() -> &'static [(&'static str, Site)] {
@@ -214,6 +255,28 @@ mod tests {
         assert!(!needs_finals(true, true), "placed already, for its own parts");
         assert!(!needs_finals(false, false));
         assert!(!needs_finals(false, true));
+    }
+
+    /// The group the front end places is every site of the table, once; the samplers can be detoured and the query
+    /// step's site is a call (five bytes).
+    #[test]
+    fn the_texture_half_is_the_table_and_its_detours_and_call_are_well_formed() {
+        use crate::detour::{call_well_formed, well_formed};
+        let half: Vec<(&str, Site)> = texture_half().iter().map(|(n, s)| (*n, **s)).collect();
+        assert_eq!(half.len(), sites().len());
+        for (name, site) in sites() {
+            assert!(half.contains(&(*name, *site)), "{name}");
+        }
+        for site in [&REGION_SAMPLE, &SET_B_SAMPLE, &SET_A_SAMPLE] {
+            assert_eq!(well_formed(site), Ok(()), "{site:?}");
+        }
+        assert_eq!(call_well_formed(&QUERY_READ), Ok(()));
+        let b = SET_B;
+        for (_, stride, records) in b.kinds {
+            assert!(records * b.record <= stride, "a slot's records lie in its stride");
+        }
+        assert!(b.pointers.iter().all(|&p| p + 8 <= b.record) && b.written + 4 <= b.record);
+        assert!(SET_A_POINTERS.windows(2).all(|w| w[0] + 8 <= w[1]));
     }
 
     /// Every site can be replaced as written, holds a hash only (no title byte), and lies apart from the others.

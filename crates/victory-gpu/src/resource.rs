@@ -98,6 +98,18 @@ pub(crate) struct ResourceDesc {
     flags: u32,
 }
 
+impl ResourceDesc {
+    /// Its flags (render target 1, depth 2, unordered access 4, ...).
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// Its samples.
+    pub(crate) fn samples(&self) -> u32 {
+        self.sample_count
+    }
+}
+
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
@@ -195,6 +207,12 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         swizzle,
     })
     .ok()
+}
+
+/// The resource description whose words (as views and placed textures carry it) are `words`.
+pub(crate) fn desc_of_words(words: &[u32; 14]) -> ResourceDesc {
+    // SAFETY: 56 bytes in the description's layout.
+    unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() }
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -1858,6 +1876,19 @@ fn lazy() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
 }
 
+/// Whether the host copy of a texture described by `desc` (with a clear
+/// value or not) is cut from a block of the pool's (`crate::pool`) rather
+/// than made in memory of its own: one the title fills (or a mip handle's,
+/// `crate::texheap`), single-sampled, with no clear value, in a layout that
+/// is no XOR mode.
+#[cfg(windows)]
+pub(crate) fn cut_from_block(desc: &ResourceDesc, clear: bool) -> bool {
+    fills(desc)
+        && desc.sample_count <= 1
+        && !clear
+        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+}
+
 /// Whether a texture described by `desc` takes its contents from title
 /// memory: one the host neither renders to nor writes (no target, depth or
 /// unordered access flag). Its host copy can be made again from that
@@ -2102,7 +2133,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         const TEXTURE_2D: u32 = 3;
         let mut tiled = None;
         let mut texture = None;
+        // (Build plan part A3: a texture at a mip handle is the full description's, every level in memory of its own,
+        // filled by `crate::mips`, never from title memory.)
+        let at_handle = r.at_handle();
         let shape_fits = fills(&r.desc)
+            && !at_handle
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
@@ -2195,7 +2230,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
+        host.filled = fills(&r.desc) && !at_handle;
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -4194,11 +4229,8 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
-        && d.sample_count <= 1
-        && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    // in no texel). (A mip handle's texture too: `crate::texheap`.)
+    if cut_from_block(desc, clear_value.is_some())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture(
@@ -4393,7 +4425,9 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+    // (Build plan part A3: a texture the layer made at a mip handle has no memory of the title's: its host copy is
+    // `crate::mips`'s, never read from title memory.)
+    (r.desc.dimension != BUFFER && !r.at_handle()).then(|| (r.data().cast_const(), r.desc))
 }
 
 /// `f` of texture `this`'s console layout (its first plane), as
@@ -4485,6 +4519,11 @@ impl Resource {
     #[cfg(windows)]
     fn layout(&self) -> Option<&texture::Texture> {
         self.host.layout.get_or_init(|| texture_layout(&self.desc)).as_ref()
+    }
+
+    /// Whether it is the layer's texture at a mip handle (build plan part A3, `crate::mips`): no title memory.
+    fn at_handle(&self) -> bool {
+        matches!(self.backing, Backing::Address(at) if crate::mips::is_handle(at as u64))
     }
 
     fn data(&self) -> *mut u8 {
@@ -4616,6 +4655,8 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
+            // (Build plan part A4: its readback buffer goes, `crate::copyback::buffers`; one load without one.)
+            crate::copyback::buffers::forget(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4945,7 +4986,8 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let r = resource(this);
-    if r.desc.dimension == BUFFER {
+    // (No title memory at a mip handle, build plan part A3.)
+    if r.desc.dimension == BUFFER || r.at_handle() {
         return None;
     }
     let t = texture_layout(&r.desc)?;
@@ -5015,6 +5057,11 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // (Build plan part A3: at a mip handle, the handle's one texture, of its description, made at its first ask;
+    // `crate::mips`. None for a handle not known or released. One test of a bit without the part.)
+    if crate::mips::is_handle(address) {
+        return texture_at_handle(address, desc);
+    }
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -5102,6 +5149,44 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(out)
 }
 
+/// The layer's texture at mip handle `handle` (build plan part A3, `crate::mips`): the console object made at the
+/// handle with the handle's description (a view of another is said there and shown as the handle's), made at the first
+/// ask and kept in the handles' registry (`crate::texevents::Hosted`) until the handle's release. Not in
+/// [`PLACED_TEXTURES`]: a handle names one texture for its life, and its object goes after it
+/// ([`release_object`]).
+#[cfg(windows)]
+fn texture_at_handle(handle: u64, desc: &[u32; 14]) -> Option<This> {
+    let key = crate::mips::key_at(handle, desc)?;
+    let hosted = crate::texevents::handle_hosted(handle)?;
+    if hosted.object() != 0 {
+        return Some(hosted.object() as This);
+    }
+    let d = desc_of_words(&key);
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let mut out = std::ptr::null();
+    if create_at_address(std::ptr::null(), handle, &d, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out) != S_OK {
+        return None;
+    }
+    resource(out).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let kept = hosted.object_or(out as usize);
+    if kept != out as usize {
+        // Made on two threads at once: the first kept stands.
+        release_object(out);
+    }
+    Some(kept as This)
+}
+
+/// Lets go of the layer's reference to a resource object it made itself (a texture at a released mip handle, once no
+/// frame or submission in flight can name it: `crate::mips`).
+#[cfg(windows)]
+pub(crate) fn release_object(this: This) {
+    if !this.is_null() {
+        resource_release(this);
+    }
+}
+
 pub(crate) extern "system" fn create_placed(
     _: This,
     heap: This,
@@ -5163,8 +5248,21 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(not(windows))]
+    let _ = read;
     if !out.is_null() {
+        // (Build plan part A4: a texture the card writes that the title read-locks is read in its readback buffer,
+        // brought up to date first, `crate::copyback::buffers`; one load without the part.)
+        #[cfg(windows)]
+        if resource(this).desc.dimension != BUFFER
+            && crate::copyback::on()
+            && let Some(buffer) = crate::copyback::buffers::mapped(this, read, out)
+        {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(buffer) };
+            return S_OK;
+        }
         let data = resource(this).data();
         // (`VICTORY_PAGER`: a buffer at a piece's address is mapped at its system copy, `crate::pieces`. One load
         // without it.)
@@ -5519,6 +5617,43 @@ mod tests {
 
     /// Only a resource made at an address the title mapped can lose its
     /// memory while it lives (`crate::texture::staged` asks only of those).
+    /// Build plan part A4, the texture half: a read Map of a texture is its memory with the copy-back off (the old
+    /// function), and with it on for any lock but a read lock of a texture the card writes (a write lock; a read lock of
+    /// a texture the title fills): the texture's memory, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_map_is_the_textures_memory_unless_the_copy_back_answers_it() {
+        let null = std::ptr::null();
+        let title = vec![0u8; KIB_64 as usize];
+        let mut at = null;
+        assert_eq!(
+            create_at_address(null, title.as_ptr() as u64, &texture(64, 64, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut at),
+            S_OK
+        );
+        // The title's lock: +0x30 its texture, whose +0x20 is the resource; +0x3C the mode.
+        let mut texture_object = [0u8; 0x40];
+        texture_object[0x20..0x28].copy_from_slice(&(at as usize).to_le_bytes());
+        let lock = |mode: u8| {
+            let mut lock = [0u8; 64];
+            lock[0x30..0x38].copy_from_slice(&(texture_object.as_ptr() as usize).to_le_bytes());
+            lock[0x3C] = mode;
+            lock
+        };
+        let mapped = |l: &mut [u8; 64]| {
+            let out = l.as_mut_ptr().cast::<*mut u8>();
+            assert_eq!(map(at, 0, std::ptr::null(), out), S_OK);
+            // SAFETY: `map` wrote the answer into the lock's first eight bytes.
+            unsafe { out.read() }
+        };
+        for (on, mode) in [(false, 1u8), (true, 2), (true, 1)] {
+            crate::copyback::on_in_test(Some(on));
+            let mut l = lock(mode);
+            assert_eq!(mapped(&mut l), title.as_ptr().cast_mut(), "copy-back {on}, mode {mode}: the texture's memory");
+        }
+        crate::copyback::on_in_test(None);
+        slot::<Release>(at, 0x10)(at);
+    }
+
     #[test]
     fn only_resources_at_a_title_address_may_lose_their_memory() {
         let null = std::ptr::null();

@@ -34,13 +34,18 @@
 //! and where it differs the whole object goes up to the card at its next use, as a taken buffer's write lock's close
 //! sends it (`crate::finals::taken_written`).
 //!
-//! Left out of larp's: the texture half (readback buffers the title's water reads directly, the readback items over
-//! textures the card writes, and the read Maps answered with a buffer: `copyback/buffers.rs` and the front end's
-//! water functions), and the diagnostics check of the read points.
+//! **The address map.** An object's card copy is found by address as every buffer's is (`crate::shadow::peek`), and is
+//! held in the address map (`crate::shadow::hold`, part B2) from its first write on the card to its release, on the
+//! class's tier ([`recorded`]).
 //!
-//! TODO (part B2): an object's card copy is found by address as every buffer's is (`crate::shadow::peek`); once the
-//! address map holds copies (`crate::shadow::hold`, build plan PR #155), hold it there from its creation to its
-//! release, as the pieces and the fed heap are.
+//! **The texture half** ([`buffers`]): the textures the card writes and the title's processor reads (the ocean's
+//! region maps, the water sets' targets and query items, the textures read through a read Map, the readback items
+//! over such textures) have a readback buffer each that the title's readers read directly, brought up to date at the
+//! title's reads on the copy queue in the same way; the front end replaces the water functions at their boundary
+//! (victory-hle `copyback_front`). Left out of larp's: its diagnostics check of the read points (here the read points
+//! copy).
+
+pub mod buffers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -281,26 +286,56 @@ pub(crate) fn released(start: usize) {
     }
 }
 
-/// A host list (`list`: its command list's identity) declares a write into `[at, at + len)` of a buffer whose copy
-/// is the card's only (`crate::shadow::Shadow::gpu_writes`): noted for the submission that sends it.
-pub(crate) fn recorded(list: usize, at: usize, len: usize) {
+/// A host list (`list`: its command list's identity) declares a write into `[at, at + len)` of `copy`, a buffer's copy
+/// that is the card's only (`crate::shadow::Shadow::gpu_writes`): noted for the submission that sends it, and the copy
+/// of a readback object held in the address map from now to its release (`crate::shadow::hold`; once per copy).
+#[cfg(windows)]
+pub(crate) fn recorded(copy: &std::sync::Arc<crate::shadow::Shadow>, list: usize, at: usize, len: usize) {
     if !ANY.load(Relaxed) {
         return;
     }
-    if let Some(b) = book().as_mut() {
+    let object = book().as_mut().is_some_and(|b| {
         b.recorded(list, at, len);
+        b.holding(at, len.max(1)).is_some()
+    });
+    if object {
+        crate::shadow::hold(copy, crate::tiers::Class::Readbacks, false);
     }
 }
 
-/// Submission `number` begins with these host lists (their command lists' identities): the objects they write are
-/// written by it (`crate::host`, under the submission lock).
+/// Submission `number` begins with these host lists (their command lists' identities): the objects and the textures
+/// with a buffer they write are written by it (`crate::host`, under the submission lock).
 pub(crate) fn submitting(number: u64, lists: impl IntoIterator<Item = usize>) {
-    if !ANY.load(Relaxed) {
+    let (objects, textures) = (ANY.load(Relaxed), buffers::any());
+    if !objects && !textures {
         return;
     }
-    if let Some(b) = book().as_mut() {
-        b.submitting(number, lists);
+    let lists: Vec<usize> = lists.into_iter().collect();
+    if objects && let Some(b) = book().as_mut() {
+        b.submitting(number, lists.iter().copied());
     }
+    buffers::submitting(number, &lists);
+}
+
+/// The mode of the title's lock a Map of texture `resource` serves, if `out` is that lock. `tex_lock` maps a texture
+/// with Map (subresource 0, the subresource's range, out = the lock itself), so `out` is the title's lock whose +0x30 is
+/// the title's texture, whose +0x20 is this resource, and whose +0x3C is the mode the caller set (1 read, 2 write, 3
+/// read-write, 4 discard, 5 no-overwrite; larp's reading of this build). Anything else has no mode here.
+#[cfg(windows)]
+pub(crate) fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
+    let mut lock = [0u8; 64];
+    if out.is_null() || !crate::host::read_into(out.cast_const().cast(), &mut lock) {
+        return None;
+    }
+    let object = usize::from_le_bytes(lock[0x30..0x38].try_into().ok()?);
+    if object == 0 {
+        return None;
+    }
+    let mut d3d = [0u8; 8];
+    if !crate::host::read_into(object.wrapping_add(0x20) as *const u8, &mut d3d) || usize::from_le_bytes(d3d) != resource as usize {
+        return None;
+    }
+    Some(lock[0x3C])
 }
 
 /// The title's read lock on the buffer `[memory, memory + len)` succeeded, and the title is about to read: if it is a
@@ -382,6 +417,8 @@ fn card_bytes(start: usize, len: usize) -> Option<Vec<u8>> {
         // Title memory is the copy: the card wrote it there.
         return None;
     }
+    // (Held in the address map, if a write on the card did not hold it already: `recorded`.)
+    crate::shadow::hold(&shadow, crate::tiers::Class::Readbacks, false);
     static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
     let mut recorder = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if recorder.is_none() {
@@ -508,6 +545,7 @@ fn readback_buffer(
 /// and their waits.
 pub(crate) fn presented() {
     static PRESENTS: AtomicU64 = AtomicU64::new(0);
+    buffers::presented();
     if !ANY.load(Relaxed) || !(PRESENTS.fetch_add(1, Relaxed) + 1).is_multiple_of(300) {
         return;
     }
