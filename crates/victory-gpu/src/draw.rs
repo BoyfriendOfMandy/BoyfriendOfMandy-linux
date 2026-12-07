@@ -4118,9 +4118,14 @@ impl State {
                 }
                 continue;
             }
-            if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
-                // A texture the host renders to, writes or copied into: its
-                // contents are the host's own; the slot only has to show it.
+            if !crate::texture::title_written(texture)
+                || crate::texture::host_wrote(resource as usize)
+                || crate::resource::at_mip_handle(resource)
+            {
+                // A texture the host renders to, writes or copied into, or
+                // the layer's at a mip handle (`crate::mips` fills it; there
+                // is no title memory to upload from): its contents are the
+                // host's own; the slot only has to show it.
                 if shown {
                     n[2] += 1;
                 } else {
