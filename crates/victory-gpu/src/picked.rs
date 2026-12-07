@@ -112,6 +112,12 @@ pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> 
     }
 }
 
+/// Whether the answer of [`picks`] is known to be no: the shader stores
+/// through no view it picks (not asked yet or asked: not known).
+pub(crate) fn never(known: &AtomicU8) -> bool {
+    known.load(Relaxed) == NO
+}
+
 fn ask(shader: Arc<crate::pipeline::Shader>) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Mutex<Sender<Arc<crate::pipeline::Shader>>>> = OnceLock::new();

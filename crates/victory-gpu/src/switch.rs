@@ -212,18 +212,22 @@ mod tests {
         assert!(!each(None, Arch::Old));
         assert!(each(None, Arch::New));
         assert!(!each(Some("0"), Arch::New));
-        // `VICTORY_INDIRECT_MERGE` (1 joins; 2 not built yet, read as 1; junk off).
-        let merge = |v, arch| level_number(level("VICTORY_INDIRECT_MERGE", v, arch).as_deref(), 1, 0);
+        // `VICTORY_INDIRECT_MERGE` (1 joins by today's rule, 2 beyond it, build plan D1; above 2 read as 2; junk
+        // off).
+        let merge = |v, arch| level_number(level("VICTORY_INDIRECT_MERGE", v, arch).as_deref(), 2, 0);
         assert_eq!(merge(None, Arch::Old), (0, false));
         assert_eq!(merge(Some("1"), Arch::Old), (1, false));
-        assert_eq!(merge(None, Arch::New), (1, true), "2 asked for, 1 given until it is built");
+        assert_eq!(merge(None, Arch::New), (2, false), "2 under new, now built");
+        assert_eq!(merge(Some("1"), Arch::New), (1, false), "its own value wins");
+        assert_eq!(merge(Some("3"), Arch::Old), (2, true), "a level not built yet: the one below");
         assert_eq!(merge(Some("0"), Arch::New), (0, false));
         assert_eq!(merge(Some("yes"), Arch::Old), (0, false), "off, as before");
-        // `VICTORY_CLAMP_ONCE` (any value but 0 on, as before; 2 not built yet).
-        let clamp = |v, arch| level_number(level("VICTORY_CLAMP_ONCE", v, arch).as_deref(), 1, 1);
+        // `VICTORY_CLAMP_ONCE` (any value but 0 on, as before; 2 the clamp after the writing pass, build plan D2).
+        let clamp = |v, arch| level_number(level("VICTORY_CLAMP_ONCE", v, arch).as_deref(), 2, 1);
         assert_eq!(clamp(None, Arch::Old), (0, false));
         assert_eq!(clamp(Some("yes"), Arch::Old), (1, false), "on, as before");
-        assert_eq!(clamp(None, Arch::New), (1, true));
+        assert_eq!(clamp(Some("1"), Arch::Old), (1, false), "level 1, as before");
+        assert_eq!(clamp(None, Arch::New), (2, false), "2 under new, now built");
         assert_eq!(clamp(Some("0"), Arch::New), (0, false));
         // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on`, under new, plans too until the queue is built).
         assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::Old), None);

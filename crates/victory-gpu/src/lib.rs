@@ -226,6 +226,9 @@ mod copyback;
 mod tablefill;
 /// The cached tables' end at the title's list begin and kick (part B1; larp port).
 mod fillclose;
+/// Waits left out between dispatches whose ranges do not meet (part D3, `VICTORY_BARRIER_ELIDE`).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod elide;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

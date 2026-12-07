@@ -2107,6 +2107,11 @@ pub(crate) struct HostList {
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
     /// Whether an execution is held back.
     holding: std::sync::atomic::AtomicBool,
+    /// Whether the title's wait for every shader write is held back
+    /// (`crate::elide`), and the work recorded but the title's dispatches and
+    /// barriers ([`HostList::other_work`]).
+    wait_held: std::sync::atomic::AtomicBool,
+    other_work: std::sync::atomic::AtomicU64,
     /// Whether this recording has any `Step::Placed` copy (`place::HostList::place_constant`).
     has_placed: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
@@ -7689,6 +7694,8 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
+                wait_held: std::sync::atomic::AtomicBool::new(false),
+                other_work: std::sync::atomic::AtomicU64::new(0),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -10518,6 +10525,7 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
+        self.wait_held.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -10639,11 +10647,59 @@ impl HostList {
     }
 
     /// Records the indirect execution held back, if one is: before
-    /// anything else is recorded into the list.
+    /// anything else is recorded into the list. (And the title's wait held
+    /// back, if one is: this is other work, `crate::elide`.)
     pub(crate) fn flush_indirect(&self) {
         if self.holding.load(Ordering::Relaxed) {
             self.record_held(&mut self.indirect_run());
         }
+        self.other_work();
+    }
+
+    /// As [`HostList::title_call`], for the title's barriers and dispatches
+    /// (`crate::elide`): the indirect execution held back is recorded first,
+    /// but a wait held back stays held, and they are not other work.
+    pub(crate) fn title_call_quiet(&self) {
+        self.title_calls.fetch_add(1, Ordering::Relaxed);
+        if self.holding.load(Ordering::Relaxed) {
+            self.record_held(&mut self.indirect_run());
+        }
+        self.leave_mesh();
+    }
+
+    /// Something but the title's dispatches and barriers is to be recorded
+    /// (`crate::elide`): the wait held back, if one is, first.
+    pub(crate) fn other_work(&self) {
+        self.other_work.fetch_add(1, Ordering::Relaxed);
+        self.flush_wait();
+    }
+
+    /// The work recorded but the title's dispatches and barriers, a count.
+    pub(crate) fn others(&self) -> u64 {
+        self.other_work.load(Ordering::Relaxed)
+    }
+
+    /// The title's wait for every shader write is held back (`crate::elide`).
+    pub(crate) fn hold_wait(&self) {
+        self.wait_held.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a wait is held back.
+    pub(crate) fn wait_held(&self) -> bool {
+        self.wait_held.load(Ordering::Relaxed)
+    }
+
+    /// Records the wait held back, if one is.
+    pub(crate) fn flush_wait(&self) {
+        if self.wait_held.swap(false, Ordering::Relaxed) {
+            // SAFETY: an open list; the barrier names no resource.
+            unsafe { self.list.ResourceBarrier(&[uav_wait()]) };
+        }
+    }
+
+    /// Leaves the wait held back out (`crate::elide`).
+    pub(crate) fn leave_wait(&self) {
+        self.wait_held.store(false, Ordering::Relaxed);
     }
 
     /// As [`HostList::flush_indirect`], with the list's run in hand.
@@ -11663,11 +11719,12 @@ impl HostList {
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+        // (A batch's slots; where level 2 of joining may come on, and room for carried records after them.)
+        let room = crate::indirect::batch::room(crate::indirect::merge::wide());
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+            let size = u64::from(BATCHES * room);
             let made = host()?.uav_buffer(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
@@ -11676,7 +11733,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].clone(), i * room, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -15616,6 +15673,20 @@ impl Host {
             counter.readback.Unmap(0, None);
             Some(out)
         }
+    }
+}
+
+/// A wait for every shader write before it, of every later shader read and
+/// write (an unordered access barrier that names no resource).
+pub(crate) fn uav_wait() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
     }
 }
 
