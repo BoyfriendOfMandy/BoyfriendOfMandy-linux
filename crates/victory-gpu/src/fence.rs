@@ -418,6 +418,13 @@ pub(crate) fn value_at(at: usize, bytes: usize) -> Option<usize> {
 /// Where the fence's value lives: what slot 0x60 hands the title.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn value_address(this: This) -> usize {
+    value_place(this)
+}
+
+/// [`value_address`] in every build: what a signal of the fence sets, as a
+/// bottom-of-pipe write into it does (build plan C2 keeps both in order by
+/// it, `crate::host`'s short path).
+pub(crate) fn value_place(this: This) -> usize {
     (&raw const fence(this).value) as usize
 }
 

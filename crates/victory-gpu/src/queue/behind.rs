@@ -818,8 +818,9 @@ enum Job {
     /// begin in the order, the signals given behind them, and what the parts'
     /// lists write, as far as it was looked at ([`crate::host::joinable`]).
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, crate::host::JoinedWrites),
-    /// A signal of the queue's.
-    Signal(usize, u64),
+    /// A signal of the queue's: the fence (its address), the value, the queue
+    /// (its address).
+    Signal(usize, u64, usize),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -996,7 +997,7 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(fence, value, _) => signals.push((fence, value)),
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals, known);
@@ -1037,7 +1038,7 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::host::two_queues::for_title(queue, super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 });
@@ -1049,20 +1050,20 @@ impl Work for Job {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::host::two_queues::for_title(queue, super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
                 });
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
+                    if !crate::host::late_signal(fence, value, queue) {
                         crate::fence::set(fence as This, value);
                     }
                 }
             }
-            Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
+            Job::Signal(fence, value, queue) => {
+                if !crate::host::late_signal(fence, value, queue) {
                     crate::fence::set(fence as This, value);
                 }
             }
@@ -1384,8 +1385,8 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
+    LANE.push_behind(this as usize, false, Job::Signal(fence, value, this as usize), || {
+        if !crate::host::late_signal(fence, value, this as usize) {
             crate::fence::set(fence as This, value);
         }
     });

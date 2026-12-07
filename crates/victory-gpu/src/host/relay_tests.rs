@@ -178,6 +178,8 @@ fn the_walk_by_queue_is_the_walk_by_fence_with_one_queue() {
             number: fence,
             fence,
             queue: 0,
+            title: 0,
+            told: false,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
@@ -192,7 +194,7 @@ fn the_walk_by_queue_is_the_walk_by_fence_with_one_queue() {
         let mut last = 0u64;
         let line: Vec<Late> = (0..rng.below(30))
             .map(|_| match rng.below(3) {
-                0 => Late::Signal(0x2000, rng.below(9)),
+                0 => Late::Signal(0x2000, rng.below(9), 0),
                 _ => {
                     last += 1 + rng.below(3);
                     flight(last)
@@ -217,6 +219,8 @@ fn a_walk_lands_what_the_vector_of_fences_lands() {
             number: fence,
             fence,
             queue: 0,
+            title: 0,
+            told: false,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
@@ -233,7 +237,7 @@ fn a_walk_lands_what_the_vector_of_fences_lands() {
         let line: Vec<Late> = (0..rng.below(40))
             .map(|_| match rng.below(4) {
                 0 => Late::Write(0x1000, crate::queue::Written::Value(7), 8),
-                1 => Late::Signal(0x2000, rng.below(9)),
+                1 => Late::Signal(0x2000, rng.below(9), 0),
                 _ => {
                     last = if rng.below(20) == 0 { last.saturating_sub(rng.below(3)) } else { last + 1 + rng.below(3) };
                     flight(last)

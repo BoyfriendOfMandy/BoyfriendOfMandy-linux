@@ -306,6 +306,14 @@ switches on as it finds them.
     the compute queue's submissions (`compute_submits_n`); with
     `VICTORY_CARD_SPANS=1` it has a stamps line of its own, which `lanes.py`
     draws as a lane.
+- The line's parts:
+  - `VICTORY_RELAY_SHORT=1` (it needs the relay and `VICTORY_RELAY_EACH=1`)
+    tells a flight straight from its fence when it has nothing to land but
+    its read-backs, writes and signals (no copy-back ranges, no card plan),
+    once every earlier flight of its own title queue has been told. A value
+    is never told while an earlier write or signal into the same fence waits,
+    and flights still land in the order sent. The frame log counts these in
+    `relay_short_n`.
 - Under `new` the plan also sets the older switches its parts need:
   `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
   ask for a part on its own and one of these is missing, the part stays off and
