@@ -12,7 +12,9 @@ In any form (files, string literals, fixtures, snapshots, docs):
 * the executable or any part of it: data sections, strings, tables,
   resources, code beyond the signatures below;
 * anything derived from those: converted assets, decompiled or
-  disassembled code, shader dumps, extracted tables, screenshots.
+  disassembled code, shader dumps, extracted tables, screenshots (but the
+  re-expressions of the title's functions the second exception below
+  allows).
 
 ## Allowed
 
@@ -33,6 +35,27 @@ by the project owner's decision (2026-11-23), entered as an exception in
 `xtask/src/policy.rs`. They are part of the format, not our work, and the
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
+
+## The second exception: re-expressions of the title's functions (owner's decision, 2026-12-07)
+
+Some of the larp project's (GPL-3.0) replacements of the title's own functions are the title's functions re-expressed in
+Rust line for line: transcribed from their decompilation and disassembly, with only the lines that name memory
+changed. By the project owner's decision (2026-12-07), such re-expressions may be ported here:
+- the pieces' replacements (`crates/victory-hle/src/pieces_front.rs`, merged in #152);
+- the mip streaming replacement;
+- the copy-back of textures the processor reads.
+
+These conditions hold:
+* they are Rust written as source, with no byte of the title: no code bytes, data, strings or tables of the executable,
+  and no decompiler or disassembler output pasted in;
+* each such file says at its top that it re-expresses the title's functions, and names larp as its source;
+* the hook sites they are placed at stay as above: an offset, a length and a BLAKE3 hash of the bytes there, never the
+  bytes;
+* every part that uses them has a switch that turns it off, so the layer can run without them (the build plan's
+  `VICTORY_TEXTURES`, `VICTORY_COPYBACK`, `VICTORY_PAGER`);
+* no title, publisher, executable or character name appears in them (the CI denylist).
+
+They are the title's logic, not our work. Nothing else of this kind is accepted without a new decision of the owner's.
 
 ## Free third-party material
 
