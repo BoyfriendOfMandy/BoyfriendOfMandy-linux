@@ -620,7 +620,7 @@ def report(path, defaults):
     mesh = count("host mesh pipeline refused")
     other = count("host pipeline refused")  # (the mesh line reads "host mesh pipeline refused")
     out.append(
-        f"pipelines refused by the host: {mesh} mesh, {other} other; {count('0x80070057')} lines with 0x80070057; "
+        f"pipelines refused by the host: {mesh} mesh, {other} other; {count('pipeline', '0x80070057')} lines with 0x80070057; "
         f"{count('making ended its worker')} whose making ended its worker"
     )
     calls = {}

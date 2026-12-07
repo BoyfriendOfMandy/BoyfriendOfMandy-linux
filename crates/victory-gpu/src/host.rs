@@ -2310,36 +2310,54 @@ pub(crate) fn allocator_trim() -> Option<u64> {
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
-/// new one if it is old enough, and the old one is retired. Whether it was
-/// (the new one needs no reset). To be called only where the allocator's
-/// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
-    let Some(secs) = allocator_trim() else {
-        return false;
-    };
-    let now = now_ms();
-    if now.saturating_sub(*made) < secs * 1000 {
-        return false;
-    }
+/// new one of `kind`, the type of the list it serves, if it is old enough,
+/// and the old one is retired. Whether it was (the new one needs no reset).
+/// To be called only where the allocator's last commands have run. Without
+/// the switch: nothing, false.
+fn allocator_refresh(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    count: &std::sync::atomic::AtomicU64,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> bool {
     let Some(host) = host() else {
         return false;
     };
-    // SAFETY: plain object creation.
-    let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
-    match fresh {
-        Ok(fresh) => {
+    match fresh_allocator(&host.device, kind, allocator_trim(), now_ms(), made) {
+        Some(fresh) => {
             retire(std::mem::replace(allocator, fresh));
-            *made = now;
             count.fetch_add(1, Ordering::Relaxed);
             true
         }
-        Err(_) => {
-            // No new one now: the old one serves on, and is asked again later.
-            *made = now;
-            false
-        }
+        None => false,
     }
+}
+
+/// [`allocator_refresh`]'s new allocator: one of `kind` when the one made
+/// at `made` is `secs` seconds old at `now` (ms), and `made` moves to `now`
+/// (also when no new one could be made: the old one serves on, and is asked
+/// again later); none without the switch (`secs`) or before then. Of the
+/// list's own type: a list is refused a reset on an allocator of another
+/// type (E_INVALIDARG), and since the host's compute queue
+/// (`VICTORY_ASYNC_QUEUE=on`, `two_queues`) a host list or a prelude may be
+/// a compute list. (Before, the new one was always a direct allocator:
+/// Session X, 2026-12-07, every `VICTORY_ARCH=new` run ended 34 to 114 s
+/// in, the trim's 30 s after the first lists were made, with "a host
+/// command list did not reset (0x80070057)".)
+fn fresh_allocator(
+    device: &ID3D12Device,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    secs: Option<u64>,
+    now: u64,
+    made: &mut u64,
+) -> Option<ID3D12CommandAllocator> {
+    let secs = secs?;
+    if now.saturating_sub(*made) < secs * 1000 {
+        return None;
+    }
+    *made = now;
+    // SAFETY: plain object creation.
+    unsafe { device.CreateCommandAllocator(kind) }.ok()
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -10637,7 +10655,9 @@ impl HostList {
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            // SAFETY: a plain query of our list.
+            let kind = unsafe { self.list.GetType() };
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0], kind);
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             let reset = unsafe {
@@ -11318,7 +11338,9 @@ impl HostList {
         // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        // SAFETY: a plain query of the prelude's list.
+        let kind = unsafe { list.GetType() };
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1], kind);
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live. A fresh allocator is new and empty.

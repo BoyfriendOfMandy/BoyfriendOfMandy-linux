@@ -675,6 +675,39 @@ mod tests {
         }
     }
 
+    /// An allocator taken anew (`VICTORY_ALLOCATOR_TRIM=1`, which `play.sh` sets) is of the list's own type, so a
+    /// compute list resets on it ([`super::super::fresh_allocator`]); none is made before the age or without the
+    /// switch. Negative control: on a direct allocator, which the trim always made before, the compute list is
+    /// refused its reset (E_INVALIDARG, the 0x80070057 of every `VICTORY_ARCH=new` run in Session X).
+    #[test]
+    fn warp_an_allocator_taken_anew_is_of_the_lists_own_type() {
+        use super::super::fresh_allocator;
+        let Some(device) = warp() else {
+            eprintln!("no software device: skipped");
+            return;
+        };
+        // SAFETY: objects of the test's own; the list runs nothing.
+        unsafe {
+            let first: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &first, None).unwrap();
+            list.Close().unwrap();
+            let kind = list.GetType();
+            assert_eq!(kind, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            let mut made = 0;
+            assert!(fresh_allocator(&device, kind, Some(30), 29_999, &mut made).is_none(), "not 30 s old yet");
+            assert!(fresh_allocator(&device, kind, None, 60_000, &mut made).is_none(), "the switch off");
+            assert_eq!(made, 0, "nothing made: the age stays");
+            let fresh = fresh_allocator(&device, kind, Some(30), 30_000, &mut made).expect("30 s old: a new one");
+            assert_eq!(made, 30_000);
+            list.Reset(&fresh, None).expect("the compute list resets on its new allocator");
+            list.Close().unwrap();
+            let mut made = 0;
+            let direct = fresh_allocator(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, Some(30), 30_000, &mut made).unwrap();
+            assert!(list.Reset(&direct, None).is_err(), "a compute list on a direct allocator is refused");
+        }
+    }
+
     /// A producer on the compute queue and a consumer on the direct queue (WARP): the consumer's queue passed a value
     /// the producer's flight writes, so the plan puts it behind the producer's value on the compute queue's fence
     /// ([`super::super::two_queues::Plan::needs`], [`Why::Value`]). The producer is held back behind a fence of the
