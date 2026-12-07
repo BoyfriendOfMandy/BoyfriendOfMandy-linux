@@ -290,6 +290,22 @@ switches on as it finds them.
     between two dispatches whose declared ranges do not meet. It is kept when
     they meet, when either's ranges are not all known, and next to a program
     `VICTORY_PAIRED_FOR` leaves out.
+  - `VICTORY_ASYNC_QUEUE=on` (or `1`) runs the title's compute queues on a
+    host compute queue beside the direct queue (`plan` only counts what would
+    go there, as before). Their lists are compute lists:
+    - a texture's read states are the non-pixel one alone there;
+    - what a compute list may not hold goes to a direct part of the list, run
+      on the direct queue in its place: a depth twin's copy, draws and their
+      state, clears, resolves, copies of depth textures;
+    - a prelude that moves a texture out of a drawing state is a direct part too.
+    The two queues wait for each other with fence waits where the plan says:
+    copies in the card's memory (they go on the direct queue), textures both
+    name, memory values a flight writes, steps on the card, tile mappings, the
+    present, and the relay's fetch. The upload queue's copies are waited for by
+    both. Flights still land in the order they were sent. The frame log counts
+    the compute queue's submissions (`compute_submits_n`); with
+    `VICTORY_CARD_SPANS=1` it has a stamps line of its own, which `lanes.py`
+    draws as a lane.
 - Under `new` the plan also sets the older switches its parts need:
   `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
   ask for a part on its own and one of these is missing, the part stays off and

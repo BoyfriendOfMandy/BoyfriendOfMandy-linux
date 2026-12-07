@@ -48,6 +48,31 @@ def write_run(d, *, card=True, own=True, threads=True, framelog=True, list_pct=3
 
 
 class Lanes(unittest.TestCase):
+    def test_the_compute_queue_is_a_lane_of_its_own(self):
+        """With the host's compute queue (VICTORY_ASYNC_QUEUE=on) its stamps and its preludes are a card lane
+        beside the direct queue's; without them there is no such lane (negative control)."""
+        with tempfile.TemporaryDirectory() as d:
+            log = write_run(d)
+            plain = lanes.lanes(log)
+            with open(log, "a") as f:
+                f.write("2026-12-07T10:00:02Z  INFO victory_gpu::host::spans: the card's own stamps on the compute "
+                        "queue per frame: 19.0 submissions, working inside their brackets 1.6 ms, between brackets "
+                        "40.1 ms (includes unmeasured helpers and idle), the longest 0.4 ms, 0.0 samples skipped\n")
+                f.write("2026-12-07T10:00:03Z  INFO victory_gpu::host::ownstamps: the layer's own lists on the card "
+                        "per frame: sends 1.23 ms, compares 0.50 ms, preludes 2.00 ms, present 0.25 ms, compute "
+                        "preludes 0.30 ms (lists per frame: sends 1.0, compares 1.0, preludes 40.0, present 1.0, "
+                        "compute preludes 9.0; VICTORY_OWN_STAMPS=1)\n")
+            result = lanes.lanes(log)
+        self.assertFalse([s for s in plain["steps"] if s[0] == "gpu-compute"])
+        by = {(s[0], s[1]): s[2] for s in result["steps"]}
+        self.assertEqual(by[("gpu-compute", "working")], [1.6, "M"])
+        self.assertEqual(by[("gpu-compute", "between submissions")], [40.1, "M"])
+        self.assertEqual(by[("gpu-compute", "our compute preludes")], [0.3, "M"])
+        # The direct queue's lane is as before.
+        self.assertEqual(by[("gpu", "working")], [24.2, "M"])
+        self.assertEqual(by[("gpu", "our preludes")], [2.0, "M"])
+        self.assertIn(("the card's compute queue", 1.6), result["walls"])
+
     def test_a_run_gives_every_lane_and_the_wall(self):
         with tempfile.TemporaryDirectory() as d:
             result = lanes.lanes(write_run(d))

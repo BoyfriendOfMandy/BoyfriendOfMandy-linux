@@ -37,6 +37,11 @@ CARD_STAMPS = re.compile(
     r"the card's own stamps per frame: ([\d.]+) submissions, working inside their brackets ([\d.]+) ms, "
     r"between brackets ([\d.]+) ms"
 )
+# The host's compute queue (VICTORY_ASYNC_QUEUE=on, build plan part D5): its own stamps, a lane of its own.
+COMPUTE_STAMPS = re.compile(
+    r"the card's own stamps on the compute queue per frame: ([\d.]+) submissions, working inside their brackets "
+    r"([\d.]+) ms, between brackets ([\d.]+) ms"
+)
 OWN_LISTS = re.compile(r"the layer's own lists on the card per frame: (.*?) \(lists per frame")
 OWN_ITEM = re.compile(r"([a-z][a-z ]*?) ([\d.]+) ms")
 
@@ -169,10 +174,21 @@ def lanes(log, last=frames.REPORT_LAST_S, end_skip=frames.END_SKIP_S):
         missing.append("the card's own stamps (VICTORY_CARD_SPANS=1)")
         if "card_idle_ms" in means:
             step("gpu", "idle, waits for us", means["card_idle_ms"], "M", "wait", "port", "the card idle", "per-second log")
+    # The compute queue, with VICTORY_ASYNC_QUEUE=on: its lane beside the direct queue's (both run at once).
+    compute = last_match(texts, COMPUTE_STAMPS)
+    if compute:
+        working, between = float(compute.group(2)), float(compute.group(3))
+        step("gpu-compute", "working", working, "M", "w", "card", "the card working on the compute queue's submissions",
+             "the card's own stamps, the compute queue")
+        step("gpu-compute", "between submissions", between, "M", "wait", "port",
+             "the compute queue between its submissions (idle, or waiting for the direct queue)",
+             "the card's own stamps, the compute queue")
+        walls.append(("the card's compute queue", working))
     own = last_match(texts, OWN_LISTS)
     if own:
         for name, ms in OWN_ITEM.findall(own.group(1)):
-            step("gpu", f"our {name}", float(ms), "M", "w", "card", f"our own lists on the card: {name}", "our own stamps")
+            lane = "gpu-compute" if name.startswith("compute ") else "gpu"
+            step(lane, f"our {name}", float(ms), "M", "w", "card", f"our own lists on the card: {name}", "our own stamps")
     else:
         missing.append("our own lists' stamps (VICTORY_OWN_STAMPS=1)")
     if RELAY in groups:
