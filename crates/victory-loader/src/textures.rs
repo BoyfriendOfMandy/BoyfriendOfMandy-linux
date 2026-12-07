@@ -445,16 +445,25 @@ pub fn sites() -> &'static [(&'static str, Site)] {
 /// (`victory_core::arch::part`: its own `1` or `0`, then `VICTORY_ARCH=new`; not a larp part) and whether the pager's
 /// group is (`pager`, which the part needs). Read once; the A/B cannot turn it.
 pub fn wanted_from(textures: Option<&str>, pager: bool, arch: victory_core::arch::Arch) -> bool {
+    part_from(textures, arch) && pager
+}
+
+/// Whether the part itself is on, the pager's group aside: its own `1` or `0`, then `VICTORY_ARCH=new`. The pager reads
+/// it (`crate::pager::mode`): under `VICTORY_ARCH=new` alone the pager goes in only with the part.
+pub fn part_from(textures: Option<&str>, arch: victory_core::arch::Arch) -> bool {
     let trimmed = textures.map(str::trim).map(std::ffi::OsStr::new);
-    victory_core::arch::part_from(trimmed, false, arch, false) && pager
+    victory_core::arch::part_from(trimmed, false, arch, false)
+}
+
+/// [`part_from`] with the switches read once.
+pub fn part() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| part_from(std::env::var("VICTORY_TEXTURES").ok().as_deref(), victory_core::arch::arch()))
 }
 
 /// Whether the groups are to be placed (the switches read once).
 pub fn wanted() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        wanted_from(std::env::var("VICTORY_TEXTURES").ok().as_deref(), crate::pager::wanted(), victory_core::arch::arch())
-    })
+    part() && crate::pager::wanted()
 }
 
 #[cfg(test)]

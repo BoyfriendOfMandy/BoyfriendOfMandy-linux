@@ -186,6 +186,10 @@ class Report(unittest.TestCase):
                    "(1.0 of them finding what to ask), 0.0 putting the title's bytes under flights' writes, 50.0 in the "
                    "lists' steps (refreshes 40.0 in 300 flushes of 900, 10 of them known to copy nothing)"),
             traced("ERROR", "victory_gpu::host", "something failed reading /media/someone/game/file.bin"),
+            # Not a pipeline's: its 0x80070057 is not counted with theirs (Session X counted three).
+            traced("ERROR", "victory_gpu::host",
+                   "a host command list did not reset (Invalid parameter. (0x80070057)); a diagnostics build with "
+                   "VICTORY_D3D12_DEBUG=1 names the command"),
             "thread 'victory-pipelines-3' panicked at crates\\victory-gpu\\src\\x.rs:1:1:",
         ]
         text = self.run_report(lines, {"VICTORY_LOOPS_WAVE": "1"})
@@ -202,7 +206,8 @@ class Report(unittest.TestCase):
         self.assertIn("R1 memory by address: 812 copies in all, 3 dispatches that read per frame", text)
         self.assertIn("R2 merges: 0 pages looked at per frame", text)
         self.assertIn("R3 refreshes: 40.0 in 300 flushes of 900 per frame", text)
-        self.assertIn("errors: 1 ERROR lines, 1 lines with a panic or a device removal", text)
+        self.assertIn("errors: 2 ERROR lines, 1 lines with a panic or a device removal", text)
+        self.assertIn("  a host command list did not reset", text)
         # Nothing of where things are on the tester's disk.
         self.assertNotIn("/media", text)
         self.assertNotIn("someone", text)
