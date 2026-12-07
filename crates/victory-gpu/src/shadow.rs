@@ -33,7 +33,7 @@ pub(crate) use fed::{fed_copy, heap_title_buffer};
 // map answers for, and the permanent ones.
 mod held;
 #[cfg(test)]
-pub(crate) use held::Table;
+pub(crate) use held::{Table, answer_by};
 pub(crate) use held::{hold, permanent_buffer, permanent_key, permanent_on};
 
 struct Copied {
@@ -7520,6 +7520,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
+/// Title memory in place shaped as a copy, as a window is made of what `crate::port::place_for` gives: for the tests
+/// of the parts that place it.
+#[cfg(test)]
+pub(crate) fn placed_copy(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
+    Arc::new(Shadow::placed(placed, start, len, true))
+}
+
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
@@ -7651,7 +7658,10 @@ fn lookup_today(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            let copy = Arc::new(Shadow::placed(placed, key.0, len, false));
+            // (Build plan parts A5 and B2: a page array's memory in place is named in the address map.)
+            crate::port::copy_made(&copy);
+            entry.shadow = Some(copy);
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
@@ -8055,6 +8065,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        // (Build plan parts A5 and B2: a page array's memory in place is named in the address map.)
+        crate::port::copy_made(&shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);

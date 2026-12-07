@@ -81,6 +81,15 @@
 //! then our view keeps the section's pages, so that a flight still in the air
 //! reads and writes what it was given. Memory that a class on tier 1 holds
 //! (buffer objects, taken buffers) stays that class's ([`claimed`]).
+//!
+//! With the address map kept (`VICTORY_ADDR_MAP`, part B2), a copy
+//! `crate::shadow` makes of a buffer placed in a page array's region is named
+//! there on tier 2 ([`copy_made`]), so a bind finds the title's memory in
+//! place without asking the copies' directory. Its span is kept with the
+//! region, and taken out of the map when the region retires, whichever way
+//! ([`pages_retired`]): from the next lookup on, today's path answers there.
+//! (The map keys a demotion by a range's start, a page array's is by its
+//! number, so the map would not see it by itself.)
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -139,6 +148,9 @@ struct ArrayRegion<B> {
     /// The buffers placed in it that anything else may still hold: a list or
     /// a descriptor slot can keep a buffer and not its heap.
     placed: Vec<B>,
+    /// The spans (start, end) of the copies in it the address map names
+    /// ([`copy_made`]): taken out of the map when the region retires.
+    held: Vec<(u64, u64)>,
 }
 
 /// A page array's region taken out of use: its heap and the buffers placed in
@@ -147,6 +159,14 @@ struct Retired<H, B> {
     heap: Option<H>,
     placed: Vec<B>,
     view: usize,
+}
+
+/// What [`Regions::take_out`] took out of use of the page arrays' regions:
+/// their ranges, and the spans the address map names in them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Taken {
+    ranges: Vec<(u64, u64)>,
+    held: Vec<(u64, u64)>,
 }
 
 /// The regions in use, and the page arrays' regions retired. Generic over
@@ -174,10 +194,10 @@ impl<H, B> Regions<H, B> {
     }
 
     /// Takes the regions `out` names out of use: renderer port 1's are
-    /// dropped (their views stay, as before), a page array's retired. The
-    /// ranges of the page arrays' regions taken out.
-    fn take_out(&mut self, out: impl Fn(&Region<H, B>) -> bool) -> Vec<(u64, u64)> {
-        let mut ranges = Vec::new();
+    /// dropped (their views stay, as before), a page array's retired. What
+    /// of the page arrays' regions was taken out.
+    fn take_out(&mut self, out: impl Fn(&Region<H, B>) -> bool) -> Taken {
+        let mut taken = Taken::default();
         let mut i = 0;
         while i < self.open.len() {
             if !out(&self.open[i]) {
@@ -186,30 +206,57 @@ impl<H, B> Regions<H, B> {
             }
             let region = self.open.remove(i);
             if let Some(array) = region.array {
-                ranges.push((region.start, region.end));
+                taken.ranges.push((region.start, region.end));
+                taken.held.extend(array.held);
                 self.retired.push(Retired { heap: Some(region.heap), placed: array.placed, view: array.view });
             }
         }
-        ranges
+        taken
     }
 
     /// The title maps other pages at `[at, end)`: the regions over it are
-    /// taken out of use ([`Regions::take_out`]). How many, and the page
-    /// arrays' ranges.
-    fn forget(&mut self, at: u64, end: u64) -> (usize, Vec<(u64, u64)>) {
+    /// taken out of use ([`Regions::take_out`]). How many, and what of the
+    /// page arrays'.
+    fn forget(&mut self, at: u64, end: u64) -> (usize, Taken) {
         let before = self.open.len();
-        let ranges = self.take_out(|r| r.end > at && r.start < end);
-        (before - self.open.len(), ranges)
+        let taken = self.take_out(|r| r.end > at && r.start < end);
+        (before - self.open.len(), taken)
     }
 
     /// The runtime let go of `section`: the page arrays' regions on it retire.
-    fn section_gone(&mut self, section: usize) -> Vec<(u64, u64)> {
+    fn section_gone(&mut self, section: usize) -> Taken {
         self.take_out(|r| r.array.as_ref().is_some_and(|a| a.section == section))
     }
 
     /// The array `array` left tier 2: its regions retire.
-    fn demoted(&mut self, array: u64) -> Vec<(u64, u64)> {
+    fn demoted(&mut self, array: u64) -> Taken {
         self.take_out(|r| r.array.as_ref().is_some_and(|a| a.array == array))
+    }
+
+    /// A copy in place of `[start, start + len)` was made on a buffer (`ours`:
+    /// whether a buffer is it). If that is a buffer placed in a page array's
+    /// region, its span is kept with the region, to be taken out of the
+    /// address map when the region retires, and `true`: the caller registers
+    /// it. `false` for a copy in renderer port 1's region, outside every
+    /// region (one retired since among them), or on another part's buffer.
+    fn hold_span(&mut self, start: u64, len: u64, ours: impl Fn(&B) -> bool) -> bool {
+        let Some(end) = start.checked_add(len.max(1)) else {
+            return false;
+        };
+        let Some(i) = self.holding(start & !(K64 - 1), end.next_multiple_of(K64)) else {
+            return false;
+        };
+        let Some(array) = &mut self.open[i].array else {
+            return false;
+        };
+        if !array.placed.iter().any(ours) {
+            return false;
+        }
+        // (A copy made again over the same span is named there once.)
+        if !array.held.iter().any(|&(s, e)| s <= start && end <= e) {
+            array.held.push((start, end));
+        }
+        true
     }
 
     /// The retired regions nothing holds any more: the buffers placed in
@@ -483,11 +530,10 @@ pub(crate) fn forget(at: usize, len: usize) {
         return;
     }
     let mut regions = regions();
-    let (n, retired) = regions.forget(at, end);
+    let (n, taken) = regions.forget(at, end);
     STATS[7].fetch_add(n as u64, Ordering::Relaxed);
     bounds(&regions);
-    drop(regions);
-    pages_retired(&retired);
+    pages_retired(&taken);
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -723,7 +769,7 @@ fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64
                     start: s.first,
                     end: s.first + s.bytes,
                     heap,
-                    array: Some(ArrayRegion { view, section: s.section, array: array.id, placed: Vec::new() }),
+                    array: Some(ArrayRegion { view, section: s.section, array: array.id, placed: Vec::new(), held: Vec::new() }),
                 }),
                 Err(Unopened::NoView(e)) => Err((P_REFUSED, format!("no view of the stretch: {e}"))),
                 Err(Unopened::NotCommitted) => Err((P_NOT_COMMITTED, "pages of the stretch are not committed".to_owned())),
@@ -791,26 +837,56 @@ fn demote(regions: &mut Heaps, array: u64, why: &str) {
         return;
     }
     PAGES[P_DEMOTED].fetch_add(1, Ordering::Relaxed);
-    let retired = regions.demoted(array);
+    let taken = regions.demoted(array);
     bounds(regions);
-    LET_GO.lock().unwrap_or_else(|e| e.into_inner()).extend(retired.iter().copied());
-    pages_retired(&retired);
+    LET_GO.lock().unwrap_or_else(|e| e.into_inner()).extend(taken.ranges.iter().copied());
+    pages_retired(&taken);
 }
 
-/// Page arrays' regions `retired`: no longer held on tier 2; our views go at
-/// a later sweep.
-// TODO(#155): once the address map's `crate::shadow::hold` (BoyfriendOfMandy/victory-linux-nvidia#155) is on main,
-// the copies placed in page arrays' regions are registered through it (`Class::PageArrays`, not permanent) where
-// `crate::shadow` makes them from what `place_for` gives, and here, when a region retires, the spans of the copies
-// placed in it are removed with `crate::addrmap::remove` (not the whole region: a tier 1 object may lie in it).
-fn pages_retired(retired: &[(u64, u64)]) {
-    if retired.is_empty() {
+/// A copy `crate::shadow` made of title memory in place (of what
+/// [`place_for`] gave, or another part placed): if it is on a buffer placed in
+/// a page array's region, the address map names it on tier 2
+/// (`crate::shadow::hold`, the build plan's part B2) until the region retires
+/// ([`pages_retired`]). Under the regions' lock, so that a region retired
+/// meanwhile registers nothing. Nothing unless the map is kept and the page
+/// arrays are on tier 2.
+pub(crate) fn copy_made(copy: &std::sync::Arc<crate::shadow::Shadow>) {
+    if !pages_on() || !crate::addrmap::kept() {
         return;
     }
-    let bytes: u64 = retired.iter().map(|(start, end)| end - start).sum();
+    let (start, len) = copy.span();
+    if start < LOW || BOUNDS[1].load(Ordering::Relaxed) <= start || BOUNDS[0].load(Ordering::Relaxed) > start {
+        return;
+    }
+    let mut regions = regions();
+    if regions.hold_span(start, len, |buffer| *buffer == copy.buffer) {
+        crate::shadow::hold(copy, Class::PageArrays, false);
+    }
+}
+
+/// What of page arrays' regions was taken out of use: no longer held on tier
+/// 2, and the address map names nothing of theirs any more (from the next
+/// lookup on, today's path answers there); our views go at a later sweep.
+/// With the regions locked, as copies are registered in them ([`copy_made`]).
+fn pages_retired(taken: &Taken) {
+    held_let_go(&taken.held, crate::addrmap::remove);
+    if taken.ranges.is_empty() {
+        return;
+    }
+    let bytes: u64 = taken.ranges.iter().map(|(start, end)| end - start).sum();
     crate::tiers::held(Class::PageArrays, 2, -(bytes as i64));
-    PAGES[P_RETIRED].fetch_add(retired.len() as u64, Ordering::Relaxed);
+    PAGES[P_RETIRED].fetch_add(taken.ranges.len() as u64, Ordering::Relaxed);
     WORK.store(true, Ordering::SeqCst);
+}
+
+/// The spans `held` of retired regions are taken out of the address map
+/// (`remove`: `crate::addrmap::remove`, which does nothing unless the map is
+/// kept): each span a copy was registered at, not the whole region, since
+/// another class's range may lie in it.
+fn held_let_go(held: &[(u64, u64)], mut remove: impl FnMut(u64, u64)) {
+    for &(at, end) in held {
+        remove(at, end);
+    }
 }
 
 /// The runtime let go of `section`: the page arrays' regions on it retire,
@@ -820,13 +896,10 @@ pub(crate) fn section_gone(section: usize) {
     if !pages_on() {
         return;
     }
-    let retired = {
-        let mut regions = regions();
-        let retired = regions.section_gone(section);
-        bounds(&regions);
-        retired
-    };
-    pages_retired(&retired);
+    let mut regions = regions();
+    let taken = regions.section_gone(section);
+    bounds(&regions);
+    pages_retired(&taken);
 }
 
 /// Before a submission, with nothing in the air (`crate::inplace::tick`):
@@ -1119,7 +1192,7 @@ mod tests {
             start,
             end: start + 4 * K64,
             heap: heap.clone(),
-            array: Some(ArrayRegion { view, section, array, placed: vec![buffer.clone()] }),
+            array: Some(ArrayRegion { view, section, array, placed: vec![buffer.clone()], held: Vec::new() }),
         };
         (region, heap, buffer)
     }
@@ -1147,7 +1220,7 @@ mod tests {
         regions.open.push(stays);
         // A flight in the air holds the copy in place over it.
         let flight = (heap, buffer);
-        assert_eq!(regions.section_gone(7), [(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]);
+        assert_eq!(regions.section_gone(7).ranges, [(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]);
         assert_eq!(regions.open.len(), 1, "the other section's region stays");
         assert_eq!(regions.sweep(held, held, unmap), 0);
         assert_eq!(regions.sweep(held, held, unmap), 0, "however often it is asked");
@@ -1170,7 +1243,7 @@ mod tests {
         regions.open.push(r);
         drop(heap);
         let slot = buffer;
-        assert_eq!(regions.demoted(1).len(), 1);
+        assert_eq!(regions.demoted(1).ranges.len(), 1);
         assert_eq!(regions.sweep(held, held, |_| true), 0, "the buffer is held");
         drop(slot);
         let refused = std::cell::Cell::new(0);
@@ -1199,14 +1272,14 @@ mod tests {
         regions.open.extend([a, b, c]);
         assert_eq!(regions.bounds(), (0x3431_0000, 0x10_2000_0000 + 4 * K64));
         // Nothing over the range: nothing taken.
-        assert_eq!(regions.forget(0x3000_0000, 0x3431_0000), (0, vec![]));
+        assert_eq!(regions.forget(0x3000_0000, 0x3431_0000), (0, Taken::default()));
         // Over port 1's and array 1's first region.
         let (n, retired) = regions.forget(0x3431_0000 + K64, 0x10_0000_0000 + K64);
-        assert_eq!((n, retired), (2, vec![(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]));
+        assert_eq!((n, retired.ranges), (2, vec![(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]));
         assert_eq!(*log.borrow(), ["port 1 heap let go"], "port 1's heap goes at once, as before");
         assert_eq!(regions.retired.len(), 1, "port 1's view is not retired: it stays mapped for good");
         // A demotion: array 1's other region, not array 2's.
-        assert_eq!(regions.demoted(1), [(0x10_2000_0000, 0x10_2000_0000 + 4 * K64)]);
+        assert_eq!(regions.demoted(1).ranges, [(0x10_2000_0000, 0x10_2000_0000 + 4 * K64)]);
         assert_eq!(regions.open.len(), 1);
         assert_eq!(regions.open[0].array.as_ref().map(|a| a.array), Some(2));
         let mut views = Vec::new();
@@ -1215,6 +1288,84 @@ mod tests {
             true
         }), 2);
         assert_eq!(views, [0xa000_0000, 0xc000_0000]);
+    }
+
+    /// The build plan's part B2 over the page arrays (`VICTORY_ADDR_MAP`, page
+    /// arrays on tier 2), without a device: a copy in place on a buffer placed
+    /// in a page array's region is registered (as [`copy_made`] does, into a
+    /// map of the test's own) and kept with its region; the map's answer for
+    /// its range, taken as `crate::shadow`'s lookup takes it (by the tier now:
+    /// `crate::shadow::answer_by`), is the copy in place. Once its region
+    /// retires, by a demotion, by its section going or by the title mapping
+    /// other pages there, the map names nothing there ([`pages_retired`]) and
+    /// today's path answers. A range nothing registered, a copy on another
+    /// part's buffer, one in port 1's region and one made after its region
+    /// retired are never answered by the map.
+    #[test]
+    fn the_address_map_answers_a_page_array_s_copy_in_place_until_its_region_retires() {
+        use crate::addrmap::{Entry, Pages};
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut regions = Fake::new();
+        let (r1, _, b1) = region(&log, "array 1 heap", 0x10_0000_0000, 0xa000_0000, 7, 1);
+        let (r2, _, b2) = region(&log, "array 2 heap", 0x10_1000_0000, 0xb000_0000, 8, 2);
+        let (r3, _, b3) = region(&log, "array 3 heap", 0x10_2000_0000, 0xc000_0000, 9, 3);
+        let port1 = Rc::new(Probe { name: "port 1 heap", log: log.clone() });
+        regions.open.push(Region { start: 0x3431_0000, end: 0x3431_0000 + 8 * K64, heap: port1.clone(), array: None });
+        regions.open.extend([r1, r2, r3]);
+        let map = Pages::new();
+        let mut book = crate::tiers::Book::default();
+        // As `copy_made` and `crate::shadow::hold`: kept with its region, then
+        // named in the map on tier 2 by its number.
+        let made = |regions: &mut Fake, copy: u64, start: u64, len: u64, buffer: &Rc<Probe>| {
+            let ours = regions.hold_span(start, len, |b| Rc::ptr_eq(b, buffer));
+            if ours {
+                map.insert(start, Entry { end: start + len, host: copy, offset: 0, class: Class::PageArrays, tier: 2 });
+            }
+            ours
+        };
+        // As `crate::shadow`'s lookup asks the map: the copy (every one here is
+        // in place), or nothing (today's path).
+        let answer = |book: &crate::tiers::Book, at: u64, len: u64| {
+            crate::shadow::answer_by(map.find(at, len), |c, k| book.tier_of(c, 2, k), Some, |_: &u64| true)
+        };
+        let c1 = (0x10_0000_0000 + 0x80, 2 * K64);
+        let c2 = (0x10_1000_0000 + K64, K64);
+        let c3 = (0x10_2000_0000, 4 * K64);
+        assert!(made(&mut regions, 1, c1.0, c1.1, &b1));
+        assert!(made(&mut regions, 11, c1.0, c1.1, &b1), "made again over the same span");
+        assert!(made(&mut regions, 2, c2.0, c2.1, &b2));
+        assert!(made(&mut regions, 3, c3.0, c3.1, &b3));
+        let other = Rc::new(Probe { name: "another part's buffer", log: log.clone() });
+        assert!(!made(&mut regions, 4, 0x10_0000_0000 + 3 * K64, 0x100, &other), "another part's buffer");
+        assert!(!made(&mut regions, 5, 0x3431_0000, 0x100, &port1), "port 1's region");
+        assert!(!made(&mut regions, 6, 0x20_0000_0000, 0x100, &b1), "outside every region");
+        assert_eq!(answer(&book, c1.0 + 0x100, 0x100), Some(11), "registered: the copy in place");
+        assert_eq!(answer(&book, c2.0, c2.1), Some(2));
+        assert_eq!(answer(&book, c3.0, 0x10), Some(3));
+        assert_eq!(answer(&book, 0x10_0000_0000 + 3 * K64, 0x100), None, "not registered: today's path");
+        assert_eq!(answer(&book, 0x3431_0000, 0x100), None);
+        // A demotion: the map keys a demotion by a range's start, a page
+        // array's is by its number: by itself the map would still answer.
+        assert!(book.demote(Class::PageArrays, 2, 1));
+        assert_eq!(answer(&book, c1.0, 0x100), Some(11), "what removing the spans is for");
+        let taken = regions.demoted(1);
+        assert_eq!(taken.held, [(c1.0, c1.0 + c1.1)], "its span, once");
+        held_let_go(&taken.held, |at, end| map.remove(at, end));
+        assert_eq!(answer(&book, c1.0, 0x100), None, "demoted: today's path");
+        assert_eq!(answer(&book, c2.0, c2.1), Some(2), "another array's copy stays");
+        // Its section goes.
+        let taken = regions.section_gone(8);
+        held_let_go(&taken.held, |at, end| map.remove(at, end));
+        assert_eq!(answer(&book, c2.0, c2.1), None, "section gone: today's path");
+        assert_eq!(answer(&book, c3.0, 0x10), Some(3));
+        // The title maps other pages over part of it.
+        let (n, taken) = regions.forget(c3.0 + 3 * K64, c3.0 + 4 * K64);
+        assert_eq!((n, taken.held.as_slice()), (1, [(c3.0, c3.0 + c3.1)].as_slice()));
+        held_let_go(&taken.held, |at, end| map.remove(at, end));
+        assert_eq!(answer(&book, c3.0, 0x10), None, "retired: today's path");
+        // A copy made over a retired region's memory is not registered.
+        assert!(!made(&mut regions, 7, c1.0, c1.1, &b1));
+        assert_eq!(answer(&book, c1.0, 0x100), None);
     }
 
     /// The default adapter under Wine (the card, through vkd3d:
@@ -1321,6 +1472,93 @@ mod tests {
             mem::VirtualFree(hole.add(4 * K).cast(), 0, mem::MEM_RELEASE);
             crate::inplace::title_memory_section_gone(section as usize);
             windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// The address map on a device, through `crate::shadow` itself, where the
+    /// map is kept and on and the page arrays are on tier 2 (CI's run under
+    /// `VICTORY_ARCH=new`): a copy in place of a page array, made as
+    /// `crate::shadow` makes a window's and registered ([`copy_made`]), is
+    /// what the lookup (`crate::shadow::peek`) answers for its range, by the
+    /// map: today's path has nothing there (no title buffer). A range of the
+    /// region nothing registered is not answered. Once the array is demoted,
+    /// or its region retires as the title maps other pages there, the lookup
+    /// takes today's path.
+    #[test]
+    fn warp_the_address_map_answers_a_page_array_s_copy_in_place_until_it_leaves_tier_2() {
+        let _turn = crate::indirect::tests::warp_turn();
+        if !(crate::addrmap::kept() && crate::addrmap::on() && pages_on()) {
+            eprintln!("the address map or the page arrays' tier 2 is off (VICTORY_ARCH=new turns both on): not run");
+            return;
+        }
+        let Some((device, wine)) = test_device() else {
+            eprintln!("no device (the software adapter, or the card under Wine): not run");
+            return;
+        };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            eprintln!("no ID3D12Device13 on this adapter: a view of a section cannot be opened as a heap; not run");
+            return;
+        }
+        const K: usize = 64 << 10;
+        for demoted in [true, false] {
+            // SAFETY (the whole round): the section, placeholder and views
+            // made here.
+            unsafe {
+                let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                let kind = if wine { mem::SEC_COMMIT } else { mem::SEC_RESERVE };
+                let section = mem::CreateFileMappingW(windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | kind, 0, 4 * K as u32, std::ptr::null());
+                assert!(!section.is_null());
+                crate::inplace::title_memory_section(section as usize, 4 * K as u64, wine);
+                // Above 4 GiB, as a page array is (below is port 1's memory).
+                let hole = (0..256u64)
+                    .map(|i| mem::VirtualAlloc2(process, (0x7_0000_0000 + i * 0x1000_0000) as *const _, 4 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0))
+                    .find(|hole| !hole.is_null())
+                    .expect("a placeholder above 4 GiB");
+                let view = mem::MapViewOfFile3(section, process, hole, 0, 4 * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                assert!(!mem::VirtualAlloc(view.Value, 4 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                let base = view.Value as u64;
+                assert!(base >= LOW);
+                crate::inplace::title_memory_view(base as usize, 4 * K, section as usize, 0);
+                let (start, len) = (base + K as u64 + 0x80, 2 * K as u64);
+                let placed = pages_place_in(&device, start, len, |array| crate::tiers::tier_of(Class::PageArrays, array) == 2).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+                crate::inplace::counted(true, len);
+                let copy = crate::shadow::placed_copy(placed, start, len);
+                copy_made(&copy);
+                let found = crate::shadow::peek(start + 0x100, 0x100).expect("the map answers for a registered range");
+                assert!(std::sync::Arc::ptr_eq(&found, &copy), "the copy in place");
+                let (at, entry) = crate::addrmap::find(start, len).expect("named in the map");
+                assert_eq!((at, entry.end, entry.class, entry.tier), (start, start + len, Class::PageArrays, 2));
+                assert!(crate::shadow::peek(base, 0x40).is_none(), "nothing registered: today's path, which has nothing there");
+                if demoted {
+                    let array = regions().open.iter().find_map(|r| r.array.as_ref().filter(|a| a.section == section as usize).map(|a| a.array)).expect("its region");
+                    demote(&mut regions(), array, "a test of the address map");
+                } else {
+                    forget(base as usize, K);
+                }
+                let how = if demoted { "demoted" } else { "retired" };
+                assert!(crate::shadow::peek(start + 0x100, 0x100).is_none(), "{how}: today's path");
+                assert!(crate::addrmap::find(start, len).is_none(), "{how}: named in the map no more");
+                drop((found, copy));
+                forget(base as usize, 4 * K);
+                assert!(mem::UnmapViewOfFile(view) != 0);
+                crate::inplace::views_gone(base as usize, 4 * K);
+                let unmapped = (0..500).any(|_| {
+                    let n = regions().sweep(
+                        |heap| crate::host::references(heap) > 1,
+                        |buffer| crate::host::references(buffer) > 1,
+                        |view| mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) != 0,
+                    );
+                    if n == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    n > 0
+                });
+                assert!(unmapped, "our view of the retired region is unmapped");
+                assert!(regions().retired.is_empty());
+                crate::inplace::title_memory_section_gone(section as usize);
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
         }
     }
 
