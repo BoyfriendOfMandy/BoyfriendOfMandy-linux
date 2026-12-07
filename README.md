@@ -1,4 +1,6 @@
-# victory-linux-nvidia
+# BoyfriendOfMandy-linux
+
+(Named victory-linux-nvidia until 2026-12-07; GitHub and the GitLab mirror redirect the old name.)
 
 A compatibility layer that runs an Xbox Series title on **Linux, under Proton, on NVIDIA RTX cards**. It is a fork of
 the VIctory family (base: trustno1-coder/VIctory-NVIDIA at `d4b5d51`, with its full history), written in Rust and
