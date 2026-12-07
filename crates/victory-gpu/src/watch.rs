@@ -784,6 +784,10 @@ pub struct WriteTrack {
     /// `(address, bytes)`: written in a way the kernel does not see there
     /// (through a view of the runtime's own). Told at the next asking.
     pub told: fn(usize, usize),
+    /// Diagnostics: whether `[start, end)` lies wholly in pages the kernel
+    /// tracks, so [`WriteTrack::written`] would answer for it alone
+    /// (`hot_census`). Asks the kernel nothing.
+    pub covers: fn(usize, usize) -> bool,
 }
 
 static WRITE_TRACK: std::sync::OnceLock<WriteTrack> = std::sync::OnceLock::new();
@@ -2660,6 +2664,7 @@ fn open_unlocked(block: usize) -> bool {
             FAULTS[3].fetch_add(1, Relaxed);
             FAULTS[4].fetch_add(ns, Relaxed);
             crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
+            hot_seen(block, false);
         }
     }
     done
@@ -3728,6 +3733,103 @@ fn guard_locked(
     (g, written)
 }
 
+/// Diagnostics (A.1 of the track-split plan): for each block a write fault
+/// opened, or that was made read-only as another view of a page, since the
+/// last report: frames it did so in, the last such frame, faults, and
+/// re-protections. Asks whether the blocks that fault frame after frame lie
+/// where the host's kernel could track their writes, had their range not been
+/// handed to the guards whole (`notes/TRACKING-COSTS.md` §6, first item).
+#[cfg(feature = "diagnostics")]
+static HOT_SEEN: Mutex<(u64, std::collections::BTreeMap<usize, HotSeen>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Default)]
+struct HotSeen {
+    frames: u32,
+    last: u64,
+    faults: u32,
+    alias: u32,
+}
+
+/// [`HOT_SEEN`]: a fault (or, `alias`, a re-protection) on `block`.
+#[cfg(feature = "diagnostics")]
+fn hot_seen(block: usize, alias: bool) {
+    let mut seen = HOT_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (frame, map) = &mut *seen;
+    if map.len() >= 1 << 16 && !map.contains_key(&block) {
+        return;
+    }
+    let s = map.entry(block).or_default();
+    if alias {
+        s.alias += 1;
+    } else {
+        s.faults += 1;
+        if s.last != *frame + 1 {
+            s.last = *frame + 1;
+            s.frames += 1;
+        }
+    }
+}
+
+/// [`HOT_SEEN`]: a frame ended.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn hot_frame() {
+    HOT_SEEN.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+}
+
+/// Where a block lies, for [`hot_census`]: 0 outside the view spaces (or no
+/// kernel tracking), 1 a view in the runtime's books alone, 2 pages the
+/// kernel tracks, 3 in a view space but not all such pages.
+#[cfg(feature = "diagnostics")]
+fn hot_class(block: usize) -> usize {
+    let Some(track) = WRITE_TRACK.get() else { return 0 };
+    if !in_view_space(block * BLOCK) {
+        0
+    } else if soft_block(block) {
+        1
+    } else if (track.covers)(block * BLOCK, (block + 1) * BLOCK) {
+        2
+    } else {
+        3
+    }
+}
+
+/// [`HOT_SEEN`] since the last call, taken, by [`hot_class`]: for each class,
+/// `[blocks faulting, faults, blocks faulting in 3 of 4 frames or more, their
+/// faults, blocks re-protected as another view, re-protections]`; and the
+/// frames counted.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn hot_census() -> ([[u64; 6]; 4], u64) {
+    let (frames, map) = {
+        let mut seen = HOT_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let frames = seen.0;
+        seen.0 = 0;
+        (frames, std::mem::take(&mut seen.1))
+    };
+    (hot_tally(&map, frames, hot_class), frames)
+}
+
+#[cfg(feature = "diagnostics")]
+fn hot_tally(map: &std::collections::BTreeMap<usize, HotSeen>, frames: u64, class: impl Fn(usize) -> usize) -> [[u64; 6]; 4] {
+    let mut out = [[0u64; 6]; 4];
+    for (&block, s) in map {
+        let c = &mut out[class(block)];
+        if s.faults > 0 {
+            c[0] += 1;
+            c[1] += u64::from(s.faults);
+            if frames > 0 && u64::from(s.frames) * 4 >= frames * 3 {
+                c[2] += 1;
+                c[3] += u64::from(s.faults);
+            }
+        }
+        if s.alias > 0 {
+            c[4] += 1;
+            c[5] += u64::from(s.alias);
+        }
+    }
+    out
+}
+
 /// Diagnostics, since the last frame line: the guards' block-by-block looks
 /// at ranges in a view space whose writes the host's kernel tracks
 /// ([`WriteTrack`]), the blocks of those ranges, and those of them that are
@@ -4015,7 +4117,10 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
-        crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+        {
+            crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+            hot_seen(block, true);
+        }
         return true;
     }
     if done {
@@ -5125,6 +5230,7 @@ pub(crate) fn install() {
                     FAULTS[1].fetch_add(ns as u64, std::sync::atomic::Ordering::Relaxed);
                     FAULTS[2].fetch_add(held, std::sync::atomic::Ordering::Relaxed);
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
+                    hot_seen(block, false);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -9336,7 +9442,10 @@ mod many_askers_tests {
                 (from / super::KERNEL_PAGE..(from + len).div_ceil(super::KERNEL_PAGE)).for_each(|k| mark(k / super::PARTS, k % super::PARTS));
             }
         }
-        super::use_write_track(super::WriteTrack { written, told });
+        fn covers(at: usize, _: usize) -> bool {
+            view_of(at).is_some()
+        }
+        super::use_write_track(super::WriteTrack { written, told, covers });
         // Committed memory in a view space, as a page shown with the host's `mmap` is to Wine.
         // SAFETY: memory of our own, which stays.
         let all: [usize; VIEWS] = std::array::from_fn(|view| unsafe {
@@ -10055,5 +10164,25 @@ mod ask_gap_tests {
         // The longest asking ends a run whatever the gap.
         assert_eq!(runs_of(&[(0, 1), (AHEAD_MAX, AHEAD_MAX + 1)], AHEAD_MAX), [(0, 1, 0, 1), (1, 2, AHEAD_MAX, AHEAD_MAX + 1)]);
         assert!(runs_of(&[], 128).is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod hot_census_tests {
+    use super::{HotSeen, hot_tally};
+
+    #[test]
+    fn blocks_are_counted_by_class_and_by_frames_faulted_in() {
+        let mut map = std::collections::BTreeMap::new();
+        // Faulted in 4 of 4 frames, 6 faults: kernel-trackable (class 2).
+        map.insert(10, HotSeen { frames: 4, last: 4, faults: 6, alias: 0 });
+        // Faulted in 2 of 4 frames: counted, not in 3 of 4.
+        map.insert(11, HotSeen { frames: 2, last: 2, faults: 2, alias: 0 });
+        // Re-protected only, in the books alone (class 1).
+        map.insert(20, HotSeen { frames: 0, last: 0, faults: 0, alias: 5 });
+        let out = hot_tally(&map, 4, |block| if block >= 20 { 1 } else { 2 });
+        assert_eq!(out[2], [2, 8, 1, 6, 0, 0]);
+        assert_eq!(out[1], [0, 0, 0, 0, 1, 5]);
+        assert_eq!(out[0], [0; 6]);
     }
 }

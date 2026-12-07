@@ -12161,6 +12161,29 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    let (hot, hot_frames) = crate::watch::hot_census();
+    if hot.iter().any(|c| c[0] + c[4] > 0) {
+        let f = hot_frames.max(1) as f64;
+        let line = |c: [u64; 6]| {
+            format!(
+                "{} blocks {:.1} faults, {} in 3 of 4 frames or more {:.1} faults, {} other views {:.1} re-protections",
+                c[0],
+                c[1] as f64 / f,
+                c[2],
+                c[3] as f64 / f,
+                c[4],
+                c[5] as f64 / f
+            )
+        };
+        tracing::info!(
+            "guard faults by where they lie, per frame over {hot_frames} frames (track-split census): kernel-trackable pages: {}; \
+             views in the books alone: {}; view space, not all trackable: {}; outside the view spaces: {}",
+            line(hot[2]),
+            line(hot[1]),
+            line(hot[3]),
+            line(hot[0])
+        );
+    }
     let [looks, blocks, in_books] = crate::watch::guarded_in_tracked().map(|n| n as f64 / frames);
     if looks > 0.0 {
         tracing::info!(

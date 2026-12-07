@@ -120,7 +120,7 @@ fn track(sys: Sys) -> Option<Tracker> {
         Ok(tracker) => {
             let exact = tracker.exact();
             tracing::info!(exact, "writes to title pages are noted by the host's kernel, not by guards (VICTORY_WRITE_TRACK=scan)");
-            victory_gpu::use_write_track(victory_gpu::WriteTrack { written, told });
+            victory_gpu::use_write_track(victory_gpu::WriteTrack { written, told, covers });
             Some(tracker)
         }
         Err((step, errno)) => {
@@ -150,6 +150,12 @@ fn written(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
         });
     }
     written
+}
+
+/// For `victory_gpu::WriteTrack` (diagnostics): whether the kernel would be
+/// asked about `[start, end)` alone ([`written`]'s test), with nothing asked.
+fn covers(start: usize, end: usize) -> bool {
+    tracker().is_some() && spaces().only_views(start, end)
 }
 
 /// For `victory_gpu::WriteTrack`: written by a way the kernel does not see.
