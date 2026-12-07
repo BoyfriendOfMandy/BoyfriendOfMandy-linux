@@ -72,6 +72,16 @@ pub(crate) fn enqueued(at: usize, len: usize) {
     }
 }
 
+/// A read naming `[at, at + len)` ran (`ok`: its bytes are there) and is ended: with the build plan's textures by
+/// events (part A3, victory-gpu `texevents`), a read that wrote its destination is an event of the textures there
+/// (one load without the part).
+pub(crate) fn finished(at: usize, len: usize, ok: bool) {
+    if ok {
+        victory_gpu::texevents::storage_read(at, len);
+    }
+    ended(at, len);
+}
+
 /// A read naming `[at, at + len)` ended, or was dropped unrun.
 pub(crate) fn ended(at: usize, len: usize) {
     if ON.load(Relaxed) {

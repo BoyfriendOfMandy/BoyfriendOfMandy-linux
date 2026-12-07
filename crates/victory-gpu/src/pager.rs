@@ -201,6 +201,11 @@ pub(crate) trait System: Send {
     /// The memory `[at, at + len)` was handed out and is given back now
     /// (what lies in it of the layer's ends: the pieces of buffers there).
     fn given_back(&mut self, at: usize, len: usize);
+    /// The committed pages `[at, at + len)` are about to be decommitted: what
+    /// the layer noted of them goes first (the texture copy-back's
+    /// `crate::texback::remapped`, the texture events' `crate::texevents`),
+    /// for they are other memory's at their next hand-out.
+    fn remapped(&mut self, at: usize, len: usize);
 }
 
 /// The title's lock, held while this lives.
@@ -277,14 +282,14 @@ impl System for Host {
             return false;
         }
         crate::watch::title_memory_allocated(at, len);
+        // (Build plan part A3: fresh pages, an event of the textures placed there; one load without the part.)
+        crate::texevents::written(at, len, crate::texevents::Event::HandedOut);
         true
     }
 
     fn decommit(&mut self, at: usize, len: usize) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-        // What the layer noted of the memory goes first: the address is
-        // other memory's at its next hand-out.
-        crate::texback::remapped(at, len);
+        // (What the layer noted of the memory went first: `State::decommit`.)
         crate::watch::title_memory_freed(at, len);
         let started = std::time::Instant::now();
         // SAFETY: pages of the arena's reservation that nothing is handed
@@ -310,6 +315,12 @@ impl System for Host {
 
     fn given_back(&mut self, at: usize, len: usize) {
         crate::pieces::released(at, len);
+    }
+
+    fn remapped(&mut self, at: usize, len: usize) {
+        crate::texback::remapped(at, len);
+        // (Build plan part A3: the arena gave it back, an event of the textures there; one load without the part.)
+        crate::texevents::unmapped(at, len);
     }
 }
 
@@ -541,6 +552,9 @@ impl State {
     /// committed, and a later hand-out's commit finds them so.
     fn decommit(&mut self, page: u32, pages: u32) {
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        // What the layer noted of the memory goes first: the address is
+        // other memory's at its next hand-out.
+        self.sys.remapped(at, len);
         if self.sys.decommit(at, len) {
             add(DECOMMITS, 1);
             add(DECOMMITTED_BYTES, len as u64);
@@ -914,6 +928,24 @@ fn trim(st: &mut State, t: &dyn Counters, at: usize, size: u64, kept: u16) {
     }
 }
 
+// ----- The stream pool's counter, fed by the layer (build plan part A3) -----
+
+/// The layer streams in `bytes` of mip levels in the title's place: added to the title's stream-pool counter, as the
+/// title's mip code added them when it was the title's (`g_mem_stream_pool_used`, under the title's lock; the peak
+/// kept). Once the title's mip streaming is replaced (the pager's full mode, with larp's mip replacement: not ported),
+/// the title's code no longer counts the levels, and its release (`xmem_stream_pool_release`) still takes each off.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fed_in(t: &dyn Counters, bytes: u64) {
+    t.set_used(t.used().wrapping_add(bytes));
+    t.peak();
+}
+
+/// The layer lets `bytes` of mip levels go in the title's place: taken off the title's counter ([`fed_in`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fed_out(t: &dyn Counters, bytes: u64) {
+    t.set_used(t.used().wrapping_sub(bytes));
+}
+
 /// Something the allocator was asked that does not match what it holds:
 /// said loudly (the first [`SAID`] of them), counted for the line.
 fn breach(what: std::fmt::Arguments) {
@@ -1024,6 +1056,13 @@ fn line(c: &[u64; COUNTS], now: Now, used: u64, budget: u64, breaches: u64) -> S
 /// The title presented: a line every [`LINE_PRESENTS`] presents while the
 /// arena is open (the allocator's, then the pieces').
 pub(crate) fn presented() {
+    // (The build plan's readback objects, part A4, and textures by events, part A3: their lines every 300 presents
+    // while there is anything to say.)
+    crate::copyback::presented();
+    crate::texevents::presented();
+    crate::slotfree::presented();
+    #[cfg(windows)]
+    crate::cardmem::presented();
     if !open_now() || !(PRESENTS.fetch_add(1, Relaxed) + 1).is_multiple_of(LINE_PRESENTS) {
         return;
     }
@@ -1090,6 +1129,8 @@ mod tests {
         commits: Vec<(usize, usize)>,
         decommits: Vec<(usize, usize)>,
         given_back: Vec<(usize, usize)>,
+        /// What was said remapped, in order with the decommits: (at, len, whether it was decommitted before).
+        remapped: Vec<(usize, usize, bool)>,
         /// Ranges a storage read still writes.
         in_flight: Vec<(usize, usize)>,
         /// Commits refused from this many on (none by default).
@@ -1123,6 +1164,11 @@ mod tests {
         }
         fn given_back(&mut self, at: usize, len: usize) {
             self.0.lock().unwrap().given_back.push((at, len));
+        }
+        fn remapped(&mut self, at: usize, len: usize) {
+            let mut log = self.0.lock().unwrap();
+            let before = log.decommits.iter().any(|&(a, n)| a < at + len && at < a + n);
+            log.remapped.push((at, len, before));
         }
     }
 
@@ -1159,6 +1205,56 @@ mod tests {
     fn free(st: &mut State, t: &Title, m: &mut [u8]) {
         // SAFETY: as above.
         unsafe { free_map_in(st, t, m.as_mut_ptr()) }
+    }
+
+    /// A decommit says the pages remapped first (`crate::texback::remapped` in the host's system), before they go:
+    /// every decommitted range, none twice (the plan's row: decommit calls it, with a fake).
+    #[test]
+    fn a_decommit_says_the_pages_remapped_before_they_go() {
+        let (mut st, log) = arena(64);
+        let t = Title::with_budget(64 * PAGE as u64);
+        let mut m = map(&[3 * PAGE as u64], &[100], 0);
+        assert!(alloc(&mut st, &t, &mut m));
+        assert!(log.lock().unwrap().remapped.is_empty(), "nothing at a hand-out");
+        free(&mut st, &t, &mut m);
+        let log = log.lock().unwrap();
+        let said: Vec<(usize, usize)> = log.remapped.iter().map(|&(a, n, _)| (a, n)).collect();
+        assert_eq!(said, log.decommits, "every decommitted range, in order");
+        assert!(log.remapped.iter().all(|&(_, _, before)| !before), "said before the decommit");
+        // Negative control: a block that rests under a read is not decommitted, and not said remapped yet.
+        drop(log);
+        let (mut st, log) = arena(8);
+        let mut m = map(&[2 * PAGE as u64], &[], 0);
+        assert!(alloc(&mut st, &t, &mut m));
+        log.lock().unwrap().in_flight.push((BASE, 8));
+        free(&mut st, &t, &mut m);
+        assert!(log.lock().unwrap().remapped.is_empty(), "resting: still committed, nothing said");
+    }
+
+    /// The plan's row: the layer feeds the title's stream-pool counter for the levels it streams once the title's mip
+    /// code is replaced. A stream-in and its stream-out balance, and so does a stream-in the title's own release takes
+    /// off; negative control: with the feed removed, the title's release drifts the counter below what is held.
+    #[test]
+    fn the_stream_pool_counter_balances_with_the_feed_and_drifts_without_it() {
+        let t = Title::with_budget(64 * PAGE as u64);
+        let held = 5 * PAGE as u64;
+        t.set_used(held);
+        // The title's `xmem_stream_pool_release(bytes)`: the counter less the bytes.
+        let title_release = |t: &Title, bytes: u64| t.set_used(t.used().wrapping_sub(bytes));
+        fed_in(&t, 3 * PAGE as u64);
+        assert_eq!(t.used(), held + 3 * PAGE as u64);
+        assert_eq!(t.peak.get(), t.used(), "the peak kept");
+        fed_out(&t, 3 * PAGE as u64);
+        assert_eq!(t.used(), held, "a stream-in and its stream-out balance");
+        fed_in(&t, PAGE as u64);
+        title_release(&t, PAGE as u64);
+        assert_eq!(t.used(), held, "and so does one the title's own release gives back");
+        // The feed removed: the level streamed in is not counted, and the title's release still takes it off.
+        title_release(&t, PAGE as u64);
+        assert_eq!(t.used(), held - PAGE as u64, "it drifts below what is held");
+        let empty = Title::with_budget(PAGE as u64);
+        title_release(&empty, PAGE as u64);
+        assert_eq!(empty.used(), 0u64.wrapping_sub(PAGE as u64), "past zero it wraps, as the title's u64 would");
     }
 
     #[test]

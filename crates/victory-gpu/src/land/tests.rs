@@ -615,3 +615,14 @@ fn beside_other_work_a_panic_waits_for_the_calls() {
     });
     assert_eq!(n.load(Ordering::Relaxed), 190);
 }
+
+/// Build plan part A4: a readback object leaves landing on tier 1 only; on tier 3 (the part off) it is landed as
+/// before (negative control).
+#[test]
+fn readback_objects_leave_landing_on_tier_1_only() {
+    assert!(!readback_lands(1));
+    assert!(readback_lands(3), "the tracked path: landed as before");
+    // The part off is tier 3 by the tiers' rule.
+    assert!(readback_lands(crate::tiers::tier_from(crate::tiers::Class::Readbacks, false, false)));
+    assert!(!readback_lands(crate::tiers::tier_from(crate::tiers::Class::Readbacks, true, false)));
+}

@@ -788,6 +788,14 @@ unsafe fn piece_at(
     dwords * 4
 }
 
+/// Whether what shaders write into a readback object (build plan part A4) is landed in title memory by the flight
+/// that wrote it, for the class's tier: on tier 3 (`VICTORY_COPYBACK` off) as every declared write, as before; on
+/// tier 1 the object leaves landing (its copy is the card's only, `crate::finals::take`) and is copied back at the
+/// title's read lock instead (`crate::copyback`).
+pub(crate) fn readback_lands(tier: u8) -> bool {
+    tier != 1
+}
+
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title
 /// memory end: offset and bytes.
 fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, usize)) {

@@ -1188,7 +1188,7 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         if let Some((at, len)) = address_destination(&job.request) {
-            crate::stream_dest::ended(at, len);
+            crate::stream_dest::finished(at, len, result.is_ok());
         }
         #[cfg(feature = "diagnostics")]
         victory_gpu::re_mem::storage_finished(

@@ -6689,6 +6689,20 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     }
 }
 
+/// The copy-back at a title's read lock (build plan part A4, `crate::copyback`): waits until submission `number` and
+/// every one before it have finished, so that every flight in the air that wrote the object has run (one host queue).
+/// At once if they have. From a title thread that holds none of our locks, as [`land_before_remap`].
+pub(crate) fn wait_finished(number: u64) {
+    if FINISHED.load(Ordering::Acquire) >= number || !late() {
+        return;
+    }
+    if relay() {
+        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= number);
+    } else {
+        settle_now(WHY_SYNC);
+    }
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -9419,6 +9433,8 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // (Build plan part A4: the readback objects its lists write, `crate::copyback`; one load without the part.)
+        crate::copyback::submitting(this_submission, runs.iter().map(|run| run.list.as_raw() as usize));
         let started = std::time::Instant::now();
         ahead.part(14);
         #[cfg(feature = "diagnostics")]

@@ -208,16 +208,16 @@ mod check;
 /// Title addresses to the copies that live as long as the process (part B2, `VICTORY_ADDR_MAP`).
 #[allow(dead_code)]
 mod addrmap;
-/// The streamed finals class (part A3, `VICTORY_TEXTURES`; larp port).
-mod streamed;
+/// The streamed finals class (part A3, `VICTORY_TEXTURES`; larp port): where the front end tells the pager's chunks.
+pub mod streamed;
 /// The texture heap (part A3; larp port).
 mod texheap;
-/// Frees of the title's view pool (part A3; larp port).
-mod slotfree;
-/// The budget of the card's memory (part A3; larp port).
-mod cardmem;
-/// Textures' state from the title's events only (part A3; larp port).
-mod texevents;
+/// Frees of the title's view pool (part A3; larp port): where the front end tells them.
+pub mod slotfree;
+/// The budget of the card's memory (part A3; larp port): the texture detail the front end's band choice applies.
+pub mod cardmem;
+/// Textures' state from the title's events only (part A3; larp port): where the front end tells the events it hears.
+pub mod texevents;
 /// Mip levels on the card under handles (part A3; larp port).
 mod mips;
 /// Readback objects and copy-backs at the title's read locks (part A4, `VICTORY_COPYBACK`; larp port).

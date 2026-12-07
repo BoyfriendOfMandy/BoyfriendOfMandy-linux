@@ -15,6 +15,8 @@
 //!   to its release (`crate::wcheap`). Its own registry: its host copy is the card's only (nothing snapshotted,
 //!   compared or put back), so only that copy takes these ranges, once at its creation's generation and again at
 //!   each close of a write lock on it; a write lock's opening does not end them, nor does a write of ours.
+//! - [`Class::Streamed`] (`VICTORY_TEXTURES=1`, build plan part A3): a streamed resource's physical chunk, from its
+//!   placement to its release (`crate::streamed`).
 //!
 //! A final range has a generation no other range has had. A new event over a final range replaces it; the class's
 //! own ends end it. A host copy (`crate::shadow::Shadow`, its [`Held`]) takes the bytes of a final range from title
@@ -59,10 +61,12 @@ pub(crate) enum Class {
     Object = 1,
     /// A buffer the GPU owns (`crate::wcheap`, `VICTORY_TAKEN_RINGS`).
     Taken = 2,
+    /// A streamed resource's physical chunk (`crate::streamed`, `VICTORY_TEXTURES`, build plan part A3).
+    Streamed = 3,
 }
 
-pub(crate) const CLASSES: usize = 3;
-const ALL: [Class; CLASSES] = [Class::WcHeap, Class::Object, Class::Taken];
+pub(crate) const CLASSES: usize = 4;
+const ALL: [Class; CLASSES] = [Class::WcHeap, Class::Object, Class::Taken, Class::Streamed];
 
 /// Why final ranges stopped being final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +298,7 @@ pub(crate) fn class_now(class: Class) -> bool {
         Class::WcHeap => crate::larp_part!("VICTORY_FINALS"),
         Class::Object => crate::larp_part!("VICTORY_BUFOBJ"),
         Class::Taken => true,
+        Class::Streamed => crate::streamed::on(),
     }
 }
 
@@ -768,7 +773,7 @@ fn class_line(class: Class, c: &[u64; counts::N], now: (u64, u64), frames: u64, 
     format!(
         "{}{}: now {} final ({:.1} MB); made final {:.1} ({:.2} MB); brought up once {:.1} pieces ({:.2} MB); passed over \
          unasked {:.1} pieces ({:.2} MB); refreshes known unchanged without asking {:.1} ({:.2} MB); ended: {}",
-        ["write-combined heap", "buffer objects", "taken"][class as usize],
+        ["write-combined heap", "buffer objects", "taken", "streamed chunks"][class as usize],
         if on { "" } else { " (off now: as before)" },
         now.0,
         now.1 as f64 / 1e6,
@@ -800,12 +805,13 @@ pub(crate) fn presented() {
         })
         .collect();
     tracing::info!(
-        "finals (larp port: VICTORY_FINALS, VICTORY_BUFOBJ, VICTORY_TAKEN_RINGS), per frame over {} presents: {}; {}; \
-         {}; since the start {} writes of ours or of the kernel into taken buffers (a title copy placed on the card counts too, a file read there would not reach the card)",
+        "finals (larp port: VICTORY_FINALS, VICTORY_BUFOBJ, VICTORY_TAKEN_RINGS, VICTORY_TEXTURES), per frame over {} \
+         presents: {}; {}; {}; {}; since the start {} writes of ours or of the kernel into taken buffers (a title copy placed on the card counts too, a file read there would not reach the card)",
         LINE_PRESENTS,
         parts[0],
         parts[1],
         parts[2],
+        parts[3],
         counts::ever(counts::EVER_TAKEN_WRITES),
     );
     tracing::info!("{}", crate::wcheap::line(LINE_PRESENTS));
@@ -958,7 +964,7 @@ pub(crate) mod check {
             let (chain, depth) = f.check.chain;
             let frames: Vec<String> = chain[..usize::from(depth).min(6)].iter().map(|o| format!("+{o:#x}")).collect();
             tracing::warn!(
-                class = ["write-combined heap", "buffer objects", "taken"][f.class as usize],
+                class = ["write-combined heap", "buffer objects", "taken", "streamed chunks"][f.class as usize],
                 address = format_args!("{:#x}", f.start),
                 buffer = format_args!("{:#x}", f.origin),
                 size = f.end - f.start,

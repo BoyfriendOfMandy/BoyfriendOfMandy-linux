@@ -433,7 +433,8 @@ mod tests {
                 "flush hook".into(),
             );
             if pager {
-                for (name, s) in crate::pager::sites() {
+                // (The group's full mode, build plan part A3: its own sites and the readback's destination.)
+                for (name, s) in crate::pager::full_sites() {
                     site(s, format!("pager {name}"));
                 }
             } else {
