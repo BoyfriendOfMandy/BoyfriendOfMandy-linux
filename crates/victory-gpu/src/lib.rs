@@ -222,9 +222,11 @@ mod texevents;
 mod mips;
 /// Readback objects and copy-backs at the title's read locks (part A4, `VICTORY_COPYBACK`; larp port).
 mod copyback;
-/// Tables described at the title's fill (part B1, `VICTORY_TABLES`; larp port).
-mod tablefill;
-/// The cached tables' end at the title's list begin and kick (part B1; larp port).
+/// Tables described at the title's fill (part B1, `VICTORY_TABLES`; larp port): the front end tells the fills and
+/// where the persistent tables are (victory-hle `tables_front`).
+pub mod tablefill;
+/// The described tables' end at the title's list begin and kick (part B1).
+#[cfg_attr(not(windows), allow(dead_code))]
 mod fillclose;
 /// Waits left out between dispatches whose ranges do not meet (part D3, `VICTORY_BARRIER_ELIDE`).
 #[cfg_attr(not(windows), allow(dead_code))]

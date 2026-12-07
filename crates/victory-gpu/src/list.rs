@@ -820,6 +820,13 @@ extern "system" fn close(this: This) -> HRESULT {
         let state = unsafe { &(*this.cast::<List>()).state };
         state.lock().unwrap_or_else(|e| e.into_inner()).closed();
     }
+    // The title forgets its descriptor tables at a kick (`VICTORY_TABLES`, `crate::fillclose`).
+    #[cfg(windows)]
+    if crate::tablefill::on() && !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).kicked();
+    }
     // What this thread's recording retired, under one lock
     // (`crate::host::flush_retired`).
     #[cfg(windows)]

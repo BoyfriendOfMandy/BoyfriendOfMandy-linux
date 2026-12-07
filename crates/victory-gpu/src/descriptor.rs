@@ -17,6 +17,9 @@ pub(crate) mod blocks;
 pub(crate) mod host;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod census;
+/// Described tables turned into host slots (build plan part B1, `VICTORY_TABLES`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod stage;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -526,6 +529,8 @@ pub(crate) fn sync_heaps() {
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
+    // Records left to described tables (`VICTORY_TABLES`).
+    let mut left = 0u64;
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
@@ -546,13 +551,15 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        // The slots described tables cover (`VICTORY_TABLES`; none without it).
+        let covered = if crate::tablefill::on() { host.coverage() } else { None };
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
+                if host.copied_tabled(index, frame) || sync_leaves(covered, index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
@@ -639,6 +646,10 @@ pub(crate) fn sync_heaps() {
                     records
                 };
                 for &index in &changed {
+                    if sync_leaves(covered, index, frame) {
+                        out.left += 1;
+                        continue;
+                    }
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -694,6 +705,7 @@ pub(crate) fn sync_heaps() {
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
+            left += part.left;
             mirrored += part.make.len() as u64;
             wait.append(&mut part.wait);
             make.append(&mut part.make);
@@ -726,9 +738,62 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    if left > 0 {
+        crate::tablefill::add(crate::tablefill::N::SyncLeft, left);
+    }
     // Slots written since the last round whose textures wait for a pass:
     // one is asked for now (`VICTORY_TEXTURES_AT_ONCE`).
     host::round_over();
+}
+
+/// The title slots of a view heap that described tables cover (build plan part B1, `VICTORY_TABLES`): a draw that
+/// reads such a table makes what it reads in a range of host slots of its own (`stage`), not in the title's slots, so
+/// the heaps' sync ([`sync_heaps`]) leaves the records the title copies into them to the draws, as it leaves those
+/// of draws' tables made afresh (`host::HostHeap::copied_tabled`). A slot counts as covered for [`COVER_FRAMES`]
+/// frames after a described table was last made over it: a slot of the transient pages no described table takes any
+/// more goes back to the sync.
+///
+/// A stamp per slot: the frame plus one, in 32 bits (0: never covered).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Coverage(Box<[std::sync::atomic::AtomicU32]>);
+
+/// Frames for which a slot a described table was made over stays covered ([`Coverage`]).
+const COVER_FRAMES: u32 = 8;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Coverage {
+    /// For a heap of `count` slots, none covered.
+    pub(crate) fn new(count: u32) -> Self {
+        Coverage((0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+    }
+
+    /// A described table whose first slot is `first` was made in `frame`, its layout naming `entries` (each an
+    /// index from `first`, `crate::tablefill::INDEX`, with its class above): those slots are covered (those past the
+    /// heap are not).
+    pub(crate) fn cover(&self, first: u32, entries: &[u32], frame: u64) {
+        let stamp = (frame as u32).wrapping_add(1).max(1);
+        for &e in entries {
+            if let Some(slot) = first.checked_add(e & crate::tablefill::INDEX).and_then(|i| self.0.get(i as usize)) {
+                slot.store(stamp, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether slot `index` is covered in `frame`.
+    pub(crate) fn covers(&self, index: u32, frame: u64) -> bool {
+        let Some(slot) = self.0.get(index as usize) else {
+            return false;
+        };
+        let stamp = slot.load(std::sync::atomic::Ordering::Relaxed);
+        stamp != 0 && (frame as u32).wrapping_add(1).wrapping_sub(stamp) <= COVER_FRAMES
+    }
+}
+
+/// Whether the heaps' sync leaves the record in slot `index` to the described tables in `frame`: only where a
+/// coverage is kept (`VICTORY_TABLES`: none without the part, and then every slot is synced as before) and covers it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn sync_leaves(coverage: Option<&Coverage>, index: u32, frame: u64) -> bool {
+    coverage.is_some_and(|c| c.covers(index, frame))
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -778,6 +843,8 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// Records left to described tables ([`sync_leaves`]).
+    left: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -836,6 +903,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::tablefill::line(frames);
     let [twins, moved, lost, biased] =
         [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
@@ -1234,6 +1302,8 @@ struct Views {
     /// with the generation each was made at: past [`ownerless_cap`] the
     /// oldest is freed, so they cannot grow for the whole run.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// With the table published ([`ViewTable::published`]): the entries made or freed since they were last published.
+    changed: Option<Vec<u32>>,
 }
 
 /// The shapes of views of placed memory, and where each is. Shapes are only
@@ -1241,6 +1311,8 @@ struct Views {
 struct ViewShapes {
     shapes: Vec<Shape>,
     shape_index: Lookup<Shape, u32>,
+    /// With the table published ([`ViewTable::published`]): the shapes added since they were last published.
+    changed: Option<Vec<u32>>,
 }
 
 /// A 64-bit hash for the tables of views with `VICTORY_VIEW_SHAPES_SPLIT=1`
@@ -1367,23 +1439,32 @@ impl<K: Ord + std::hash::Hash, V> Lookup<K, V> {
 }
 
 impl ViewShapes {
-    fn new(hashed: bool) -> Self {
+    fn new(hashed: bool, published: bool) -> Self {
         ViewShapes {
             shapes: Vec::new(),
             shape_index: Lookup::new(hashed),
+            changed: published.then(Vec::new),
         }
     }
 }
 
 impl Views {
-    fn new(hashed: bool) -> Self {
+    fn new(hashed: bool, published: bool) -> Self {
         Views {
             list: Vec::new(),
             index: Lookup::new(hashed),
             by_resource: Lookup::new(hashed),
             free: Vec::new(),
-            placed: ViewShapes::new(hashed),
+            placed: ViewShapes::new(hashed, published),
             ownerless: std::collections::VecDeque::new(),
+            changed: published.then(Vec::new),
+        }
+    }
+
+    /// Entry `i` was made or freed: published with the next [`ViewTable::publish`].
+    fn changed(&mut self, i: u32) {
+        if let Some(changed) = &mut self.changed {
+            changed.push(i);
         }
     }
 }
@@ -1412,6 +1493,19 @@ impl Views {
 /// lock's word in turn; whoever changes the table takes every gate. With or
 /// without the split.
 ///
+/// `VICTORY_VIEW_TABLE` ([`view_table`]; build plan part B5, off unless the
+/// part or `VICTORY_ARCH=new` asks): the readers of entries and shapes take
+/// no lock. Each entry is published as an immutable snapshot of its view and
+/// generation ([`published`]), replaced whole when the entry is made or
+/// freed, and let go only once no reader that began before the replacement
+/// may still read it (by epoch); each shape is published once, as it is
+/// added. A reader sees the old snapshot or the new one, never a mix, and a
+/// record whose generation is not the entry's own is refused as before. The
+/// writers keep the table's locks, and publish before they let them go, so a
+/// record written after a writer returned finds its view published. What a
+/// writer looks up before it writes (whether a view has an entry already,
+/// [`ViewTable::words_for`]) keeps its shared lock.
+///
 /// Records' words, the entries' numbers and generations, and the shapes'
 /// numbers are the same in every one of these ways
 /// (`the_split_table_answers_as_the_one_lock`).
@@ -1421,6 +1515,16 @@ struct ViewTable {
     /// them and nothing takes this lock.
     shapes: Shared<ViewShapes>,
     split: bool,
+    /// The entries and shapes as published for readers that take no lock
+    /// (`VICTORY_VIEW_TABLE`); none without it.
+    published: Option<Published>,
+}
+
+/// What a [`ViewTable`] publishes for readers that take no lock: each entry's
+/// view and generation, each shape.
+struct Published {
+    entries: published::Slots<(View, u32)>,
+    shapes: published::Slots<Shape>,
 }
 
 /// Whether the shapes of placed views have a lock of their own, the table's
@@ -1439,8 +1543,15 @@ fn view_gates() -> bool {
     crate::switch::on("VICTORY_VIEW_GATES")
 }
 
+/// Whether the table of views is read with no lock ([`ViewTable`]): `VICTORY_VIEW_TABLE=1` or `VICTORY_ARCH=new`
+/// (build plan part B5; its own `0` wins), read once when the table is made. Off by default: readers take its
+/// locks, as before.
+fn view_table() -> bool {
+    crate::larp_part_fixed!("VICTORY_VIEW_TABLE")
+}
+
 static TABLE: std::sync::LazyLock<ViewTable> =
-    std::sync::LazyLock::new(|| ViewTable::new(view_shapes_split(), view_gates()));
+    std::sync::LazyLock::new(|| ViewTable::with(view_shapes_split(), view_gates(), view_table()));
 
 /// A lock of the table of views taken shared: at once, or after a wait
 /// that is counted ([`waited`]).
@@ -1478,14 +1589,29 @@ impl std::ops::Deref for ShapesRead<'_> {
 /// What a walk over many records reads the table of views through, each
 /// lock taken at most once and only when a record needs it: the entries,
 /// and the shapes of placed views (under the entries' lock, or their own).
+///
+/// With the table published (`VICTORY_VIEW_TABLE`) the reader is in the
+/// table's epochs from its first look to its end ([`published::Pin`]): what
+/// it found stays readable while it lives, and it takes no lock.
 pub(crate) struct ViewsReader<'a> {
     table: &'a ViewTable,
     views: Option<SharedRead<'a, Views>>,
     shapes: Option<SharedRead<'a, ViewShapes>>,
+    /// Its way into the published table, once it looked (none inside: no
+    /// reader's place left, it reads under the locks).
+    pin: Option<Option<published::Pin>>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-impl ViewsReader<'_> {
+impl<'a> ViewsReader<'a> {
+    /// The published table, with this reader in its epochs.
+    fn published(&mut self) -> Option<&'a Published> {
+        let table: &'a ViewTable = self.table;
+        let published = table.published.as_ref()?;
+        self.pin.get_or_insert_with(published::Pin::new).as_ref()?;
+        Some(published)
+    }
+
     fn views(&mut self) -> &Views {
         let table = self.table;
         self.views.get_or_insert_with(|| table.views_read())
@@ -1502,6 +1628,15 @@ impl ViewsReader<'_> {
 
     /// Entry `i`'s view, if `generation` is still the entry's own.
     pub(crate) fn entry(&mut self, i: u32, generation: u32) -> Option<&View> {
+        if let Some(published) = self.published() {
+            // SAFETY: this reader is in the epochs while it lives, and the view
+            // is borrowed from it.
+            match unsafe { published.entries.get(i as usize) } {
+                published::Got::Here((view, current)) => return (*current == generation).then_some(view),
+                published::Got::Empty => return None,
+                published::Got::Beyond => {}
+            }
+        }
         let (view, current) = self.views().list.get(i as usize)?;
         (*current == generation).then_some(view)
     }
@@ -1509,12 +1644,22 @@ impl ViewsReader<'_> {
     /// The shape the record words `i` and `generation` of a placed view
     /// number.
     pub(crate) fn shape(&mut self, i: u32, generation: u32) -> Option<&Shape> {
-        self.shapes().shapes.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize)
+        let at = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
+        if let Some(published) = self.published() {
+            // SAFETY: as in `entry`; a shape is never replaced.
+            match unsafe { published.shapes.get(at) } {
+                published::Got::Here(shape) => return Some(shape),
+                published::Got::Empty => return None,
+                published::Got::Beyond => {}
+            }
+        }
+        self.shapes().shapes.get(at)
     }
 
     /// The view of placed memory the record words name.
     pub(crate) fn placed_of(&mut self, i: u32, generation: u32) -> Option<View> {
-        self.shapes().placed_of(i, generation)
+        let shape = *self.shape(i, generation)?;
+        Some(placed_view(&shape, i, generation))
     }
 }
 
@@ -1681,20 +1826,28 @@ impl ViewShapes {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        if let Some(changed) = &mut self.changed {
+            changed.push(at);
+        }
         Some(at)
     }
 
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_view(shape, i, generation))
     }
+}
+
+/// The view of placed memory of `shape` at the address the record words `i`
+/// and `generation` hold ([`placed_words`]).
+fn placed_view(&(unordered, resource, rest): &Shape, i: u32, generation: u32) -> View {
+    let address = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
 }
 
 impl Views {
@@ -1738,6 +1891,7 @@ impl Views {
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+        self.changed(i);
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
@@ -1758,6 +1912,7 @@ impl Views {
                     self.by_resource.or_default(r).push(i);
                 }
                 self.index.insert(view, i);
+                self.changed(i);
                 i
             }
         };
@@ -1766,11 +1921,76 @@ impl Views {
 }
 
 impl ViewTable {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(split: bool, gates: bool) -> Self {
+        Self::with(split, gates, false)
+    }
+
+    /// A table split or not, through gates or not, and published for readers
+    /// that take no lock or not (`VICTORY_VIEW_TABLE`).
+    fn with(split: bool, gates: bool, published: bool) -> Self {
         ViewTable {
-            views: Shared::new(Views::new(split), gates),
-            shapes: Shared::new(ViewShapes::new(split), gates),
+            views: Shared::new(Views::new(split, published), gates),
+            shapes: Shared::new(ViewShapes::new(split, published), gates),
             split,
+            published: published.then(|| Published { entries: published::Slots::new(), shapes: published::Slots::new() }),
+        }
+    }
+
+    /// The entries `views` made or freed, and the shapes it added (with the
+    /// shapes under its lock), published: by a writer, before it lets the
+    /// table go.
+    fn publish(&self, views: &mut Views) {
+        let Some(p) = &self.published else {
+            return;
+        };
+        let Views { list, changed, placed, .. } = views;
+        for i in changed.iter_mut().flat_map(|c| c.drain(..)) {
+            if let Some(entry) = list.get(i as usize) {
+                p.entries.set(i as usize, entry.clone(), &published::DOMAIN);
+            }
+        }
+        self.publish_shapes(placed);
+        published::DOMAIN.collect_some();
+    }
+
+    /// The shapes `shapes` added, published (as [`ViewTable::publish`]).
+    fn publish_shapes(&self, shapes: &mut ViewShapes) {
+        let Some(p) = &self.published else {
+            return;
+        };
+        let ViewShapes { shapes: list, changed, .. } = shapes;
+        for at in changed.iter_mut().flat_map(|c| c.drain(..)) {
+            if let Some(shape) = list.get(at as usize) {
+                p.shapes.set(at as usize, *shape, &published::DOMAIN);
+            }
+        }
+    }
+
+    /// Entry `i`'s view if `generation` is still its own, read with no lock
+    /// (`VICTORY_VIEW_TABLE`); `None` where that cannot be (the table not
+    /// published, no reader's place left, an entry past those published).
+    fn published_entry(&self, i: u32, generation: u32) -> Option<Option<View>> {
+        let p = self.published.as_ref()?;
+        let _in = published::Pin::new()?;
+        // SAFETY: this thread is in the epochs until `_in` goes.
+        match unsafe { p.entries.get(i as usize) } {
+            published::Got::Here((view, current)) => Some((*current == generation).then(|| view.clone())),
+            published::Got::Empty => Some(None),
+            published::Got::Beyond => None,
+        }
+    }
+
+    /// The view of placed memory the record words name, read with no lock (as
+    /// [`ViewTable::published_entry`]).
+    fn published_placed(&self, i: u32, generation: u32) -> Option<Option<View>> {
+        let p = self.published.as_ref()?;
+        let _in = published::Pin::new()?;
+        // SAFETY: as above.
+        match unsafe { p.shapes.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize) } {
+            published::Got::Here(shape) => Some(Some(placed_view(shape, i, generation))),
+            published::Got::Empty => Some(None),
+            published::Got::Beyond => None,
         }
     }
 
@@ -1794,9 +2014,15 @@ impl ViewTable {
     /// with the shapes taken alone.
     fn shape_made(&self, shape: Shape) -> Option<u32> {
         if self.split {
-            alone(&self.shapes).shape(shape)
+            let mut shapes = alone(&self.shapes);
+            let made = shapes.shape(shape);
+            self.publish_shapes(&mut shapes);
+            made
         } else {
-            self.views_write().placed.shape(shape)
+            let mut views = self.views_write();
+            let made = views.placed.shape(shape);
+            self.publish(&mut views);
+            made
         }
     }
 
@@ -1806,6 +2032,7 @@ impl ViewTable {
             table: self,
             views: None,
             shapes: None,
+            pin: None,
         }
     }
 
@@ -1840,7 +2067,10 @@ impl ViewTable {
         if let Some(words) = self.views_read().entry_of(&view) {
             return words;
         }
-        self.views_write().entry(view)
+        let mut views = self.views_write();
+        let words = views.entry(view);
+        self.publish(&mut views);
+        words
     }
 
     /// The views naming `resource` go stale ([`forget`]).
@@ -1870,7 +2100,9 @@ impl ViewTable {
             // The view's other resource (a counter) keeps a stale entry, which
             // `forget` of that resource skips.
             views.free.push(i);
+            views.changed(i);
         }
+        self.publish(&mut views);
     }
 
     /// The view the record words `i` and `generation` name: the one they hold
@@ -1878,12 +2110,20 @@ impl ViewTable {
     fn view_at(&self, i: u32, generation: u32) -> Option<View> {
         match generation >> KIND_SHIFT {
             0 => {
+                if let Some(found) = self.published_entry(i, generation) {
+                    return found;
+                }
                 let views = self.views_read();
                 let (view, current) = views.list.get(i as usize)?;
                 (*current == generation).then(|| view.clone())
             }
             CONSTANT => Some(constant_of(i, generation)),
-            PLACED => self.shapes_read().placed_of(i, generation),
+            PLACED => {
+                if let Some(found) = self.published_placed(i, generation) {
+                    return found;
+                }
+                self.shapes_read().placed_of(i, generation)
+            }
             _ => None,
         }
     }
@@ -2236,6 +2476,10 @@ fn record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    // A persistent table written (`VICTORY_TABLES`): its description is found again.
+    if crate::tablefill::on() {
+        crate::tablefill::written(handle, 32);
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2476,6 +2720,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        // Persistent tables written (`VICTORY_TABLES`): their descriptions are found again.
+        if crate::tablefill::on() {
+            crate::tablefill::written(dst, len);
+        }
         #[cfg(windows)]
         mirror_range(dst, count, step);
     }
@@ -2660,6 +2908,282 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// A shader-visible view heap of `count` slots in memory of its own, for tests.
+#[cfg(test)]
+pub(crate) fn test_view_heap(count: u32) -> This {
+    // (The plain description, with nothing after it that looks like a placement.)
+    let descs = [HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 }, HeapDesc { kind: 0, count: 0, flags: 0, nodes: 0 }];
+    let mut out = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), descs.as_ptr(), &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
+}
+
+/// The title writes `view` at `handle`, as its view creations do, for tests.
+#[cfg(test)]
+pub(crate) fn test_record(handle: u64, view: View) {
+    record(handle, view);
+}
+
+/// The table of views as published for readers that take no lock (`VICTORY_VIEW_TABLE`, build plan part B5;
+/// [`ViewTable`]): slots of immutable snapshots, each replaced whole by the one writer of its table, and the epochs by
+/// which a replaced snapshot is let go only once no reader may still read it.
+///
+/// A reader says it is in ([`Domain::enter`]): it writes the epoch it began in, on a line of memory of its own, and
+/// reads whatever snapshots it finds until it says it is out ([`Domain::leave`]). A writer puts the new snapshot in
+/// the slot, then retires the old one under the epoch it moves on from ([`Domain::retire`]). The old one is let go
+/// ([`Domain::collect`]) once every reader in began in a later epoch: a reader that began after the epoch moved found
+/// the new snapshot (the slot's write, the epoch's move, a reader's word and its reads of slots are all in one order),
+/// and one that was in before keeps the old one until it leaves. Nothing a reader does writes memory another thread
+/// writes.
+mod published {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+    use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
+
+    /// Readers that can be in at once: a thread past them reads under the table's locks, as before.
+    pub(super) const READERS: usize = 256;
+    /// Retired snapshots a writer lets pile up before it looks at the readers ([`Domain::collect_some`]).
+    const COLLECT_AT: usize = 32;
+
+    /// A reader's word: the epoch it began in, 0 while it is out. On lines of its own (the processor fetches the
+    /// neighbouring line along).
+    #[repr(align(128))]
+    struct Word(AtomicU64);
+
+    /// The epochs, the readers' words, and the snapshots retired and not let go yet (with the epoch each was retired
+    /// under).
+    pub(super) struct Domain {
+        epoch: AtomicU64,
+        readers: [Word; READERS],
+        taken: [AtomicBool; READERS],
+        retired: Mutex<Vec<(u64, Box<dyn Send>)>>,
+    }
+
+    /// The domain of the layer's tables of views; a thread's reader place in it is its own for its life ([`Pin`]).
+    pub(super) static DOMAIN: Domain = Domain::new();
+
+    impl Domain {
+        pub(super) const fn new() -> Self {
+            Domain {
+                epoch: AtomicU64::new(1),
+                readers: [const { Word(AtomicU64::new(0)) }; READERS],
+                taken: [const { AtomicBool::new(false) }; READERS],
+                retired: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// A reader's place nobody has, now this caller's; none if all are taken.
+        pub(super) fn claim(&self) -> Option<usize> {
+            (0..READERS).find(|&i| self.taken[i].compare_exchange(false, true, AcqRel, Relaxed).is_ok())
+        }
+
+        /// The reader's place `reader` is given back (its thread ends).
+        pub(super) fn give_back(&self, reader: usize) {
+            self.readers[reader].0.store(0, Release);
+            self.taken[reader].store(false, Release);
+        }
+
+        /// Reader `reader` is in: what it reads from now on stays until it leaves.
+        pub(super) fn enter(&self, reader: usize) {
+            let epoch = self.epoch.load(SeqCst);
+            self.readers[reader].0.store(epoch, SeqCst);
+        }
+
+        /// Reader `reader` is out: it holds no snapshot.
+        pub(super) fn leave(&self, reader: usize) {
+            self.readers[reader].0.store(0, Release);
+        }
+
+        /// `old`, a snapshot no slot holds any more, is retired: let go once no reader may still read it.
+        pub(super) fn retire(&self, old: Box<dyn Send>) {
+            let epoch = self.epoch.fetch_add(1, SeqCst);
+            self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((epoch, old));
+        }
+
+        /// The snapshots retired before every reader that is in began, let go: how many.
+        pub(super) fn collect(&self) -> usize {
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            if retired.is_empty() {
+                return 0;
+            }
+            let oldest = self.readers.iter().map(|r| r.0.load(SeqCst)).filter(|&e| e != 0).min().unwrap_or(u64::MAX);
+            let before = retired.len();
+            retired.retain(|&(epoch, _)| epoch >= oldest);
+            before - retired.len()
+        }
+
+        /// [`Domain::collect`] once [`COLLECT_AT`] snapshots wait.
+        pub(super) fn collect_some(&self) {
+            let waiting = self.retired.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if waiting >= COLLECT_AT {
+                self.collect();
+            }
+        }
+
+        /// Snapshots retired and not let go yet.
+        #[cfg(test)]
+        pub(super) fn waiting(&self) -> usize {
+            self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    /// Slots in a chunk, and chunks.
+    const CHUNK_BITS: u32 = 10;
+    const CHUNK: usize = 1 << CHUNK_BITS;
+    const CHUNKS: usize = 1 << 12;
+
+    struct Chunk<T>([AtomicPtr<T>; CHUNK]);
+
+    /// Slots of snapshots, `CHUNKS * CHUNK` of them, the chunks made as the first of their slots is published and kept
+    /// until the slots go. One writer at a time (the table's lock).
+    pub(super) struct Slots<T> {
+        chunks: Box<[AtomicPtr<Chunk<T>>]>,
+    }
+
+    /// What a slot holds for a reader.
+    pub(super) enum Got<'a, T> {
+        Here(&'a T),
+        /// Nothing published there.
+        Empty,
+        /// Past the slots: the reader asks the table under its lock.
+        Beyond,
+    }
+
+    impl<T: Send + 'static> Slots<T> {
+        pub(super) fn new() -> Self {
+            Slots { chunks: (0..CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect() }
+        }
+
+        /// Slot `i` as published.
+        ///
+        /// # Safety
+        /// The caller is a reader that is in ([`Domain::enter`]) in the domain the slots retire into, and stays in
+        /// while it holds what it found.
+        pub(super) unsafe fn get(&self, i: usize) -> Got<'_, T> {
+            let Some(chunk) = self.chunks.get(i >> CHUNK_BITS) else {
+                return Got::Beyond;
+            };
+            let chunk = chunk.load(SeqCst);
+            if chunk.is_null() {
+                return Got::Empty;
+            }
+            // SAFETY: a chunk lives as long as the slots.
+            let at = unsafe { &(*chunk).0[i & (CHUNK - 1)] }.load(SeqCst);
+            if at.is_null() {
+                return Got::Empty;
+            }
+            // SAFETY: a published snapshot, let go only once this reader is out (by the caller).
+            Got::Here(unsafe { &*at })
+        }
+
+        /// Publishes `value` at slot `i`, the snapshot it replaces retired into `domain`. By the slots' one writer.
+        /// False for a slot past the slots.
+        pub(super) fn set(&self, i: usize, value: T, domain: &Domain) -> bool {
+            let Some(top) = self.chunks.get(i >> CHUNK_BITS) else {
+                return false;
+            };
+            let mut chunk = top.load(Acquire);
+            if chunk.is_null() {
+                chunk = Box::into_raw(Box::new(Chunk(std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())))));
+                top.store(chunk, SeqCst);
+            }
+            // SAFETY: a chunk lives as long as the slots.
+            let old = unsafe { &(*chunk).0[i & (CHUNK - 1)] }.swap(Box::into_raw(Box::new(value)), SeqCst);
+            if !old.is_null() {
+                // SAFETY: made by `Box::into_raw` above, and no slot holds it now.
+                domain.retire(unsafe { Box::from_raw(old) });
+            }
+            true
+        }
+    }
+
+    impl<T> Drop for Slots<T> {
+        fn drop(&mut self) {
+            for chunk in self.chunks.iter() {
+                let chunk = chunk.load(Acquire);
+                if chunk.is_null() {
+                    continue;
+                }
+                // SAFETY: made by `Box::into_raw`; nothing reads the slots once they go.
+                let chunk = unsafe { Box::from_raw(chunk) };
+                for at in chunk.0.iter() {
+                    let at = at.load(Acquire);
+                    if !at.is_null() {
+                        // SAFETY: as above.
+                        drop(unsafe { Box::from_raw(at) });
+                    }
+                }
+            }
+        }
+    }
+
+    /// A thread's reader place in [`DOMAIN`], and how many [`Pin`]s it holds.
+    struct Mine {
+        reader: Cell<Option<usize>>,
+        refused: Cell<bool>,
+        depth: Cell<u32>,
+    }
+
+    impl Drop for Mine {
+        fn drop(&mut self) {
+            if let Some(reader) = self.reader.get() {
+                DOMAIN.give_back(reader);
+            }
+        }
+    }
+
+    thread_local! {
+        static MINE: Mine = const { Mine { reader: Cell::new(None), refused: Cell::new(false), depth: Cell::new(0) } };
+    }
+
+    /// The calling thread in [`DOMAIN`] while this lives: in at the first, out with the last. None if no reader's
+    /// place was left for the thread (it reads under the locks).
+    pub(super) struct Pin {
+        reader: usize,
+        /// Left on its thread.
+        _here: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Pin {
+        pub(super) fn new() -> Option<Pin> {
+            MINE.try_with(|mine| {
+                let reader = match mine.reader.get() {
+                    Some(reader) => reader,
+                    None if mine.refused.get() => return None,
+                    None => {
+                        let Some(reader) = DOMAIN.claim() else {
+                            mine.refused.set(true);
+                            return None;
+                        };
+                        mine.reader.set(Some(reader));
+                        reader
+                    }
+                };
+                if mine.depth.get() == 0 {
+                    DOMAIN.enter(reader);
+                }
+                mine.depth.set(mine.depth.get() + 1);
+                Some(Pin { reader, _here: std::marker::PhantomData })
+            })
+            .ok()
+            .flatten()
+        }
+    }
+
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            let _ = MINE.try_with(|mine| {
+                let depth = mine.depth.get().saturating_sub(1);
+                mine.depth.set(depth);
+                if depth == 0 {
+                    DOMAIN.leave(self.reader);
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2696,6 +3220,9 @@ mod tests {
             the_table_answers_as_the_one_lock(ViewTable::new(true, gates));
         }
         the_table_answers_as_the_one_lock(ViewTable::new(false, true));
+        // Published for readers that take no lock (`VICTORY_VIEW_TABLE`), split or not.
+        the_table_answers_as_the_one_lock(ViewTable::with(false, false, true));
+        the_table_answers_as_the_one_lock(ViewTable::with(true, true, true));
     }
 
     fn the_table_answers_as_the_one_lock(split: ViewTable) {
@@ -2775,8 +3302,10 @@ mod tests {
     fn the_table_of_views_holds_with_threads_reading_writing_and_forgetting() {
         const THREADS: usize = 6;
         const SHAPES: u32 = 24;
-        for (split, gates) in [(false, false), (true, false), (false, true), (true, true)] {
-            let table = ViewTable::new(split, gates);
+        for (split, gates, published) in
+            [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, true, true)]
+        {
+            let table = ViewTable::with(split, gates, published);
             let shape_words: Vec<Vec<[u32; 2]>> = std::thread::scope(|scope| {
                 let threads: Vec<_> = (0..THREADS)
                     .map(|t| {
@@ -2837,7 +3366,8 @@ mod tests {
                     .collect();
                 threads.into_iter().map(|t| t.join().expect("no thread failed")).collect()
             });
-            assert!(shape_words.iter().all(|words| *words == shape_words[0]), "split {split}, gates {gates}: a shape has one number");
+            let what = format!("split {split}, gates {gates}, published {published}");
+            assert!(shape_words.iter().all(|words| *words == shape_words[0]), "{what}: a shape has one number");
             let shapes = table.shapes_read();
             assert_eq!(shapes.shapes.len(), if inline() { SHAPES as usize } else { 0 }, "split {split}, gates {gates}");
             drop(shapes);
@@ -2846,8 +3376,178 @@ mod tests {
             let views = table.views_read();
             for (i, (view, _)) in views.list.iter().enumerate() {
                 let named = views.index.get(view) == Some(&(i as u32));
-                assert_ne!(named, views.free.contains(&(i as u32)), "split {split}, gates {gates}: entry {i} is named or free");
+                assert_ne!(named, views.free.contains(&(i as u32)), "{what}: entry {i} is named or free");
             }
+            // What is published is what the table holds, entry by entry.
+            if let Some(p) = &table.published {
+                let _in = published::Pin::new().expect("a reader's place");
+                for (i, entry) in views.list.iter().enumerate() {
+                    // SAFETY: in, until `_in` goes.
+                    let published::Got::Here(snapshot) = (unsafe { p.entries.get(i) }) else {
+                        panic!("{what}: entry {i} not published");
+                    };
+                    assert_eq!(snapshot, entry, "{what}: entry {i}");
+                }
+            }
+        }
+    }
+
+    /// A snapshot that counts when it is let go, and says whether it is whole (its four words alike).
+    struct Snap([u64; 4], std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Snap {
+        fn new(v: u64, gone: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Snap([v; 4], gone.clone())
+        }
+        /// Its value, checked whole.
+        fn value(&self) -> u64 {
+            assert!(self.0.iter().all(|&w| w == self.0[0]), "a whole snapshot: {:?}", self.0);
+            self.0[0]
+        }
+    }
+
+    impl Drop for Snap {
+        fn drop(&mut self) {
+            self.0 = [u64::MAX - 1, 0, 1, 2];
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The value a reader finds at slot 0, if any.
+    fn found(slots: &published::Slots<Snap>) -> Option<u64> {
+        // SAFETY: the tests call this between a reader's enter and leave.
+        match unsafe { slots.get(0) } {
+            published::Got::Here(snap) => Some(snap.value()),
+            _ => None,
+        }
+    }
+
+    /// Publishing and reading stepped by hand (`VICTORY_VIEW_TABLE`, the build plan's part B5): a reader before a
+    /// publish sees the old snapshot, one in during it keeps the old one whole until it leaves (it is not let go
+    /// while the reader is in, however often the writer collects), one that comes in after sees the new; a reader in
+    /// since after the retire does not hold the old one back; with no reader in, all is let go.
+    #[test]
+    fn publish_and_read_stepped_by_hand_each_see_one_whole_snapshot() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let domain: &'static published::Domain = Box::leak(Box::new(published::Domain::new()));
+        let slots = published::Slots::<Snap>::new();
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (a, b) = (domain.claim().unwrap(), domain.claim().unwrap());
+        assert_ne!(a, b);
+        assert!(slots.set(0, Snap::new(1, &gone), domain));
+        // Before.
+        domain.enter(a);
+        assert_eq!(found(&slots), Some(1));
+        domain.leave(a);
+        // During: `a` holds snapshot 1 while the writer replaces it.
+        domain.enter(a);
+        // SAFETY: `a` is in until it leaves below.
+        let held = match unsafe { slots.get(0) } {
+            published::Got::Here(snap) => snap,
+            _ => panic!("published"),
+        };
+        assert!(slots.set(0, Snap::new(2, &gone), domain));
+        assert_eq!(domain.waiting(), 1, "retired");
+        assert_eq!(domain.collect(), 0, "a reader that was in before may still read it");
+        assert_eq!(held.value(), 1, "whole, not let go");
+        assert_eq!(found(&slots), Some(2), "a look after the publish finds the new one");
+        // `b` comes in after the retire: it holds nothing back of what was retired before.
+        domain.enter(b);
+        assert_eq!(found(&slots), Some(2));
+        assert_eq!(domain.collect(), 0, "`a` is still in");
+        assert_eq!(held.value(), 1);
+        assert_eq!(gone.load(SeqCst), 0);
+        domain.leave(a);
+        assert_eq!(domain.collect(), 1, "`a` left: only `b`, which came in after, is in");
+        assert_eq!(gone.load(SeqCst), 1);
+        // After.
+        assert_eq!(found(&slots), Some(2));
+        domain.leave(b);
+        domain.enter(a);
+        assert_eq!(found(&slots), Some(2));
+        domain.leave(a);
+        // A publish with nobody in is let go at the next collect.
+        assert!(slots.set(0, Snap::new(3, &gone), domain));
+        assert_eq!(domain.collect(), 1);
+        assert_eq!(gone.load(SeqCst), 2);
+        // A slot never published is empty; one past the slots sends the reader to the locks.
+        domain.enter(a);
+        // SAFETY: in.
+        assert!(matches!(unsafe { slots.get(1) }, published::Got::Empty));
+        // SAFETY: in.
+        assert!(matches!(unsafe { slots.get(usize::MAX >> 1) }, published::Got::Beyond));
+        domain.leave(a);
+        assert!(!slots.set(usize::MAX >> 1, Snap::new(4, &gone), domain), "past the slots");
+        drop(slots);
+        assert_eq!(gone.load(SeqCst), 4, "the slots' own go with them (and the one refused)");
+        domain.give_back(a);
+        assert_eq!(domain.claim(), Some(a), "a place given back is taken again");
+    }
+
+    /// A record of an entry freed and made again for another view is refused: its generation is not the entry's own
+    /// (`VICTORY_VIEW_TABLE`, read with no lock); the new record names the new view.
+    #[test]
+    fn a_stale_generation_is_refused_after_its_slot_is_reused() {
+        let table = ViewTable::with(false, false, true);
+        let first = View::Shader(0x7700_0000, Some([1; 10]));
+        let [i, generation] = table.words_for(first.clone());
+        assert_eq!(table.view_at(i, generation), Some(first));
+        table.forget(0x7700_0000);
+        assert_eq!(table.view_at(i, generation), None, "freed");
+        let second = View::Shader(0x7700_0040, Some([2; 10]));
+        let words = table.words_for(second.clone());
+        assert_eq!(words[0], i, "the entry is made again");
+        assert_ne!(words[1], generation);
+        assert_eq!(table.view_at(i, generation), None, "the old record is refused");
+        assert_eq!(table.view_at(words[0], words[1]), Some(second));
+    }
+
+    /// A reader that found a view keeps reading it whole while a writer frees its entry and makes it again for another
+    /// view (on the same thread: the reader takes no lock a writer waits for); once the reader is gone the old record is
+    /// refused and the new one found.
+    #[test]
+    fn a_reader_keeps_what_it_found_while_the_entry_is_made_again() {
+        let table = ViewTable::with(true, false, true);
+        let first = View::Unordered(0x7800_0000, 0, Some([3; 10]));
+        let [i, generation] = table.words_for(first.clone());
+        let mut reader = table.reader();
+        let found = reader.entry(i, generation).expect("published");
+        table.forget(0x7800_0000);
+        let second = View::Shader(0x7800_0040, Some([4; 10]));
+        let words = table.words_for(second.clone());
+        assert_eq!(words[0], i);
+        // Many writes, so that the writer collects what it retired.
+        for n in 0..(2 * 32) {
+            let other = View::Shader(0x7900_0000 + n * 0x40, None);
+            table.words_for(other);
+            table.forget(0x7900_0000 + n * 0x40);
+        }
+        assert_eq!(found, &first, "whole while the reader lives");
+        drop(reader);
+        assert_eq!(table.view_at(i, generation), None);
+        assert_eq!(table.view_at(words[0], words[1]), Some(second));
+    }
+
+    /// The decision (`VICTORY_VIEW_TABLE`): a published table's readers read the published snapshots, not the table
+    /// under its lock (negative control: with entry `i`'s snapshot one of no generation, the published table answers
+    /// none where the table holds the view); a table not published (the switch off) reads under its lock, as before.
+    #[test]
+    fn readers_of_a_published_table_read_the_snapshots() {
+        let view = View::Shader(0x7a00_0000, Some([5; 10]));
+        let placed = placed_view(7, 0xd_0000_4000);
+        for publish in [false, true] {
+            let table = ViewTable::with(false, false, publish);
+            assert_eq!(table.published.is_some(), publish);
+            let [i, generation] = table.words_for(view.clone());
+            let [pi, pg] = table.words_for(placed.clone());
+            if let Some(p) = &table.published {
+                // (The table's one writer is this thread.)
+                p.entries.set(i as usize, (View::Constant(0, 0), 0), &published::DOMAIN);
+            }
+            let answer = table.view_at(i, generation);
+            assert_eq!(answer, (!publish).then(|| view.clone()), "publish {publish}");
+            assert_eq!(table.reader().entry(i, generation).cloned(), (!publish).then(|| view.clone()));
+            assert_eq!(table.view_at(pi, pg), Some(placed.clone()), "placed views are published too");
         }
     }
 
@@ -3179,7 +3879,7 @@ mod tests {
     #[test]
     fn ownerless_entries_are_capped() {
         for hashed in [false, true] {
-            ownerless_entries_are_capped_in(Views::new(hashed));
+            ownerless_entries_are_capped_in(Views::new(hashed, false));
         }
     }
 
@@ -3360,6 +4060,32 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// The heaps' sync and described tables (`VICTORY_TABLES`, the coverage decision): with nothing described (no
+    /// coverage kept: the part off, or no described table made yet) every slot is synced; a slot a described table's
+    /// layout names is left to the draws for a few frames after the table was last made over it, then synced again;
+    /// slots the layout does not name, and entries past the heap, are synced.
+    #[test]
+    fn the_sync_leaves_only_slots_a_described_table_covers() {
+        use crate::tablefill::{CBV, CLASS_SHIFT, UAV};
+        assert!((0..64).all(|i| !sync_leaves(None, i, 100)), "nothing described: everything synced");
+        let c = Coverage::new(16);
+        assert!((0..16).all(|i| !sync_leaves(Some(&c), i, 0)), "nothing covered yet");
+        // A table from slot 4 naming its entries 0, 2 (a constant view) and 3 (unordered), and one past the heap.
+        c.cover(4, &[0, 2 | CBV << CLASS_SHIFT, 3 | UAV << CLASS_SHIFT, 30], 100);
+        for i in [4, 6, 7] {
+            assert!(sync_leaves(Some(&c), i, 100), "slot {i}");
+        }
+        for i in [3, 5, 8, 34] {
+            assert!(!sync_leaves(Some(&c), i, 100), "slot {i}: not named");
+        }
+        assert!(sync_leaves(Some(&c), 4, 100 + u64::from(COVER_FRAMES)), "for a few frames");
+        assert!(!sync_leaves(Some(&c), 4, 101 + u64::from(COVER_FRAMES)), "then synced again");
+        // Made again: covered again.
+        c.cover(4, &[0], 200);
+        assert!(sync_leaves(Some(&c), 4, 200));
+        assert!(!sync_leaves(Some(&c), 6, 200), "not named by the table made now");
     }
 }
 

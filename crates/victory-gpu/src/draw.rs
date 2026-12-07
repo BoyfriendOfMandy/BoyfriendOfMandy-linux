@@ -46,6 +46,7 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
+use crate::tablefill::Described;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1232,6 +1233,8 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// What describes the table each root slot has (`VICTORY_TABLES`, `crate::descriptor::stage`; empty without it).
+    stage: crate::descriptor::stage::Stage,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
     /// [`State::rebinds`] and the host pipeline at the last binding, for what the next finds changed
@@ -2441,6 +2444,17 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        // The title forgets its tables at a list's begin (`VICTORY_TABLES`, `crate::fillclose`).
+        if crate::tablefill::on() {
+            crate::fillclose::begun(&mut self.stage);
+        }
+    }
+
+    /// The title kicked the list (its close): its tables are forgotten (`VICTORY_TABLES`, `crate::fillclose`).
+    pub(crate) fn kicked(&mut self) {
+        if crate::tablefill::on() {
+            crate::fillclose::kicked(&mut self.stage);
+        }
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2533,8 +2547,22 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // The fill this thread made of the table just before, if any (`crate::tablefill`; none without
+        // `VICTORY_TABLES`, nor on a thread of ours that translates a list written down: the title's call took it).
+        let fill = crate::tablefill::noted(handle);
+        self.set_table_filled(compute, slot, handle, fill);
+    }
+
+    /// [`State::set_table`] with `fill`, the fill the title's thread made of the table just before the bind
+    /// (`crate::list::thin` writes it down with the bind): the root slot takes what describes the table
+    /// (`VICTORY_TABLES`, `crate::descriptor::stage`).
+    pub(crate) fn set_table_filled(&mut self, compute: bool, slot: u32, handle: u64, fill: Option<crate::tablefill::Fill>) {
+        if crate::tablefill::on() {
+            self.stage.bound(compute, slot, handle, fill);
+        }
         let changed = set(self.roots(compute), slot, Root::Table(handle));
-        self.rebound(OTHERS, changed);
+        // A table filled again at the address it had is another table (never without `VICTORY_TABLES`).
+        self.rebound(OTHERS, changed || fill.is_some());
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -6126,6 +6154,14 @@ impl State {
         );
     }
 
+    /// Today's path for the table of group `g` of `plan`: each entry the stage reads made in the title's slot, in the
+    /// order the stage declares them ([`State::table_entry`]).
+    fn table_entries(&self, list: &HostList, plan: &TablePlan, g: usize, compute: bool) {
+        for &(_, e) in plan.direct.iter().filter(|d| d.0 == g) {
+            self.table_entry(list, &plan.groups[g].entries[e], compute);
+        }
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -6221,6 +6257,28 @@ impl State {
                 }
             }
         }
+        // Tables described at the title's fill (`VICTORY_TABLES`, `crate::descriptor::stage`): each becomes a range
+        // of host slots of its own, found again by the key its description kept, and bound with one value. One that
+        // today's path reads in the title's own slots is made a range too (`forced`), and takes that path again where
+        // the range cannot be made. Not while a draw writes an aliased view's source or aliased views are read in
+        // place: the keys of such tables say more than their records.
+        let describing = crate::tablefill::on() && !check_cast_conflict && !crate::texture::alias_cast();
+        let mut forced = [0u64; 4];
+        if describing {
+            for group in &plan.groups {
+                let slot = group.slot;
+                if !selected_slot(&fresh, slot)
+                    && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                    && self.stage.described(compute, slot, table) != Described::None
+                    && self.heap_of(table).is_some_and(|heap| {
+                        !heap.samplers() && (table - heap.start).is_multiple_of(32) && heap.host().is_some()
+                    })
+                {
+                    fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                    forced[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
+            }
+        }
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
@@ -6228,7 +6286,7 @@ impl State {
             }
         }
         let mut made = Few::default();
-        for group in &plan.groups {
+        for (g, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
@@ -6267,12 +6325,25 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                // A described table today's path reads in place: that path.
+                if selected_slot(&forced, slot) {
+                    self.table_entries(list, plan, g, compute);
+                }
                 continue;
+            }
+            let described = if describing { self.stage.described(compute, slot, table) } else { Described::None };
+            match described {
+                Described::None => {}
+                Described::Transient(_) => crate::tablefill::add(crate::tablefill::N::Transient, 1),
+                Described::Persistent(_) => crate::tablefill::add(crate::tablefill::N::Persistent, 1),
             }
             // The table and what its entries hold (record words); with
             // `VICTORY_ALIAS_CAST=1`, also the host copy each aliased view
-            // reads in place, or that it reads its own for this draw.
-            let key = {
+            // reads in place, or that it reads its own for this draw. A
+            // described table's is found at the first bind of its
+            // description and kept for the later ones, which read nothing of
+            // the table (`crate::descriptor::stage`).
+            let records = || {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
@@ -6294,7 +6365,12 @@ impl State {
                         }
                     }
                 }
-                (table, n, h.0)
+                h.0
+            };
+            let key = if described == Described::None {
+                (table, n, records())
+            } else {
+                (table, n, self.stage.key(compute, slot, n, records))
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {
@@ -6348,6 +6424,13 @@ impl State {
             let Some(first) =
                 dynamic_slots(&mut self.slot_blocks, &mut self.dynamic, std::ptr::from_ref(heap) as usize, host, n)
             else {
+                // A described table today's path reads in place: that path,
+                // not dropped.
+                if selected_slot(&forced, slot) {
+                    crate::tablefill::add(crate::tablefill::N::NoRoom, 1);
+                    self.table_entries(list, plan, g, compute);
+                    continue;
+                }
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -6357,6 +6440,16 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            // A described table's title slots are its range's: the heaps' sync
+            // leaves them to the draws.
+            if described != Described::None {
+                if selected_slot(&forced, slot) {
+                    crate::tablefill::add(crate::tablefill::N::Made, 1);
+                }
+                if let Some(title) = title_first {
+                    host.cover_described(title, self.stage.entries(compute, slot), crate::frame::current());
+                }
+            }
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -9756,5 +9849,136 @@ void main(uint3 g : SV_GroupID) {
         }
         assert_eq!(seen[0], [10 + 11, 20 + 21], "each with its own root constants");
         assert_eq!(seen[1], [0, 2 * (20 + 21)], "without: the run takes the next one's");
+    }
+}
+
+/// Tables described at the title's fill (`VICTORY_TABLES`, build plan part B1) on the host's device (WARP or the
+/// runner's adapter in CI; nothing without a device): a table of two raw views of a title buffer, read by a program of
+/// ours through the root table each path gives.
+#[cfg(test)]
+mod described_tests {
+    use super::*;
+
+    /// Reads two raw views through a table and writes their first 16 words each.
+    const READ: &str = "#define RS \"DescriptorTable(SRV(t0, numDescriptors=2)), UAV(u0)\"\n\
+        ByteAddressBuffer t[2] : register(t0);\n\
+        RWByteAddressBuffer o : register(u0);\n\
+        [RootSignature(RS)]\n\
+        [numthreads(1, 1, 1)]\n\
+        void main() {\n\
+            for (uint i = 0; i < 16; i++) { o.Store(4 * i, t[0].Load(4 * i)); o.Store(64 + 4 * i, t[1].Load(4 * i)); }\n\
+        }\n";
+
+    /// How the table is bound: by today's path (the part off), described by a fill told just before the bind, or with
+    /// the part on and no fill told.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Bind {
+        Today,
+        Described,
+        Unnoted,
+    }
+
+    /// What the program read through the table bound as `bind`, and the host slot the table began at; `None` without
+    /// a device. The table: title slots 8 and 9 of a view heap of 64, raw views of words 0 to 15 and 16 to 31 of a
+    /// title buffer.
+    fn read_through(bind: Bind) -> Option<(u32, Vec<u32>)> {
+        use windows::core::s;
+        let host = crate::host::host()?;
+        let heap_object = crate::descriptor::test_view_heap(64);
+        let heap = crate::descriptor::heap(heap_object);
+        let host_heap = heap.host()?;
+        let buffer = crate::resource::test_buffer(256);
+        let (bytes, _) = crate::resource::buffer_bytes(buffer)?;
+        for i in 0..64u32 {
+            // SAFETY: the buffer's 256 bytes of title memory.
+            unsafe { bytes.cast::<u32>().add(i as usize).write(0xb000 + i) };
+        }
+        // Raw views (R32_TYPELESS, a buffer, the raw flag) of 16 words from word `first`.
+        let raw = |first: u32| View::Shader(buffer as usize, Some([39, 1, 5768, 0, first, 0, 16, 0, 1, 0]));
+        let table = heap.handle(8)?;
+        crate::descriptor::test_record(table, raw(0));
+        crate::descriptor::test_record(heap.handle(9)?, raw(16));
+        let used = |offset: u32, register: u32| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: register,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        let plan = TablePlan::new(&[used(0, 0), used(8, 1)], &[]);
+        let _on = crate::tablefill::OnForTest::set(bind != Bind::Today);
+        let layout = crate::tablefill::tests::layout(2, [0, 2, 0, 0, 0, 0], &[0, 1 << 16]);
+        let mut state = State::default();
+        state.heaps[0] = heap_object as usize;
+        if bind == Bind::Described {
+            crate::tablefill::filled(table, layout.as_ptr() as u64);
+        }
+        state.set_table(true, 0, table);
+        let code = crate::host::compile(READ, s!("main"), s!("cs_5_1")).expect("the test's program compiles");
+        let (out, out_at) = host.shared_buffer(128)?;
+        // SAFETY: the shared buffer's 128 bytes.
+        unsafe { std::ptr::write_bytes(out_at, 0, 128) };
+        let list = host.new_list().ok()?;
+        // SAFETY: an open list; the heap, the root signature, the pipeline and the buffer live through the run.
+        let first = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pipeline: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .ok()?;
+            list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+            let made = state.tables(&list, &plan, true);
+            let first = made.iter().find(|m| m.0 == 0).map_or(heap.index(table)?, |m| m.1 / 32);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(first));
+            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.keep(&root);
+            list.keep(&pipeline);
+            first
+        };
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: `execute` waited for the card; 32 words.
+        let words = unsafe { std::slice::from_raw_parts(out_at.cast::<u32>(), 32) }.to_vec();
+        drop(state);
+        Some((first, words))
+    }
+
+    fn expected() -> Vec<u32> {
+        (0..32).map(|i| 0xb000 + i).collect()
+    }
+
+    /// A draw through a described table reads what today's path reads (the same views, in a range of host slots of
+    /// its own, bound with one value).
+    #[test]
+    fn warp_a_draw_through_a_described_table_reads_the_same() {
+        let Some((today_first, today)) = read_through(Bind::Today) else {
+            return; // no host device
+        };
+        let (first, described) = read_through(Bind::Described).expect("the device of the run before");
+        assert_eq!(today_first, 8, "today's path reads the title's own slots");
+        assert_ne!(first, 8, "a described table is a range of host slots of its own");
+        assert_eq!(today, expected());
+        assert_eq!(described, today);
+    }
+
+    /// Negative control: with the part on, a table no fill described takes today's path (not dropped) and reads the
+    /// same.
+    #[test]
+    fn warp_an_undescribed_table_draws_through_todays_path() {
+        let Some((first, read)) = read_through(Bind::Unnoted) else {
+            return; // no host device
+        };
+        assert_eq!(first, 8, "the title's own slots: today's path");
+        assert_eq!(read, expected());
     }
 }
