@@ -297,7 +297,8 @@ pub(crate) struct Window {
     /// others counts over the window, written a frame.
     pub(crate) arch: [u64; 8],
     /// Time the build plan's parts take (`crate::tiers::window_spent`), ms over the window: the fed heap's drain
-    /// ahead of submissions, the copy queue's sends, the described tables (summed over the list threads).
+    /// ahead of submissions, the copy queue's sends, binding descriptor tables by either path (summed over the list
+    /// threads).
     pub(crate) arch_ms: [f64; 3],
     /// Counted beside the kernel calls on memory, over the window.
     pub(crate) counted: Counted,

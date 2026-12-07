@@ -268,7 +268,8 @@ pub(crate) enum Spent {
     FeedDrain,
     /// Sends through the copy queue, straight ones and staged (A2).
     CopySend,
-    /// Tables described and bound from their cache (B1), summed over the list threads.
+    /// Binding descriptor tables, by today's path or described at the title's fill (B1), summed over the list threads
+    /// (timed only while the frame log is written), so the two can be compared.
     Tables,
 }
 

@@ -3226,7 +3226,13 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            // (The time binding tables takes, either path, for the frame log's `tables_ms`: only while it is
+            // written.)
+            let timing = crate::framelog::windows_on().then(std::time::Instant::now);
             let made = self.tables(list, &t.tables, compute);
+            if let Some(since) = timing {
+                crate::tiers::spent(crate::tiers::Spent::Tables, since);
+            }
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");

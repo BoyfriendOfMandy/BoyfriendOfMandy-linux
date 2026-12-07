@@ -27,11 +27,11 @@ def write_run(d, *, card=True, own=True, threads=True, framelog=True, list_pct=3
     if framelog:
         columns = ["at_s", "frames", "fps", "frame_ms", "line_busy_ms", "line_wait_lists_ms", "plan_ms", "ask_ms",
                    "refresh_ms", "send_ms", "title_present_ms", "protect_ms", "guards_wait_ms", "card_idle_ms",
-                   "feed_drain_ms", "tier1_mb", "indirect_merged_n"]
+                   "feed_drain_ms", "tables_ms", "tier1_mb", "indirect_merged_n"]
         with open(os.path.join(d, "play-x.framelog.csv"), "w") as f:
             f.write(",".join(columns) + "\n")
             for s in range(1, 81):
-                values = [s, 20, 20, 50.0, 30.0, 3.0, 3.5, 6.0, 12.0, 0.2, 18.0, 4.0, 9.0, 18.9, 0.4, 174, 12]
+                values = [s, 20, 20, 50.0, 30.0, 3.0, 3.5, 6.0, 12.0, 0.2, 18.0, 4.0, 9.0, 18.9, 0.4, 7.5, 174, 12]
                 f.write(",".join(str(v) for v in values) + "\n")
     if threads:
         with open(os.path.join(d, "play-x.threads.csv"), "w") as f:
@@ -60,6 +60,7 @@ class Lanes(unittest.TestCase):
         self.assertEqual(by[("xl", "translates lists (8 threads)")], [18.75, "D"])
         self.assertEqual(by[("sub", "refreshes")], [12.0, "M"])
         self.assertEqual(by[("sub", "drains the fed heap's notes")], [0.4, "M"])
+        self.assertEqual(by[("xl", "binds tables")], [7.5, "M"])
         self.assertEqual(by[("gpu", "working")], [24.2, "M"])
         self.assertEqual(by[("gpu", "between submissions")], [18.9, "M"])
         self.assertEqual(by[("gpu", "our preludes")], [2.0, "M"])
@@ -86,8 +87,8 @@ class Lanes(unittest.TestCase):
         self.assertIn("the card's own stamps (VICTORY_CARD_SPANS=1)", result["missing"])
         self.assertIn("our own lists' stamps (VICTORY_OWN_STAMPS=1)", result["missing"])
         self.assertIn("the threads file (FRAMES=1)", result["missing"])
-        lanes_seen = {s[0] for s in result["steps"]}
-        self.assertNotIn("xl", lanes_seen)
+        names = {(s[0], s[1].split(" (")[0]) for s in result["steps"]}
+        self.assertNotIn(("xl", "translates lists"), names, "no thread's share without the threads file")
         # Without the card's stamps, the card's idle time from the per-second log.
         self.assertIn(("gpu", "idle, waits for us"), {(s[0], s[1]) for s in result["steps"]})
 

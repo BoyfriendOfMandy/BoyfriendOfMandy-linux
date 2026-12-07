@@ -7497,7 +7497,7 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     // (Build plan part B2: nor does the address map name anything there; a copy of another tier that it named is
-    // named again at its next answer from today's path. Nothing without the map.)
+    // named again at its next answer from today's path, `held::hold`. Nothing without the map.)
     crate::addrmap::remove(at, end);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
