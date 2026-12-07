@@ -400,17 +400,29 @@ pub(crate) fn real() -> bool {
 
 thread_local! {
     /// The title queue whose submission this thread sends now: its list
-    /// type, and the submission a wait it passed relies on ([`for_title`]).
-    static TITLE: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+    /// type, the submission a wait it passed relies on, and the queue (its
+    /// address) ([`for_title`]).
+    static TITLE: std::cell::Cell<Option<(u32, u64, usize)>> = const { std::cell::Cell::new(None) };
+    /// The title queue (its address) whose submission this thread sends,
+    /// whatever its type is known as (0: none, ours).
+    static QUEUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs `send`, which sends a submission of a title queue whose lists are of
-/// type `kind`; `after` as in [`Ask::after`].
-pub(crate) fn for_title<R>(kind: Option<u32>, after: u64, send: impl FnOnce() -> R) -> R {
-    let was = TITLE.replace(kind.map(|k| (k, after)));
+/// Runs `send`, which sends a submission of title queue `queue` (its
+/// address) whose lists are of type `kind`; `after` as in [`Ask::after`].
+pub(crate) fn for_title<R>(queue: usize, kind: Option<u32>, after: u64, send: impl FnOnce() -> R) -> R {
+    let was = TITLE.replace(kind.map(|k| (k, after, queue)));
+    let was_queue = QUEUE.replace(queue);
     let sent = send();
     TITLE.set(was);
+    QUEUE.set(was_queue);
     sent
+}
+
+/// The title queue (its address) whose submission this thread sends; 0 for
+/// a submission of ours (build plan C2 tells flights by it, `crate::host`).
+pub(crate) fn title_queue() -> usize {
+    QUEUE.get()
 }
 
 /// The list type of the title queue whose submission this thread sends.
@@ -490,7 +502,7 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     textures.sort_unstable();
     textures.dedup();
     Probe {
-        title: TITLE.get(),
+        title: TITLE.get().map(|t| (t.0, t.1)),
         holds,
         textures,
         tiles: TILES.load(Relaxed),

@@ -1772,7 +1772,7 @@ mod tests {
                         let from = at(next);
                         Late::Write(from, crate::queue::Written::Value(7), 1 + next(0x400) as usize)
                     }
-                    1 => Late::Signal(0x1000, next(9)),
+                    1 => Late::Signal(0x1000, next(9), 0),
                     _ => {
                         let back: Vec<Declared> = (0..next(4))
                             .map(|_| {
@@ -1791,6 +1791,8 @@ mod tests {
                             number: 1,
                             fence: 1,
                             queue: 0,
+                            title: 0,
+                            told: false,
                             lists: Vec::new(),
                             order: Vec::new(),
                             card: None,

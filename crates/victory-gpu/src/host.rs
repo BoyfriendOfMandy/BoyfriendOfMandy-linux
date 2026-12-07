@@ -5404,7 +5404,8 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
 /// copies' pieces, microseconds of landing in all.
-static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Then, with the short path (build plan C2): flights told from their fence.
+static RELAY_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
@@ -5561,6 +5562,11 @@ struct Flight {
     fence: u64,
     /// The queue it ends on, by [`two_queues::Engine`] (0: the direct queue).
     queue: usize,
+    /// The title queue that submitted it (its address; 0: ours).
+    title: usize,
+    /// Told by the relay's short path ([`relay_short`]): its read-backs are
+    /// done and its bottom-of-pipe writes are no longer in the line.
+    told: bool,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -5585,8 +5591,10 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence (its address) signalled behind the flights before it, with
+    /// the value, by the title queue at the last place (its address; 0:
+    /// not known).
+    Signal(usize, u64, usize),
 }
 
 struct Line {
@@ -6340,7 +6348,7 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: usize, value: u64, queue: usize) -> bool {
     if !late() {
         return false;
     }
@@ -6348,7 +6356,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(fence, value, queue));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     #[cfg(feature = "diagnostics")]
@@ -6741,6 +6749,14 @@ fn relay_worker() {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
+    // The short path's wait for either of two flights, with events of its
+    // own: a fence's event set after the wait is over must not wake another.
+    // SAFETY: as above.
+    let short_events = unsafe { [CreateEventW(None, false, false, None), CreateEventW(None, false, false, None)] };
+    let [Ok(a), Ok(b)] = short_events else {
+        fail(format_args!("no events for the relay's short path"));
+    };
+    let short_events = [a, b];
     let mut fetch: Option<RelayFetch> = None;
     loop {
         let next = {
@@ -6792,7 +6808,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 for item in &items {
                     match item {
-                        Late::Signal(fence, value) => {
+                        Late::Signal(fence, value, _) => {
                             crate::fence_path::taken(crate::fence::value_address(*fence as crate::object::This), *value);
                         }
                         Late::Write(at, what, bytes) => {
@@ -6804,12 +6820,19 @@ fn relay_worker() {
                 host.relay_land(items, &mut fetch);
             }
             Err((queue, target)) => {
+                // Build plan C2: what may be told now, and a flight on the
+                // other host queue that may be told once it has run.
+                let other = if relay_short() { host.tell_short(&[]) } else { None };
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                let fence = host.fence_of(if queue == 1 { two_queues::Engine::Compute } else { two_queues::Engine::Direct });
-                // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(fence, target, event, "relay") };
+                let fence = host.fence_of(engine_at(queue));
+                match other.filter(|o| o.0 != queue) {
+                    // SAFETY: the host's fences and this thread's events.
+                    Some((q, value)) => unsafe { wait_either(fence, target, host.fence_of(engine_at(q)), value, short_events) },
+                    // SAFETY: the host's fence and this thread's event.
+                    None => unsafe { wait_host_fence(fence, target, event, "relay") },
+                }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -6975,6 +6998,10 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        if relay_short() {
+            tracing::info!("the relay's short path per frame (VICTORY_RELAY_SHORT): {:.1} flights told from their fence", r[5]);
+        }
+
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -7046,6 +7073,10 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod queues;
+mod plan_skip;
+mod short;
+use plan_skip::{PLAN_SKIPS, plan_skip, plan_skipped};
+use short::{Seen, engine_at, landing_seen, relay_short, wait_either};
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod upq;
@@ -7706,6 +7737,29 @@ impl Host {
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // Build plan C1 (`VICTORY_PLAN_SKIP`): nothing tracked, no plan. Where
+        // every range the plan would compare is on tier 1 or 2, the
+        // submission has no card plan for them: no first hashing ahead of the
+        // lists, no compare behind them, nothing to fetch. What changed is
+        // still sent up.
+        let (declared, looked) = if plan_skip() && !(declared.is_empty() && looked.is_empty()) {
+            let ranges = declared
+                .iter()
+                .flat_map(|(shadow, ranges)| {
+                    let start = shadow.span().0;
+                    ranges.iter().map(move |&(a, b)| (start + a as u64, (b - a) as u64))
+                })
+                .chain(looked.iter().map(|l| (l.0.span().0 + l.1 as u64, (l.2 - l.1) as u64)));
+            if plan_skipped(ranges, crate::addrmap::tier_now) {
+                PLAN_SKIPS[0].fetch_add(1, Ordering::Relaxed);
+                (Vec::new(), Vec::new())
+            } else {
+                PLAN_SKIPS[1].fetch_add(1, Ordering::Relaxed);
+                (declared, looked)
+            }
+        } else {
+            (declared, looked)
+        };
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -8485,6 +8539,8 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        // What is being landed waits, for the short path meanwhile.
+        let hand: Vec<Seen> = if relay_short() { items.iter().map(landing_seen).collect() } else { Vec::new() };
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -8522,6 +8578,8 @@ impl Host {
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
+                    // (Build plan C2: later flights told meanwhile.)
+                    self.tell_short(&hand);
                     if crate::land::on() {
                         let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
                         hand_back.look(crate::land::stat::SCAN_BESIDE);
@@ -8529,6 +8587,7 @@ impl Host {
                 });
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                self.tell_short(&hand);
                 #[cfg(feature = "diagnostics")]
                 crate::re_mem::relay_landed(flights.iter().flat_map(|f| f.back.iter()), landing);
                 stage.next("landing: ranges done with");
@@ -8555,8 +8614,11 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                    // (Told by the short path: its read-backs are done.)
+                    if !flight.told {
+                        for &i in &flight.order {
+                            read_backs(flight.lists[i].host());
+                        }
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -8574,7 +8636,7 @@ impl Host {
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
-                Late::Signal(fence, value) => {
+                Late::Signal(fence, value, _) => {
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -8863,6 +8925,8 @@ impl Host {
                 number: sent.number,
                 fence: sent.end.1,
                 queue: sent.end.0 as usize,
+                title: two_queues::title_queue(),
+                told: false,
                 lists,
                 order,
                 card: sent.card,
@@ -8919,6 +8983,8 @@ impl Host {
                 number,
                 fence: sent.end.1,
                 queue: sent.end.0 as usize,
+                title: 0,
+                told: false,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -9086,7 +9152,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value, _) => crate::fence::set(fence as crate::object::This, value),
                 }
             }
             if last > 0 {
@@ -13990,6 +14056,7 @@ impl Meter {
         let card_clock = card_clock_line(frames, ms);
         two_queues::line(frames);
         queues::line(frames);
+        plan_skip::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);

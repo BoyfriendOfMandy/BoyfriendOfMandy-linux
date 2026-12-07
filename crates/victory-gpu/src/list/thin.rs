@@ -29,6 +29,9 @@
 
 use super::*;
 use std::collections::VecDeque;
+
+mod cuts;
+use cuts::{Binding, CUTS, cut_here, cuts};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -107,6 +110,18 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
+    /// Build plan part B6 ([`cuts`]): the recordings of the parts the list
+    /// was cut into before the one being written, in order.
+    parts: Vec<Arc<Recording>>,
+    /// The binding state written down so far, as the calls that make it
+    /// ([`Binding`]); kept only with the part.
+    binding: Binding,
+    /// Queries begun and not ended: no cut falls among them.
+    queries: u32,
+    /// Words written into the part being written.
+    since: usize,
+    /// The pipeline the list was begun with (its reset's).
+    begun_with: u64,
 }
 
 impl Drop for Front {
@@ -123,8 +138,42 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            for part in &self.parts {
+                part.abandoned.store(true, Release);
+            }
         }
+        self.parts.clear();
+        self.binding.clear();
+        self.queries = 0;
+        self.since = 0;
         self.words.clear();
+    }
+
+    /// The list is cut here ([`cuts`]): the part being written is closed and
+    /// handed over, and the next begins as the list began, then makes the
+    /// binding state of here again.
+    fn cut(&mut self) {
+        let Some(recording) = self.recording.clone() else { return };
+        self.put_plain(CLOSE, &[]);
+        self.hand_over();
+        self.parts.push(recording.clone());
+        let next = Arc::new(Recording::new(recording.kind));
+        held(&LIVE).push(Arc::downgrade(&next));
+        self.recording = Some(next);
+        self.since = 0;
+        self.put_plain(RESET, &[self.begun_with]);
+        let state = self.binding.replay();
+        self.since += state.len();
+        self.words.extend_from_slice(&state);
+        CUTS.fetch_add(1, Relaxed);
+    }
+
+    /// [`Self::put`] of a call that is the cut's own: not noted, never cut,
+    /// not translated at the call.
+    fn put_plain(&mut self, op: u64, args: &[u64]) {
+        self.words.push(op | (args.len() as u64) << 16);
+        self.words.extend_from_slice(args);
+        self.since += 1 + args.len();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -142,6 +191,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.here = false;
+        self.begun_with = pipeline as u64;
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -166,6 +216,10 @@ impl Front {
                 other.caught_up();
             }
         }
+        // (Build plan B6: and the parts the list was cut into before.)
+        for part in &self.parts {
+            part.caught_up();
+        }
         recording.caught_up();
         STATS[5].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         self.here = true;
@@ -188,8 +242,19 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        // Build plan B6: the binding state written down, and a cut before a
+        // long part's next draw or dispatch.
+        let cutting = cuts();
+        if cutting && !self.here && cut_here(op, self.since, self.queries) {
+            self.cut();
+        }
+        let at = self.words.len();
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
+        if cutting {
+            self.since += 1 + args.len();
+            self.binding.noted(&self.words[at..]);
+        }
         if self.here {
             self.run_here();
         } else if self.words.len() >= CHUNK {
@@ -215,6 +280,12 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
+        // Build plan B6: the binding state written down (no call with things
+        // is a draw or dispatch: no cut here).
+        if cuts() {
+            self.since += 1 + len as usize;
+            self.binding.noted(&self.words[at..]);
+        }
         if self.here {
             self.run_here();
         } else if self.words.len() >= CHUNK {
@@ -505,12 +576,15 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     lists
         .iter()
         .filter(|l| !l.is_null())
-        .filter_map(|&l| {
+        .flat_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            // (Build plan B6: the parts it was cut into first, in order.)
+            let mut recordings = front.parts.clone();
+            recordings.extend(front.recording.clone());
+            recordings
         })
         .collect()
 }
@@ -534,6 +608,12 @@ pub(crate) fn line(frames: f64) -> (f64, f64) {
         s[5] / 1000.0,
         in_order()
     );
+    if cuts() {
+        tracing::info!(
+            "long lists cut into parts translated beside each other (VICTORY_LIST_CUTS): {:.1} cuts a frame",
+            CUTS.swap(0, Relaxed) as f64 / frames
+        );
+    }
     (s[0], s[1] / 1000.0)
 }
 
@@ -735,6 +815,21 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
+}
+/// `BeginQuery`: nothing is written down (queries are answered when resolved), but the list is not cut while one is
+/// open (build plan B6).
+extern "system" fn begin_query(this: This, _heap: This, _kind: u32, _index: u32) {
+    if !this.is_null() {
+        let front = front(this);
+        front.queries = front.queries.saturating_add(1);
+    }
+}
+/// `EndQuery` ([`begin_query`]).
+extern "system" fn end_query(this: This, _heap: This, _kind: u32, _index: u32) {
+    if !this.is_null() {
+        let front = front(this);
+        front.queries = front.queries.saturating_sub(1);
+    }
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
@@ -1040,7 +1135,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1057,6 +1152,8 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1209,7 +1306,8 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        // (28 and 29, the queries, are counted for the cuts, build plan B6: nothing is written down.)
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

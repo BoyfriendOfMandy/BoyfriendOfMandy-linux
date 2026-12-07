@@ -801,6 +801,26 @@ impl<W: Work> Lane<W> {
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
+/// Build plan part C3, chunked send (`VICTORY_CHUNKED_SEND`, read once; it
+/// needs `VICTORY_THIN=1`, [`crate::switch::prerequisites`]). A submission
+/// whose lists are translated on the list threads ([`Job::Lists`]) stood in
+/// the line until every one of them was translated, and went as one. With
+/// the part each host list goes to the line as soon as it, and every list
+/// before it, is translated: the submission goes in chunks, in its lists'
+/// order ([`ready_prefix`]), as a queue that runs them one after the other
+/// would. Its signals stand behind the last chunk, as they stood behind it.
+fn chunked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::larp_part_fixed!("VICTORY_CHUNKED_SEND") && crate::switch::prerequisites("VICTORY_CHUNKED_SEND"))
+}
+
+/// How many of `done` (whether each of a submission's lists is translated,
+/// in their order) go now ([`chunked`]): the ones before the first not done.
+/// A list done out of order waits for those before it.
+fn ready_prefix(done: impl IntoIterator<Item = bool>) -> usize {
+    done.into_iter().take_while(|&d| d).count()
+}
+
 /// What the title's queues put in the line.
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
@@ -818,8 +838,9 @@ enum Job {
     /// begin in the order, the signals given behind them, and what the parts'
     /// lists write, as far as it was looked at ([`crate::host::joinable`]).
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, crate::host::JoinedWrites),
-    /// A signal of the queue's.
-    Signal(usize, u64),
+    /// A signal of the queue's: the fence (its address), the value, the queue
+    /// (its address).
+    Signal(usize, u64, usize),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -859,13 +880,31 @@ impl Work for Job {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
-        let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        // Chunked: the lists translated so far, in order; the rest stand
+        // behind them as lists still being translated.
+        let ready = if chunked() {
+            // (Free once its first list is: it is, or is waited for here.)
+            if let Some(first) = recordings.first() {
+                first.wait();
+            }
+            ready_prefix(recordings.iter().map(|r| r.done())).max(1).min(recordings.len())
+        } else {
+            recordings.len()
+        };
+        let lists: Vec<This> = recordings[..ready].iter().map(|r| r.back()).collect();
+        let mut jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
-        QUEUED.fetch_add(runs, Relaxed);
-        QUEUED.fetch_sub(1, Relaxed);
         STATS[RUNS].fetch_add(runs, Relaxed);
+        if ready < recordings.len() {
+            STATS[CHUNKS].fetch_add(1, Relaxed);
+            // (The rest stands for the submission still.)
+            QUEUED.fetch_add(runs, Relaxed);
+            jobs.push(Job::Lists(queue, recordings[ready..].to_vec().into()));
+        } else {
+            QUEUED.fetch_add(runs, Relaxed);
+            QUEUED.fetch_sub(1, Relaxed);
+        }
         jobs
     }
 
@@ -923,6 +962,8 @@ impl Work for Job {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
+            // (Chunked: free once its first list is translated.)
+            Ask::Lists(recordings) if chunked() => recordings.first().is_none_or(|r| r.done()),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
     }
@@ -996,7 +1037,7 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(fence, value, _) => signals.push((fence, value)),
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals, known);
@@ -1037,7 +1078,7 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::host::two_queues::for_title(queue, super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 });
@@ -1049,20 +1090,20 @@ impl Work for Job {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::host::two_queues::for_title(queue, super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
                 });
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
+                    if !crate::host::late_signal(fence, value, queue) {
                         crate::fence::set(fence as This, value);
                     }
                 }
             }
-            Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
+            Job::Signal(fence, value, queue) => {
+                if !crate::host::late_signal(fence, value, queue) {
                     crate::fence::set(fence as This, value);
                 }
             }
@@ -1126,7 +1167,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// lists of submissions whose translation was done out of the line; what
 /// our thread stood waiting for lists still being translated; and what it
 /// worked by the kind of queue the work was for.
-static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1150,6 +1191,8 @@ const WAIT_LISTS: usize = 12;
 const BUSY_DIRECT: usize = 13;
 const BUSY_COMPUTE: usize = 14;
 const BUSY_COPY: usize = 15;
+/// Chunks a submission went in before its last ([`chunked`]).
+const CHUNKS: usize = 16;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1384,8 +1427,8 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
+    LANE.push_behind(this as usize, false, Job::Signal(fence, value, this as usize), || {
+        if !crate::host::late_signal(fence, value, this as usize) {
             crate::fence::set(fence as This, value);
         }
     });
@@ -1449,6 +1492,13 @@ pub(super) fn line(frames: f64) -> ([f64; 5], [f64; 3]) {
         ms(BUSY_COMPUTE),
         ms(BUSY_COPY)
     );
+    if chunked() {
+        tracing::info!(
+            "submissions went in chunks as their lists were translated (VICTORY_CHUNKED_SEND): {:.1} chunks a frame before their \
+             submission's last",
+            s[CHUNKS] / frames
+        );
+    }
     framelog_parts(&s, frames)
 }
 
@@ -1858,6 +1908,8 @@ mod tests {
     }
 
     fn the_line_counts_the_time_it_stands_for_lists_either_way(by_queue: bool) {
+        // (The chunked send's test folds too: one at a time.)
+        let _one = FOLDING.lock().unwrap_or_else(|e| e.into_inner());
         let lane: &'static Lane<F> = Box::leak(Box::new(Lane::by(by_queue)));
         std::thread::spawn(|| lane.serve());
         let log: Log = Default::default();
@@ -1887,6 +1939,105 @@ mod tests {
         assert!((25_000..2_000_000).contains(&stood), "stood {stood} us of the 50 ms for lists");
     }
 
+    /// Tests whose lanes stand for lists being translated, which
+    /// [`WAIT_LISTS`] counts: one at a time.
+    static FOLDING: Mutex<()> = Mutex::new(());
+
+    /// A job of the chunked send's test: a submission whose lists are
+    /// translated each when its flag is set, which goes in chunks
+    /// ([`ready_prefix`], as `Job::Lists` with the part) or whole (as
+    /// without it); and one list's submission.
+    enum C {
+        Lists(bool, Vec<(Arc<std::sync::atomic::AtomicBool>, &'static str)>, Log),
+        Run(&'static str, Log),
+    }
+
+    impl Work for C {
+        type Ask = (bool, Vec<Arc<std::sync::atomic::AtomicBool>>);
+        fn ask(&self) -> Option<Self::Ask> {
+            match self {
+                C::Lists(chunked, lists, _) => Some((*chunked, lists.iter().map(|l| l.0.clone()).collect())),
+                C::Run(..) => None,
+            }
+        }
+        fn met((chunked, flags): &Self::Ask) -> bool {
+            let done = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(std::sync::atomic::Ordering::SeqCst);
+            if *chunked { flags.first().is_none_or(done) } else { flags.iter().all(done) }
+        }
+        fn shows(&self) -> bool {
+            false
+        }
+        fn runs(&self) -> bool {
+            true
+        }
+        fn folded(&self) -> bool {
+            matches!(self, C::Lists(..))
+        }
+        fn unfold(self) -> Vec<C> {
+            let C::Lists(chunked, mut lists, log) = self else {
+                return vec![self];
+            };
+            let ready = if chunked {
+                ready_prefix(lists.iter().map(|l| l.0.load(std::sync::atomic::Ordering::SeqCst))).max(1)
+            } else {
+                lists.len()
+            };
+            let rest = lists.split_off(ready.min(lists.len()));
+            let mut jobs: Vec<C> = lists.into_iter().map(|(_, name)| C::Run(name, log.clone())).collect();
+            if !rest.is_empty() {
+                jobs.push(C::Lists(chunked, rest, log));
+            }
+            jobs
+        }
+        fn go(self, _forced: bool) {
+            if let C::Run(name, log) = self {
+                log.lock().unwrap().push(name.into());
+            }
+        }
+    }
+
+    /// Build plan C3: a submission's lists go in chunks as they are translated, each once every list before it is
+    /// (the third, translated first, waits for the second), and in their order. Negative control: whole, nothing goes
+    /// until every list is translated, and then in the same order.
+    #[test]
+    fn chunks_go_in_order_when_lists_finish_out_of_order() {
+        // (It stands for lists, which the counters' test counts: one at a time.)
+        let _one = FOLDING.lock().unwrap_or_else(|e| e.into_inner());
+        for chunked in [true, false] {
+            let lane: &'static Lane<C> = Box::leak(Box::new(Lane::by(false)));
+            std::thread::spawn(|| lane.serve());
+            let log: Log = Default::default();
+            let flags = [flag(false), flag(false), flag(false)];
+            let lists = vec![(flags[0].clone(), "a"), (flags[1].clone(), "b"), (flags[2].clone(), "c")];
+            lane.push(1, [C::Lists(chunked, lists, log.clone()), C::Run("after", log.clone())]);
+            let set = |i: usize| {
+                flags[i].store(true, std::sync::atomic::Ordering::SeqCst);
+                lane.wake();
+            };
+            let settle = || std::thread::sleep(Duration::from_millis(50));
+            let ran = || log.lock().unwrap().clone();
+            // The third translated first, then the first.
+            set(2);
+            settle();
+            assert!(ran().is_empty(), "nothing before the first list");
+            set(0);
+            settle();
+            if chunked {
+                assert_eq!(ran(), ["a"], "the first chunk goes; the third waits for the second");
+            } else {
+                assert!(ran().is_empty(), "negative control: whole, it waits for every list");
+            }
+            set(1);
+            while ran().len() < 4 {
+                std::thread::yield_now();
+            }
+            assert_eq!(ran(), ["a", "b", "c", "after"], "in the lists' order, then what came behind");
+        }
+        assert_eq!(ready_prefix([true, true, false, true]), 2);
+        assert_eq!(ready_prefix([false, true]), 0);
+        assert_eq!(ready_prefix([true; 3]), 3);
+    }
+
     /// Each list type counts its share of the thread's work in a place of
     /// its own, inside [`STATS`] and apart from every other count; other
     /// types count none.
@@ -1894,7 +2045,8 @@ mod tests {
     fn each_queue_kind_counts_in_a_place_of_its_own() {
         let places = [DIRECT_LISTS, COMPUTE_LISTS, COPY_LISTS].map(|k| busy_by_kind(k).unwrap());
         assert_eq!(places, [BUSY_DIRECT, BUSY_COMPUTE, BUSY_COPY]);
-        let others = [RUNS, PRESENTS, DEPTH, DEEPEST, ROOM, AT_PRESENT, DRAINING, DRAINS, BUSY, FORCED, JOINED, UNFOLDING, WAIT_LISTS];
+        let others =
+            [RUNS, PRESENTS, DEPTH, DEEPEST, ROOM, AT_PRESENT, DRAINING, DRAINS, BUSY, FORCED, JOINED, UNFOLDING, WAIT_LISTS, CHUNKS];
         let mut all: Vec<usize> = others.iter().chain(places.iter()).copied().collect();
         assert!(all.iter().all(|&i| i < STATS.len()));
         all.sort_unstable();
