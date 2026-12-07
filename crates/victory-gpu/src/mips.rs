@@ -1104,6 +1104,61 @@ pub fn front_premise(what: impl FnOnce() -> String) {
     premise(FRONT, what);
 }
 
+// ----- The mip streaming's decisions, counted (diagnostics builds, larp's `mip_counts`) -----
+
+/// One of the title's mip streaming's decisions, as the front end's counting detours see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// A job entry added; refused for the job's pages; refused for its ring.
+    Added = 0,
+    NoPages = 1,
+    NoRing = 2,
+    /// A request found eligible, or not.
+    Eligible = 3,
+    NotEligible = 4,
+    /// The budget's caps lowered.
+    CapsLowered = 5,
+    /// The stream records expired (a pass).
+    Expired = 6,
+    /// A live stream record released, and one made.
+    RecordReleased = 7,
+    RecordMade = 8,
+    /// An owner's band changed.
+    BandChanged = 9,
+}
+
+const DECISIONS: usize = 10;
+const DECISION_WORDS: [&str; DECISIONS] = [
+    "entries added",
+    "refused for pages",
+    "refused for the ring",
+    "requests eligible",
+    "not eligible",
+    "caps lowered",
+    "expiries",
+    "records released",
+    "records made",
+    "bands changed",
+];
+static DECIDED: [AtomicU64; DECISIONS] = [const { AtomicU64::new(0) }; DECISIONS];
+
+/// The front end's counting detours saw the title decide `what`.
+pub fn decided(what: Decision) {
+    DECIDED[what as usize].fetch_add(1, Relaxed);
+}
+
+/// The decisions counted since the start, for the line (none said while none was counted).
+fn decisions() -> String {
+    let counts: Vec<String> = DECISION_WORDS
+        .iter()
+        .zip(&DECIDED)
+        .map(|(w, n)| (w, n.load(Relaxed)))
+        .filter(|(_, n)| *n > 0)
+        .map(|(w, n)| format!("{n} {w}"))
+        .collect();
+    if counts.is_empty() { String::new() } else { format!("; the title's decisions: {}", counts.join(", ")) }
+}
+
 // ----- The objects at handles, and the drain -----
 
 /// The console objects made at released handles, waiting until no frame or submission in flight can name them
@@ -1391,7 +1446,7 @@ pub(crate) fn presented() {
     }
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     let wrong: [u64; PREMISES] = std::array::from_fn(|i| WRONG[i].load(Relaxed));
-    tracing::info!("{}; {} handles live now", line(&c, &wrong), crate::texevents::handles());
+    tracing::info!("{}; {} handles live now{}", line(&c, &wrong), crate::texevents::handles(), decisions());
 }
 
 fn line(c: &[u64; COUNTS], wrong: &[u64; PREMISES]) -> String {

@@ -281,8 +281,7 @@ pub const CATEGORIES: usize = 0x98D_26E0;
 /// the pager's windows, and the title's pool of physical pages, its view and its copy queue are not made;
 /// `xmem_pager_span_encode` is replaced (no address has a span of pool pages); the readback's destination is replaced
 /// ([`READBACK_DEST`]); the rest is the group's own mode. The title's mip streaming maps pool pages into its windows,
-/// so the full mode goes with its replacement (larp's mip functions), which is not ported: it is not placed
-/// ([`full_wanted_from`]).
+/// so the full mode goes in one group with its replacement ([`full_group`]: these and `crate::textures::MIPS`).
 pub fn full_sites() -> [(&'static str, &'static Site); 14] {
     [
         ("xmem_pager_init", &PAGER_INIT),
@@ -302,14 +301,27 @@ pub fn full_sites() -> [(&'static str, &'static Site); 14] {
     ]
 }
 
+/// Every function site the full mode places in one group (the patches are [`LOADS`]): the group's full table and the
+/// title's mip streaming's functions replaced (`crate::textures::MIPS`). Whole or not at all: a pager with no pool
+/// under mip functions that map pool pages, or handles under title code that takes them for addresses, would fault.
+pub fn full_group() -> Vec<(&'static str, &'static Site)> {
+    full_sites().into_iter().chain(crate::textures::MIPS).collect()
+}
+
 /// Whether the group goes in its full mode: the textures part on (with the group itself) and the title's mip streaming
 /// replaced by the layer's (`mips_replaced`), without which the title would map pool pages that are not there.
 pub fn full_wanted_from(textures: bool, group: bool, mips_replaced: bool) -> bool {
     textures && group && mips_replaced
 }
 
-/// Whether the layer's replacement of the title's mip streaming is built: not yet (larp's mip functions).
-pub const MIPS_REPLACED: bool = false;
+/// Whether the layer's replacement of the title's mip streaming is built (victory-hle `mips_front`, victory-gpu
+/// `mips`): it is, so the full mode goes in with the textures part.
+pub const MIPS_REPLACED: bool = true;
+
+/// Whether the group goes in its full mode (the switches read once): `VICTORY_TEXTURES` with the group's own switch.
+pub fn full_wanted() -> bool {
+    full_wanted_from(crate::textures::wanted(), wanted(), MIPS_REPLACED)
+}
 
 /// Whether the group is to be placed, from the values of `VICTORY_PAGER`, `VICTORY_LARP` and `VICTORY_ARCH`
 /// (`victory_core::arch::part`: the part's own `1` or `0`, then `VICTORY_LARP=1`, then `VICTORY_ARCH=new`).
@@ -421,15 +433,54 @@ mod tests {
         }
     }
 
-    /// The full mode is wanted only with the textures part, the group itself, and the mip replacement, which is not
-    /// built: so it is not placed (negative control: the group's own mode is as before).
+    /// The full mode is wanted only with the textures part, the group itself, and the mip replacement, which is built
+    /// (negative controls: the part off, or the group off, gives the group's own mode or nothing, as before).
     #[test]
-    fn the_full_mode_goes_in_only_with_the_mip_replacement() {
+    fn the_full_mode_goes_in_only_with_the_part_the_group_and_the_mip_replacement() {
         assert!(full_wanted_from(true, true, true));
         assert!(!full_wanted_from(true, true, false), "the title's mip streaming would map pool pages not made");
         assert!(!full_wanted_from(true, false, true), "the group off");
-        assert!(!full_wanted_from(false, true, true), "the part off");
-        assert!(!full_wanted_from(true, true, MIPS_REPLACED), "not built yet");
+        assert!(!full_wanted_from(false, true, true), "the part off: the group's own mode");
+        assert!(full_wanted_from(true, true, MIPS_REPLACED), "built");
+    }
+
+    /// The full mode's group whole: the full table and the mip functions, none meeting another or a load, every site
+    /// replaceable, and refused as a whole if any one site's bytes differ (an image of zeros, every site's hash the
+    /// zeros' but one): the pager's table and the mip replacement go in together or not at all.
+    #[test]
+    fn the_full_group_with_the_mip_functions_refuses_to_place_if_any_site_differs() {
+        use crate::detour::{Hook, check_all};
+        let group = full_group();
+        assert_eq!(group.len(), 14 + crate::textures::MIPS.len());
+        let mut spans: Vec<(usize, usize)> = group.iter().map(|(_, s)| (s.at, s.len)).collect();
+        spans.extend(LOADS.iter().map(|p| (p.at, p.len)));
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{:#x} meets {:#x}", pair[0].0, pair[1].0);
+        }
+        let size = group.iter().map(|(_, s)| s.at + s.len).max().unwrap();
+        let image = vec![0u8; size];
+        let zeros: Vec<Site> = group
+            .iter()
+            .map(|(_, s)| {
+                let hash: &'static str = Box::leak(blake3::hash(&vec![0u8; s.len]).to_hex().to_string().into_boxed_str());
+                Site { hash, ..**s }
+            })
+            .collect();
+        let hooks = |sites: &[Site]| -> Vec<(&'static str, Site)> { group.iter().zip(sites).map(|((n, _), s)| (*n, *s)).collect() };
+        let all = hooks(&zeros);
+        let placed: Vec<(&str, Hook)> = all.iter().map(|(n, s)| (*n, Hook::Replace { site: s, handler: 1 })).collect();
+        // SAFETY: `size` bytes of ours.
+        assert!(unsafe { check_all(image.as_ptr() as usize, size, &placed) }.is_ok(), "every site as expected");
+        for (i, (name, site)) in group.iter().enumerate() {
+            let mut one = zeros.clone();
+            one[i].hash = site.hash;
+            let all = hooks(&one);
+            let placed: Vec<(&str, Hook)> = all.iter().map(|(n, s)| (*n, Hook::Replace { site: s, handler: 1 })).collect();
+            // SAFETY: as above.
+            let refused = unsafe { check_all(image.as_ptr() as usize, size, &placed) }.expect_err("one site differs");
+            assert_eq!(refused.name, *name, "named");
+        }
     }
 
     /// No two hooks write the same bytes: the group is checked as a whole

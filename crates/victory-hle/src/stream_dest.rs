@@ -65,8 +65,10 @@ pub(crate) fn track() {
     ON.store(true, Relaxed);
 }
 
-/// A read naming `[at, at + len)` was enqueued.
+/// A read naming `[at, at + len)` was enqueued: held here, and with the build plan's mip handles (part A3, victory-gpu
+/// `mips`) a read into a handle's buffer holds the buffer's memory to its end (one load without a buffer).
 pub(crate) fn enqueued(at: usize, len: usize) {
+    victory_gpu::mips::enqueued(at, len);
     if ON.load(Relaxed) {
         index().add(at, len);
     }
@@ -79,11 +81,19 @@ pub(crate) fn finished(at: usize, len: usize, ok: bool) {
     if ok {
         victory_gpu::texevents::storage_read(at, len);
     }
-    ended(at, len);
+    // (A read into a mip handle's buffer lands there, part A3.)
+    victory_gpu::mips::finished(at, len, ok);
+    forget(at, len);
 }
 
-/// A read naming `[at, at + len)` ended, or was dropped unrun.
+/// A read naming `[at, at + len)` was dropped unrun: it holds its destination no more.
 pub(crate) fn ended(at: usize, len: usize) {
+    victory_gpu::mips::ended(at, len);
+    forget(at, len);
+}
+
+/// A read naming `[at, at + len)` ended, whether it ran or not.
+fn forget(at: usize, len: usize) {
     if ON.load(Relaxed) {
         index().remove(at, len);
     }

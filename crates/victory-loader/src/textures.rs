@@ -11,10 +11,16 @@
 //!   (victory-gpu `cardmem`);
 //! - [`VIDEO_PLANES`]: the video player's write-back of a decoded frame's planes, an event of their textures
 //!   (victory-gpu `texevents`);
-//! - [`MIP_COUNTS`]: the mip streaming's decisions, which larp counts per mip slot of its registry; and
-//!   [`CAPACITIES`]: the write-combined heap committed as it is used and the alias pool enlarged. Both go with larp's
-//!   mip handles and its regions, not ported: their tables are here for the test that no two groups write the same
-//!   bytes, and they are not placed ([`built`]).
+//! - [`MIPS`]: the title's mip streaming's functions that name memory, replaced whole (larp's
+//!   `crates/larp-game/src/mips.rs`; victory-hle `mips_front`): placed with the pager's group in its full mode, in one
+//!   group with it ([`crate::pager::full_sites`]), never apart;
+//! - [`MIP_COUNTS`]: the mip streaming's decisions, counted (diagnostics builds; victory-hle `mips_front`), placed
+//!   with the full mode;
+//! - [`CAPACITIES`]: the write-combined heap committed as it is used and the alias pool enlarged. These go with
+//!   larp's regions (render targets and buffers of the alias pool in a section never committed) and its heap
+//!   committed on demand, neither ported: enlarged without them, the title would commit some 6 GiB of the PC's memory
+//!   for room it does not use. Their table is here for the test that no two groups write the same bytes, and they
+//!   are not placed ([`built`]).
 //!
 //! larp's diagnostics groups of the same part (`texlevels`, `writers`, `hostmem`) are stubbed: [`DIAGNOSTICS`] names
 //! them, and they have no site.
@@ -193,10 +199,230 @@ pub const CAPACITIES: [(&str, Site); 10] = [
     ),
 ];
 
+// ----- The mip streaming's functions, replaced whole (larp's `crates/larp-game/src/mips.rs`, `Mips`) -----
+
+/// Four pushes (r15, r14, r13, r12).
+const FOUR_PUSHES: &str = "e1eb1ca684404cc7b0f3385d7725c2675f6f0af8917f757a7fdd72b02d6777b5";
+/// Five pushes (r14, rsi, rdi, rbp, rbx).
+const FIVE_PUSHES: &str = "d2da0c519aa527d9254247729a06ac4817f6499cc87858eb0f6e104823a78b68";
+
+/// `tex_mip_residency_update_q(job) -> issued seq`, with what only it calls.
+pub const RESIDENCY_UPDATE: Site = Site { at: 0x12_2CE0, len: 8, hash: FOUR_PUSHES, rip_relative: &[] };
+/// `tex_mip_release_levels_q(texinfo, entry)`: four pushes and the frame.
+pub const RELEASE_LEVELS: Site = Site {
+    at: 0x12_1C70,
+    len: 9,
+    hash: "41a222f6d70abc6d821d4c52a6e180d8614c49d58d480612e20e625edfab102e",
+    rip_relative: &[],
+};
+/// `tex_mip_release_ready_q(class key, levels, old memory) -> bool`: a push, the frame, a move.
+pub const RELEASE_READY: Site = Site {
+    at: 0x4FD_2620,
+    len: 8,
+    hash: "210d51b120b7e007ee9153b91efb0dc157d5a6adcefeae44fb15e684e6df3c85",
+    rip_relative: &[],
+};
+/// `tex_mip_drop_ready_q(texinfo, levels) -> bool`: six pushes.
+pub const DROP_READY: Site = Site {
+    at: 0x4FD_26E0,
+    len: 8,
+    hash: "76d1e71ce9e45dedfb57764dcc4c5b9456790bbe482252c548f46052dfdee99a",
+    rip_relative: &[],
+};
+/// `tex_mip_swap_in_levels(texinfo, entry)`: four pushes and a load.
+pub const SWAP_IN: Site = Site {
+    at: 0x43C_4BF0,
+    len: 8,
+    hash: "e5456d3e4549934b4acac40ec5fd4fcb2c6a480d3167bbf025a6fa9739c9b336",
+    rip_relative: &[],
+};
+/// `tex_mip_slot_free_memory_q(texinfo, &slot.texture) -> texture`, with `tex_mip_free_fresh_range_q`: five pushes.
+pub const SLOT_FREE_MEMORY: Site = Site {
+    at: 0x516_B5D0,
+    len: 7,
+    hash: "784017362c961645f282c159e5ca7b2656bce3f857e793ed22d4cb0186bc87b9",
+    rip_relative: &[],
+};
+/// `tex_get_gpu_address(texture) -> address`: the frame and a move.
+pub const GPU_ADDRESS: Site = Site {
+    at: 0x4EC_C8F0,
+    len: 7,
+    hash: "1703a0e435a64dca75f89805e78835201c2224a9ea7eb10e0ad6d86fe2113745",
+    rip_relative: &[],
+};
+/// `desc_write_texture_srv(view, texture, params) -> bool`.
+pub const WRITE_VIEW: Site = Site { at: 0x501_F530, len: 6, hash: FIVE_PUSHES, rip_relative: &[] };
+/// `desc_rewrite_texture_srv_mip_range(view, first level, mode)`.
+pub const REWRITE_VIEW: Site = Site { at: 0x4EC_C510, len: 6, hash: FIVE_PUSHES, rip_relative: &[] };
+/// `tex_hashed_texture_readback_once_q()`: seven pushes.
+pub const READBACK_ONCE: Site = Site {
+    at: 0x12_3730,
+    len: 10,
+    hash: "2eda8384672ff59f5668efba0ce5a8619df846d70f398bb23868409f17272657",
+    rip_relative: &[],
+};
+
+/// The mip streaming's functions that name memory, each replaced whole (victory-hle `mips_front`): placed only with the
+/// pager's group in its full mode, in one group with it, so that no handle reaches title code that takes it for an
+/// address and no pool page is asked of a pager that has none.
+pub const MIPS: [(&str, &Site); 10] = [
+    ("tex_mip_residency_update_q", &RESIDENCY_UPDATE),
+    ("tex_mip_release_levels_q", &RELEASE_LEVELS),
+    ("tex_mip_release_ready_q", &RELEASE_READY),
+    ("tex_mip_drop_ready_q", &DROP_READY),
+    ("tex_mip_swap_in_levels", &SWAP_IN),
+    ("tex_mip_slot_free_memory_q", &SLOT_FREE_MEMORY),
+    ("tex_get_gpu_address", &GPU_ADDRESS),
+    ("desc_write_texture_srv", &WRITE_VIEW),
+    ("desc_rewrite_texture_srv_mip_range", &REWRITE_VIEW),
+    ("tex_hashed_texture_readback_once_q", &READBACK_ONCE),
+];
+
+/// Title functions the mip replacements call, by offset in the image; each signature as larp read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MipCalls {
+    /// `xmem_stream_pool_release(bytes)`: the stream pool's counter less the bytes, under the pager's lock.
+    pub pool_release: usize,
+    /// `xmem_mip_round_alloc_size(bytes) -> bytes`.
+    pub round_size: usize,
+    /// `tex_mip_file_offset_q(texinfo, level entry) -> file offset`.
+    pub file_offset: usize,
+    /// `tex_mip_file_object_q(file index) -> file`.
+    pub file_object: usize,
+    /// `xmem_stream_read_to_address_q(file, file offset, destination, destination offset, size)`.
+    pub read: usize,
+    /// `xmem_stream_issued_seq() -> seq`.
+    pub issued_seq: usize,
+    /// `tex_create_thunk(owner, desc, cpu, mapping, placement, bind, gpu, clear, packed, existing) -> texture`.
+    pub create_texture: usize,
+    /// `tex_mip_texinfo_name_hash(texinfo) -> u64`.
+    pub name_hash: usize,
+    /// `tex_take_storage_or_release_deferred_q(texture, from)`.
+    pub take_storage: usize,
+    /// `tex_release_ref(texture)`.
+    pub release_ref: usize,
+    /// `desc_texture_srv_set_min_mip(texture, mode, first level)`.
+    pub set_min_mip: usize,
+    /// `tex_mip_slot_srv_set_min_mip(slot index, first level)`.
+    pub slot_set_min_mip: usize,
+    /// `tex_mip_class_level_bytes(class key, level entry) -> bytes`.
+    pub level_bytes: usize,
+    /// `tex_mip_slot_requested_bytes_q(class key, slot index) -> bytes`.
+    pub requested_bytes: usize,
+    /// `tex_mip_slot_push_free_q(texinfo)`.
+    pub push_free: usize,
+    /// `tex_desc_to_d3d_desc_thunk(out, desc, bind, allow swizzle)`: the console's 56-byte resource description.
+    pub d3d_desc: usize,
+    /// `desc_view_pool_alloc_thunk(&slot)`.
+    pub view_alloc: usize,
+    /// `desc_create_srv(resource, view desc, slot)`.
+    pub create_srv: usize,
+    /// The view description (40 bytes) as the console's 16 dwords of device method 0x230.
+    pub view_desc: usize,
+    /// `desc_create_placed_srv(resource desc, view desc, slot)`.
+    pub create_placed_srv: usize,
+    /// `desc_publish_record(slot, to the sampler heap)`.
+    pub publish_record: usize,
+    /// Whether a dictionary is loaded.
+    pub dict_ready: usize,
+    /// `tex_mip_slot_texture_by_hash_in_dict_q(dictionary, hash) -> texture`.
+    pub texture_by_hash: usize,
+    /// `tex_readback_item_create_level0_q(texture) -> item`.
+    pub readback_item: usize,
+    /// An item's copy destination freed, and the item's destructor with delete.
+    pub item_free_dest: usize,
+    pub item_free: usize,
+    /// `d3dx_format_bits_per_element_q(format) -> bits`.
+    pub bits_per_element: usize,
+    /// The layout object's linear offset entry, which a readback item's plain-image mode reads rows with.
+    pub linear_offset: usize,
+    /// The calling thread's static TLS block made (the title tests its byte +8 before it uses a readback item).
+    pub tls_init: usize,
+}
+
+pub const MIP_CALLS: MipCalls = MipCalls {
+    pool_release: 0x221_C130,
+    round_size: 0x4FD_2840,
+    file_offset: 0x4ED_31E0,
+    file_object: 0x55C_4FE0,
+    read: 0x19_41B0,
+    issued_seq: 0x19_40C0,
+    create_texture: 0x520_4E60,
+    name_hash: 0x50E_2130,
+    take_storage: 0x545_4CA0,
+    release_ref: 0x4FB_0380,
+    set_min_mip: 0x555_EB70,
+    slot_set_min_mip: 0x4EC_C4F0,
+    level_bytes: 0x3BD_D2C0,
+    requested_bytes: 0x43C_5080,
+    push_free: 0x516_B6B0,
+    d3d_desc: 0x4EC_C7F0,
+    view_alloc: 0x6_DE60,
+    create_srv: 0x16_4EE0,
+    view_desc: 0x4EC_C890,
+    create_placed_srv: 0x4EC_C800,
+    publish_record: 0x4EC_C830,
+    dict_ready: 0x4E3_EE00,
+    texture_by_hash: 0x2E_7220,
+    readback_item: 0x5CA_C460,
+    item_free_dest: 0x1F7_9130,
+    item_free: 0x18E_F680,
+    bits_per_element: 0x4D9_F3C0,
+    linear_offset: 0x248_4B50,
+    tls_init: 0x55D_B994,
+};
+
+/// The title's globals the mip replacements read, by offset in the image, and what they find the processor's reader
+/// by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MipGlobals {
+    /// The class table (56-byte classes, the array itself) and a pointer to the 16-byte slots.
+    pub classes: usize,
+    pub slots: usize,
+    /// The jobs pending, and the jobs reading with its tail.
+    pub jobs_pending: usize,
+    pub jobs_reading: usize,
+    pub jobs_reading_tail: usize,
+    /// A texture has a resource object of its own when its +0x12 minus 1 is below this u16.
+    pub tracked: usize,
+    /// The one mip texture the processor reads: the done flag (byte), the dictionary (u32), the texture and the item
+    /// (pointers), the table of 16-byte texels.
+    pub readback_done: usize,
+    pub readback_dict: usize,
+    pub readback_texture: usize,
+    pub readback_item: usize,
+    pub readback_table: usize,
+    /// The BLAKE3 of the name hash (eight bytes, little-endian) the reader finds its texture by: the hand-out whose
+    /// texinfo's name hash hashes so is the reader's, and the reader asks the dictionary for the hash it saw there.
+    pub readback_name: &'static str,
+    /// In the thread's TLS block: the context whose byte the reader sets before its reads (+0x12A8, then +0x121A4).
+    pub tls_context: usize,
+    pub tls_context_flag: usize,
+}
+
+pub const MIP_GLOBALS_REPLACED: MipGlobals = MipGlobals {
+    classes: 0x9C3_E1D0,
+    slots: 0x9C3_E108,
+    jobs_pending: 0x9C3_D808,
+    jobs_reading: 0x9C3_D818,
+    jobs_reading_tail: 0x9C3_D820,
+    tracked: 0xA94_3AB8,
+    readback_done: 0x8D4_2B44,
+    readback_dict: 0x8D4_2B40,
+    readback_texture: 0x8D4_2B48,
+    readback_item: 0x8D4_2B50,
+    readback_table: 0x8D4_2B60,
+    readback_name: "d91fa03b2cd64b23af18b53a620a2a1e33a3e045e83be555524ae08161d63693",
+    tls_context: 0x12A8,
+    tls_context_flag: 0x1_21A4,
+};
+
 /// larp's diagnostics groups of the part, stubbed: no site.
 pub const DIAGNOSTICS: [&str; 3] = ["texlevels", "writers", "hostmem"];
 
-/// The groups whose handlers are built, which the launcher places (each whole or not at all), by name.
+/// The groups whose handlers are built, which the launcher places after the pager's group (each whole or not at all),
+/// by name. [`MIPS`] goes in with the pager's group itself; [`MIP_COUNTS`] after these, with the full mode
+/// (diagnostics builds).
 pub fn built() -> [(&'static str, &'static [(&'static str, &'static Site)]); 4] {
     [("streamed", &STREAMED), ("view_pool_free", &VIEW_POOL_FREE), ("stream_band", &STREAM_BAND), ("video_planes", &VIDEO_PLANES)]
 }
@@ -208,6 +434,7 @@ pub fn sites() -> &'static [(&'static str, Site)] {
     ALL.get_or_init(|| {
         let mut all: Vec<(&'static str, Site)> =
             built().iter().flat_map(|(_, group)| group.iter().map(|(name, site)| (*name, **site))).collect();
+        all.extend(MIPS.iter().map(|(name, site)| (*name, **site)));
         all.extend(MIP_COUNTS);
         all.extend(CAPACITIES);
         all
@@ -262,7 +489,7 @@ mod tests {
         for (name, site) in &MIP_COUNTS {
             assert_eq!(well_formed(site), Ok(()), "{name}");
         }
-        assert_eq!(sites().len(), 3 + 1 + 1 + 1 + 7 + 10);
+        assert_eq!(sites().len(), 3 + 1 + 1 + 1 + 10 + 7 + 10);
     }
 
     /// No two sites of the part meet, in a group or across groups.
