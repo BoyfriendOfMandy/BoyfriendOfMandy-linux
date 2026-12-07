@@ -319,6 +319,10 @@ switches on as it finds them.
     memory, the compare behind its lists, the fetch) when every such range
     is on tier 1 or 2 by the address map. One range on tier 3 keeps the plan
     as before. What the title changed is still sent up.
+  - `VICTORY_CHUNKED_SEND=1` (it needs `VICTORY_THIN=1`) sends a
+    submission whose lists are translated on the list threads in chunks: each
+    host list goes to the line as soon as it and every list before it is
+    translated, in the lists' order. The title's signals stay behind the last.
 - Under `new` the plan also sets the older switches its parts need:
   `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
   ask for a part on its own and one of these is missing, the part stays off and
