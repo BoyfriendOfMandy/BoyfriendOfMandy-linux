@@ -190,17 +190,54 @@ pub(crate) fn permanent_on() -> bool {
     crate::larp_part!("VICTORY_PERMANENT")
 }
 
+/// What [`hold`] does for a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Not registered yet: register it.
+    Register,
+    /// Registered, but the map no longer names its range (a let-go of memory over it, `in_place_let_go`, took the
+    /// range out) and the range is not demoted: name it in the map again.
+    NameAgain,
+    /// Nothing to do.
+    Nothing,
+}
+
+/// [`Hold`] for a copy registered already or not (`held`), with the map kept or not, its range named in the map now or
+/// not, and demoted or not.
+fn hold_action(held: bool, map: bool, named: bool, demoted: bool) -> Hold {
+    if !held {
+        Hold::Register
+    } else if map && !named && !demoted {
+        Hold::NameAgain
+    } else {
+        Hold::Nothing
+    }
+}
+
 /// Registers `copy`, of `class`, in the address map on its class's tier for the run (not when that is 3), if the map
 /// is kept or permanent copies are marked. `permanent`: its part keeps it for the whole process, so it is held here for
-/// good and marked. Once per copy; a copy registered already, or found while the table is full (said once), is left
-/// as it is.
+/// good and marked. Once per copy; a copy found while the table is full (said once) is left as it is. A copy registered
+/// already whose range the map no longer names (a let-go of memory over it) is named in it again, unless the range was
+/// demoted.
 pub(crate) fn hold(copy: &Arc<Shadow>, class: Class, permanent: bool) {
     let (map, marks) = (addrmap::kept(), marking());
     if !map && !marks {
         return;
     }
     let tier = tiers::tier(class);
-    if tier == 3 || HELD.get(copy.id()).is_some() {
+    if tier == 3 {
+        return;
+    }
+    let held = HELD.get(copy.id()).is_some();
+    if held {
+        let (start, len) = copy.span();
+        let host = HELD_TAG | copy.id();
+        let named = !map || addrmap::find(start, len).is_some_and(|(_, entry)| entry.host == host);
+        let demoted = tiers::tier_of(class, start) != tier;
+        if hold_action(true, map, named, demoted) == Hold::NameAgain {
+            let entry = Entry { end: start + len, host, offset: copy.offset(start), class, tier };
+            addrmap::insert(start, entry);
+        }
         return;
     }
     match HELD.put(copy.id(), Held { copy: Arc::downgrade(copy), kept: permanent.then(|| copy.clone()) }) {
@@ -405,6 +442,19 @@ mod tests {
         // The graphics heap is held for the run: a demotion is refused, and it stays on its tier.
         assert!(!book.demote(Class::GraphicsHeap, 1, 0x1_0000));
         assert_eq!(setup.answer(0x1_0000, 1, as_registered, &book), Some(1));
+    }
+
+    /// A copy is registered once; registered, it is named in the map again only when the map lost its range (a let-go
+    /// of memory over it) and the range is not demoted. The negative controls: named still, demoted, or the map off,
+    /// nothing is done.
+    #[test]
+    fn a_held_copy_whose_range_was_let_go_is_named_again() {
+        assert_eq!(hold_action(false, true, false, false), Hold::Register);
+        assert_eq!(hold_action(false, false, false, false), Hold::Register, "marks alone register too");
+        assert_eq!(hold_action(true, true, false, false), Hold::NameAgain, "the map lost its range");
+        assert_eq!(hold_action(true, true, true, false), Hold::Nothing, "named still");
+        assert_eq!(hold_action(true, true, false, true), Hold::Nothing, "demoted: today's path from now on");
+        assert_eq!(hold_action(true, false, false, false), Hold::Nothing, "the map off");
     }
 
     /// Only a key with the copy's mark is taken for a copy's key; only a pointer without it for a buffer.

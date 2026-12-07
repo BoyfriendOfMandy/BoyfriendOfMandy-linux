@@ -141,6 +141,9 @@ def lanes(log, last=frames.REPORT_LAST_S, end_skip=frames.END_SKIP_S):
              "each list thread, in the title's list calls", f"threads file: their share ÷ {n}")
         if each is not None:
             walls.append(("each list thread", each))
+    if "tables_ms" in means:
+        step("xl", "binds tables", means["tables_ms"], "M", "s", "xlate",
+             "binding descriptor tables, by today's path or described at the fill", "per-second log: tables_ms")
     if "line_busy_ms" in means:
         walls.append(("the submitting line", means["line_busy_ms"]))
     for column, name, kind in SUBMIT_STAGES:
