@@ -905,7 +905,10 @@ mod card {
     /// far drained, so that what the submission's lists read of the fed
     /// buffer goes up with it. Nothing without the switch.
     pub(crate) fn drain_before_submission() {
+        let draining = std::time::Instant::now();
+        let _span = crate::timeline::span("fed heap: notes drained ahead of a submission (A1)");
         drain(Drained::Submission);
+        crate::tiers::spent(crate::tiers::Spent::FeedDrain, draining);
     }
 
     // -----------------------------------------------------------------------------------------------------------

@@ -259,6 +259,31 @@ pub(crate) fn window() -> [u64; 8] {
     out
 }
 
+/// Time the build plan's parts take on the submitting thread, for the frame log's lanes
+/// (`scripts/bench/lanes.py`): taken (and reset) at each window's end, in ms.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub(crate) enum Spent {
+    /// The fed heap's notes drained ahead of a submission (A1).
+    FeedDrain,
+    /// Sends through the copy queue, straight ones and staged (A2).
+    CopySend,
+    /// Tables described and bound from their cache (B1), summed over the list threads.
+    Tables,
+}
+
+static SPENT_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `what` took the time since `since`.
+pub(crate) fn spent(what: Spent, since: std::time::Instant) {
+    SPENT_US[what as usize].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// [`Spent`]'s times over a window, in ms (taken).
+pub(crate) fn window_spent() -> [f64; 3] {
+    SPENT_US.each_ref().map(|t| t.swap(0, Relaxed) as f64 / 1000.0)
+}
+
 /// Presents between lines.
 const LINE_PRESENTS: u64 = 300;
 
@@ -350,6 +375,15 @@ mod tests {
         assert!(text.starts_with("memory tiers (build plan, part A): graphics heap 1 (174.0 MB on 1, 0.0 MB on 2, 0 demoted, 1 refused);"));
         assert!(text.contains("write-combined 1 (0.0 MB on 1, 0.0 MB on 2, 2 demoted, 0 refused)"));
         assert!(text.ends_with("page arrays 2 (0.0 MB on 1, 1.5 MB on 2, 0 demoted, 0 refused)"), "{text}");
+    }
+
+    #[test]
+    fn the_times_are_taken_with_the_window() {
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_millis(3);
+        spent(Spent::CopySend, long_ago);
+        let first = window_spent();
+        assert!(first[Spent::CopySend as usize] >= 3.0, "{first:?}");
+        assert!(window_spent()[Spent::CopySend as usize] < first[Spent::CopySend as usize], "taken");
     }
 
     #[test]

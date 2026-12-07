@@ -297,6 +297,21 @@ The playtest rows are `arch`, `archold`, `archchecks` and `archbatch1`. Then:
 - `arch` without each part (`archno…`);
 - in-run A/B rows of `arch` (`abarch…`).
 
+To see where the frame goes, run the profile rows `archprofile` and `archoldprofile` (not timed; they turn on the
+card's own stamps and our lists' stamps). The playtest report then runs `scripts/bench/lanes.py` on each, which
+prints, in ms a frame:
+- the title's busiest thread;
+- one list thread;
+- the submitting line by stage;
+- the helpers;
+- Wine's calls;
+- the card working and waiting for us;
+- our own lists on the card;
+- the relay.
+
+It names the wall (the lane that takes most of the frame) and writes the steps for the frame diagram beside the log
+(`RUN.lanes.json`).
+
 `scripts/linux/wine-tests.sh` runs the in-place memory tests (`port::`,
 `inplace::`) under each of its Wine-map modes. That run, on a machine with the
 card, is what confirms PC memory used in place under Wine.
