@@ -314,6 +314,11 @@ switches on as it finds them.
     is never told while an earlier write or signal into the same fence waits,
     and flights still land in the order sent. The frame log counts these in
     `relay_short_n`.
+  - `VICTORY_PLAN_SKIP=1` leaves out a submission's card plan (the first
+    hashing of the ranges its shaders may write in copies in the card's
+    memory, the compare behind its lists, the fetch) when every such range
+    is on tier 1 or 2 by the address map. One range on tier 3 keeps the plan
+    as before. What the title changed is still sent up.
 - Under `new` the plan also sets the older switches its parts need:
   `VICTORY_THIN=1`, `VICTORY_RELAY_EACH=1` and `VICTORY_UPLOAD_QUEUE=1`. If you
   ask for a part on its own and one of these is missing, the part stays off and

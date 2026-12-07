@@ -7001,6 +7001,7 @@ fn late_line(frames: f64) {
         if relay_short() {
             tracing::info!("the relay's short path per frame (VICTORY_RELAY_SHORT): {:.1} flights told from their fence", r[5]);
         }
+
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -7072,7 +7073,9 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod queues;
+mod plan_skip;
 mod short;
+use plan_skip::{PLAN_SKIPS, plan_skip, plan_skipped};
 use short::{Seen, engine_at, landing_seen, relay_short, wait_either};
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
@@ -7734,6 +7737,29 @@ impl Host {
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // Build plan C1 (`VICTORY_PLAN_SKIP`): nothing tracked, no plan. Where
+        // every range the plan would compare is on tier 1 or 2, the
+        // submission has no card plan for them: no first hashing ahead of the
+        // lists, no compare behind them, nothing to fetch. What changed is
+        // still sent up.
+        let (declared, looked) = if plan_skip() && !(declared.is_empty() && looked.is_empty()) {
+            let ranges = declared
+                .iter()
+                .flat_map(|(shadow, ranges)| {
+                    let start = shadow.span().0;
+                    ranges.iter().map(move |&(a, b)| (start + a as u64, (b - a) as u64))
+                })
+                .chain(looked.iter().map(|l| (l.0.span().0 + l.1 as u64, (l.2 - l.1) as u64)));
+            if plan_skipped(ranges, crate::addrmap::tier_now) {
+                PLAN_SKIPS[0].fetch_add(1, Ordering::Relaxed);
+                (Vec::new(), Vec::new())
+            } else {
+                PLAN_SKIPS[1].fetch_add(1, Ordering::Relaxed);
+                (declared, looked)
+            }
+        } else {
+            (declared, looked)
+        };
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -14030,6 +14056,7 @@ impl Meter {
         let card_clock = card_clock_line(frames, ms);
         two_queues::line(frames);
         queues::line(frames);
+        plan_skip::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
