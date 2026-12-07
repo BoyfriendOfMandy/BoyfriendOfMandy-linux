@@ -1268,6 +1268,18 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
 /// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
 /// until run 188.
+/// The title memory a placed texture view names (its description `desc`, words 10 and 11), for the spans that find
+/// views made stale ([`Spans`]): none for a view at a mip handle (build plan part A3, `crate::mips`). A handle is no
+/// address: its texture is the layer's own, filled by the mip uploads, and no other texture can take its place. And
+/// handles are numbered one apart (bit 62 and an index), so as spans every view at one would start within [`HEAD`] of
+/// thousands of others and make their slots null for good, with nothing to make them again. (Session X3, 2026-12-07:
+/// with the textures part on, some 16,000 slots showed the grey stand-in as stale, and nearly every surface was
+/// untextured; none without the part.)
+fn view_memory(desc: &[u32; 16]) -> Option<u64> {
+    let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    (!crate::mips::is_handle(at)).then_some(at)
+}
+
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
     *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
@@ -4869,6 +4881,7 @@ impl HostHeap {
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
+        // (None at a mip handle: [`view_memory`].)
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
                 if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
@@ -4876,9 +4889,10 @@ impl HostHeap {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
                 // and a pad.)
-                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
-                Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
+                view_memory(desc).map(|at| {
+                    let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
+                    (resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held)))
+                })
             }
             _ => None,
         };
@@ -8917,6 +8931,26 @@ mod tests {
         assert!(spans.note(7, big, big + 0x2c000, true).is_empty());
         assert_eq!(spans.note(8, big + 0x800, big + 0x800 + 0x2c000, true), vec![7]);
         assert!(spans.note(9, big + 0x2800, big + 0x2800 + 0x2c000, true).is_empty());
+    }
+
+    /// Views at mip handles name no title memory ([`view_memory`]): a handle is bit 62 and an index, one apart from
+    /// the next, and taken as spans the views at three neighbouring handles would each make the one before stale
+    /// (negative control, below). The same view at a title address names it.
+    #[test]
+    fn views_at_mip_handles_name_no_memory() {
+        // A view of a bake source from Session X3's log: its words 10 and 11 hold handle 0x10001f6.
+        let mut desc = [98, 4, 5768, 0, 2, 7, 0, 0, 0, 0, 16_777_718, 1_073_741_824, 0, 0, 0, 3];
+        let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        assert!(crate::mips::is_handle(handle));
+        assert_eq!(view_memory(&desc), None);
+        desc[11] = 0xc;
+        assert_eq!(view_memory(&desc), Some(0xc_0100_01f6), "a title address is named");
+        // Negative control: the spans the handles would have taken (1 MiB textures, handles one apart).
+        let mut spans = Spans::default();
+        let size = 0x10_0000;
+        assert!(spans.note(1, handle, handle + size, true).is_empty());
+        assert_eq!(spans.note(2, handle + 1, handle + 1 + size, true), vec![1]);
+        assert_eq!(spans.note(3, handle + 2, handle + 2 + size, true), vec![2]);
     }
 
     /// Views at address 0 describe no memory: the title writes them one

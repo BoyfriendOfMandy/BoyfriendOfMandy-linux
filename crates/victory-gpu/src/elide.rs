@@ -194,6 +194,17 @@ pub(crate) fn collect(on: bool) {
     COLLECTING.with_borrow_mut(|f| *f = on.then(Footprint::default));
 }
 
+/// Whether a footprint is being collected on this thread ([`collect`]).
+/// The caches that skip `crate::draw`'s `readable` for a binding brought up
+/// to date earlier in the list (`VICTORY_READY_ONCE`, `VICTORY_LIST_VIEWS`,
+/// `VICTORY_TABLE_SAME`) are not taken then: `readable` is where a binding's
+/// reads are noted, and a read not noted lets a wait before it go (a
+/// dispatch reading what the one before it still writes; the build plan
+/// review of Session X3).
+pub(crate) fn collecting() -> bool {
+    ACTIVE.get()
+}
+
 /// Notes on the footprint being collected, if one is.
 pub(crate) fn noted(note: impl FnOnce(&mut Footprint)) {
     if ACTIVE.get() {
@@ -290,6 +301,21 @@ impl Line {
 
 #[cfg(test)]
 mod tests {
+    /// `collecting` is on from `collect(true)` to `collected`, and only then: the read caches of `crate::draw`
+    /// are skipped exactly while a dispatch's footprint is noted (negative control: `collect(false)` leaves it
+    /// off, and a draw, which collects none, keeps the caches).
+    #[test]
+    fn the_read_caches_are_left_while_a_footprint_is_collected() {
+        assert!(!super::collecting(), "none asked for");
+        super::collect(false);
+        assert!(!super::collecting());
+        super::collect(true);
+        assert!(super::collecting());
+        super::noted(|f| f.read(0x1000, 0x100));
+        assert!(super::collected().is_some());
+        assert!(!super::collecting(), "ended with what was collected");
+    }
+
     use super::*;
 
     fn writes(ranges: &[(u64, u64)]) -> Footprint {

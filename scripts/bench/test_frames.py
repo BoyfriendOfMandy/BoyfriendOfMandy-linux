@@ -705,9 +705,9 @@ class Playtest(unittest.TestCase):
         self.assertNotIn("VICTORY_INDIRECT_BATCH=2", batch1)
 
     def test_under_arch_new_play_sh_leaves_its_paired_default_out(self):
-        # The build plan's VICTORY_PAIRED_FOR under VICTORY_ARCH=new is all (victory-core's arch.rs, D4): play.sh,
-        # which only fills in what is unset, would otherwise hand the two programs of before over it. A value the
-        # caller gives still goes through, and without new the default is as before.
+        # The build plan gives VICTORY_PAIRED_FOR its own value under VICTORY_ARCH=new (victory-core's arch.rs, D4:
+        # the two programs of before since Session X3): play.sh, which only fills in what is unset, leaves it to
+        # that. A value the caller gives still goes through, and without new the default is as before.
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
@@ -725,17 +725,17 @@ class Playtest(unittest.TestCase):
                 self.assertEqual({p for p in printed if p.startswith("VICTORY_PAIRED_FOR=")}, paired, extra)
                 if "VICTORY_ARCH" in extra:
                     self.assertIn("VICTORY_ARCH=" + extra["VICTORY_ARCH"], printed, "passed through")
-            # The playtest rows: arch takes all, archnopairedall the two programs of before.
+            # The playtest rows: arch takes the plan's value, archpairedall asks for all.
             env = clean_env()
             env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
             done = subprocess.run(["bash", os.path.join(here, "..", "linux", "playtest.sh"), "--dry-run", "arch",
-                                   "archnopairedall"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                   "archpairedall"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
                                   text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        base, arch, without = done.stdout.split("\n== run ")[1:]
+        base, arch, paired_all = done.stdout.split("\n== run ")[1:]
         self.assertIn("\n" + default + "\n", base)
         self.assertNotIn("VICTORY_PAIRED_FOR=", arch)
-        self.assertIn("\n" + default + "\n", without)
+        self.assertIn("\nVICTORY_PAIRED_FOR=all\n", paired_all)
 
     def test_every_run_hands_play_sh_its_own_switches_and_no_others(self):
         # All the table's runs at once, through the real play.sh --dry-run: each run's section
@@ -1093,11 +1093,10 @@ class Playtest(unittest.TestCase):
                     self.assertTrue(f'"{key}"' in sources, f"{name}: {key} is not read by the layer")
                     if key not in ("VICTORY_INDIRECT_BATCH", "VICTORY_PAIRED_FOR"):
                         self.assertNotIn(key, linux, f"{name}: {key} is set by play.sh")
-        # D4 without its part: play.sh leaves its VICTORY_PAIRED_FOR default out under new (the value there is all),
-        # so archnopairedall hands it that default itself, the two programs of before.
+        # D4: under new the two programs of before (play.sh leaves its own default to the plan's value there);
+        # all is asked for by name, alone and inside arch.
         self.assertEqual(runs["pairedall"], ["VICTORY_PAIRED_FOR=all"])
-        self.assertEqual(runs["archnopairedall"],
-                         ["VICTORY_ARCH=new", "VICTORY_PAIRED_FOR=" + linux["VICTORY_PAIRED_FOR"]])
+        self.assertEqual(runs["archpairedall"], ["VICTORY_ARCH=new", "VICTORY_PAIRED_FOR=all"])
         self.assertIn('asked_for!("VICTORY_PAGES_BESIDE")', sources)
         with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
             table = [line.rstrip("\n").split("|") for line in f]
@@ -1208,8 +1207,8 @@ class Playtest(unittest.TestCase):
                 self.assertRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)
             for sw in every - set(own):
                 key, value = sw.split("=", 1)
-                # (archnopairedall hands play.sh its own VICTORY_PAIRED_FOR default, which it leaves out under
-                # VICTORY_ARCH=new only: every other run without new has it from play.sh)
+                # (play.sh leaves its own VICTORY_PAIRED_FOR default out under VICTORY_ARCH=new only: every
+                # other run without new has it from play.sh)
                 if defaults.get(key) == value or linux.get(key) == value and "VICTORY_ARCH=new" not in own:
                     continue
                 self.assertNotRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)

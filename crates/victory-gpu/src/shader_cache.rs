@@ -752,8 +752,8 @@ mod tests {
         assert_ne!(program_key([7; 32], Paired::Named), [7; 32]);
     }
 
-    /// `VICTORY_PAIRED_FOR=all` (the build plan's part D4, its value under
-    /// `VICTORY_ARCH=new`) keys every program its own way, apart from the
+    /// `VICTORY_PAIRED_FOR=all` (the build plan's part D4, asked for by name;
+    /// under `VICTORY_ARCH=new` the two programs of before) keys every program its own way, apart from the
     /// translations made without it and from a program named by its hash
     /// (which takes the paired form whatever the classifier says): those are
     /// not served under `all`. A program `-<hash>` leaves out keeps the key
@@ -776,8 +776,10 @@ mod tests {
         assert_eq!(unset, key(Some(&format!("all,-{}", &name[..8])), None), "left out: the key of before");
         assert_eq!(all, key(Some("all,-fedcba98"), None), "another program left out");
         assert_eq!(named, key(Some(&format!("all,{name}")), None), "named by its hash beside all");
-        // `all` is the value under `new`; its own value first.
-        assert_eq!(all, key(None, Some("new")));
+        // Under `new` the two programs of before (since Session X3), not `all`: this program is neither, so its
+        // key is the one of before. Its own value first.
+        assert_eq!(unset, key(None, Some("new")));
+        assert_eq!(all, key(Some("all"), Some("new")));
         assert_eq!(unset, key(None, Some("old")));
         assert_eq!(unset, key(Some("71883e40620a567a,34992f2b65a789a5"), Some("new")), "play.sh's two hashes");
         assert_eq!(unset, key(Some(&format!("all,-{name}")), Some("new")));

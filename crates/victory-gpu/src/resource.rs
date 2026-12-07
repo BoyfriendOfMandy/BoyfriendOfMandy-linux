@@ -5053,6 +5053,13 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `this` is the layer's texture at a mip handle (build plan part A3, `crate::mips`): its host copy is the
+/// layer's own, filled by the mip uploads, never from title memory.
+#[cfg(windows)]
+pub(crate) fn at_mip_handle(this: This) -> bool {
+    !this.is_null() && resource(this).at_handle()
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]

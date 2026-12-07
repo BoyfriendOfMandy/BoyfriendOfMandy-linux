@@ -567,8 +567,9 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// because no buffer could be placed; of the host's refusals, those of arrays
 /// no page of which is shown twice (what the plain fallback would have
 /// taken); arrays demoted; ranges left to a class on tier 1 ([`claimed`]);
-/// regions retired; our views of them unmapped.
-static PAGES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// regions retired; our views of them unmapped; buffers left to a copy for
+/// lying in a stretch's last 64 KiB ([`room_after`]).
+static PAGES: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// [`PAGES`]' places.
 const P_OPENED: usize = 0;
@@ -584,6 +585,21 @@ const P_DEMOTED: usize = 9;
 const P_CLAIMED: usize = 10;
 const P_RETIRED: usize = 11;
 const P_UNMAPPED: usize = 12;
+const P_AT_THE_END: usize = 13;
+
+/// Whether a buffer whose pages end at `end` (64 KiB aligned) has at least
+/// 64 KiB of the region after it. Past a region our view of the section ends,
+/// and the region is a heap of its own, so a read past the title's buffer (an
+/// unsized root view, a constant view rounded up to 256 bytes) finds no
+/// memory there and faults on the card; a copy (the tracked path) lies in the
+/// host's own memory, where such a read finds the copy's neighbours. So a
+/// buffer in a stretch's last 64 KiB goes the copy's way, and its array stays
+/// on tier 2. (Session X3, 2026-12-07: an MMU fault on the card 67 s into a
+/// run with page arrays in place, after two arrays whose stretches end at
+/// holes were demoted; the cause not yet known, this a way to it closed.)
+fn room_after(end: u64, region_end: u64) -> bool {
+    end.checked_add(K64).is_some_and(|after| after <= region_end)
+}
 
 /// Why the plain fallback ([`decide`]'s second step) refuses: it is not built.
 ///
@@ -730,6 +746,9 @@ fn pages_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 enum Unplaced {
     /// No view shows the memory, or its array is off tier 2 already.
     NotOurs,
+    /// In the last 64 KiB of its stretch ([`room_after`]): a copy, the array
+    /// as it is.
+    AtTheEnd,
     /// Refused now: the array's number and section, the place in [`PAGES`],
     /// and why. The array was demoted.
     Refused { array: u64, section: usize, stat: usize, why: String },
@@ -806,6 +825,10 @@ fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64
     let Some(array) = &mut region.array else {
         return Err(Unplaced::NotOurs);
     };
+    if !room_after(end, region.end) {
+        PAGES[P_AT_THE_END].fetch_add(1, Ordering::Relaxed);
+        return Err(Unplaced::AtTheEnd);
+    }
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| Unplaced::Refused {
         array: array.array,
         section: array.section,
@@ -937,7 +960,8 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(
             "page arrays in place (VICTORY_IN_PLACE_PAGES, tier 2): {} regions opened ({} MB), {} title buffers and windows placed in them; refused: {} not \
              one in-order stretch of a section, {} over the most of a region, {} not committed, {} by the host ({} of arrays shown nowhere twice, which the \
-             plain fallback would take), {} no buffer; {} arrays demoted to tier 3; {} left to a class on tier 1; {} regions retired, {} of our views unmapped",
+             plain fallback would take), {} no buffer, {} in a stretch's last 64 KiB (a copy); {} arrays demoted to tier 3; {} left to a class on tier 1; {} regions \
+             retired, {} of our views unmapped",
             p[P_OPENED],
             p[P_BYTES] >> 20,
             p[P_PLACED],
@@ -947,6 +971,7 @@ pub(crate) fn log(frames: f64) {
             p[P_REFUSED],
             p[P_PLAIN_WANTED],
             p[P_NO_BUFFER],
+            p[P_AT_THE_END],
             p[P_DEMOTED],
             p[P_CLAIMED],
             p[P_RETIRED],
@@ -980,6 +1005,18 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    /// A buffer goes in place only with 64 KiB of its region after its last page block; one in the stretch's last
+    /// 64 KiB is left to a copy (negative control: one block further in, it goes in place).
+    #[test]
+    fn a_buffer_at_a_stretchs_end_is_left_to_a_copy() {
+        use super::{K64, room_after};
+        let (start, end) = (0x1_0000_0000u64, 0x1_0040_0000u64);
+        assert!(!room_after(end, end), "its last block is the stretch's last");
+        assert!(room_after(end - K64, end), "one block before the end");
+        assert!(room_after(start + K64, end));
+        assert!(!room_after(u64::MAX - 1, u64::MAX), "no overflow");
+    }
+
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1427,7 +1464,8 @@ mod tests {
                 views.push(view);
             }
             let base = hole as u64;
-            let (start, len) = (base + K as u64 + 0x80, 6 * K as u64);
+            // (Across both views, and with a page block of the stretch after its last: `room_after`.)
+            let (start, len) = (base + K as u64 + 0x80, 5 * K as u64);
             // (On tier 2 whatever the switch: the test is of the path, not of the run's tiers.)
             let placed = pages_place_in(&device, start, len, |_| true).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.bias, 0x80);
@@ -1435,6 +1473,14 @@ mod tests {
                 let r = regions();
                 let i = r.holding(base, base + 8 * K as u64).expect("one region for the whole stretch");
                 assert!(r.open[i].array.as_ref().is_some_and(|a| a.section == section as usize && a.placed.len() == 1));
+            }
+            // A buffer in the stretch's last page block is left to a copy, the array as it is (`room_after`).
+            let last = pages_place_in(&device, base + 7 * K as u64 + 0x80, 0x100, |_| true);
+            assert!(matches!(last, Err(Unplaced::AtTheEnd)), "{:?}", last.as_ref().err());
+            {
+                let r = regions();
+                let i = r.holding(base, base + 8 * K as u64).expect("the region stays");
+                assert!(r.open[i].array.as_ref().is_some_and(|a| a.placed.len() == 1), "nothing more placed");
             }
             // The title writes through its own view: a copy from the heap sees it.
             let mut rig = crate::inplace::Rig::new(&device).unwrap();
