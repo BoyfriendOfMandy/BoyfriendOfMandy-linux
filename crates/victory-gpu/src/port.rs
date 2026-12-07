@@ -1464,7 +1464,8 @@ mod tests {
                 views.push(view);
             }
             let base = hole as u64;
-            let (start, len) = (base + K as u64 + 0x80, 6 * K as u64);
+            // (Across both views, and with a page block of the stretch after its last: `room_after`.)
+            let (start, len) = (base + K as u64 + 0x80, 5 * K as u64);
             // (On tier 2 whatever the switch: the test is of the path, not of the run's tiers.)
             let placed = pages_place_in(&device, start, len, |_| true).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.bias, 0x80);
@@ -1472,6 +1473,14 @@ mod tests {
                 let r = regions();
                 let i = r.holding(base, base + 8 * K as u64).expect("one region for the whole stretch");
                 assert!(r.open[i].array.as_ref().is_some_and(|a| a.section == section as usize && a.placed.len() == 1));
+            }
+            // A buffer in the stretch's last page block is left to a copy, the array as it is (`room_after`).
+            let last = pages_place_in(&device, base + 7 * K as u64 + 0x80, 0x100, |_| true);
+            assert!(matches!(last, Err(Unplaced::AtTheEnd)), "{:?}", last.as_ref().err());
+            {
+                let r = regions();
+                let i = r.holding(base, base + 8 * K as u64).expect("the region stays");
+                assert!(r.open[i].array.as_ref().is_some_and(|a| a.placed.len() == 1), "nothing more placed");
             }
             // The title writes through its own view: a copy from the heap sees it.
             let mut rig = crate::inplace::Rig::new(&device).unwrap();
