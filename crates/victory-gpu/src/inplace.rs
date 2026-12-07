@@ -103,6 +103,17 @@ fn most() -> u64 {
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// `STATS[4]` by reason, since the start: views hold part of it only
+/// (holes), views from more than one place (scattered), one run of a
+/// section that is not known committed or with `VICTORY_INPLACE_VIEWS` off,
+/// no view and not private memory committed whole.
+static DOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn down(why: usize) {
+    STATS[4].fetch_add(1, Ordering::Relaxed);
+    DOWN[why].fetch_add(1, Ordering::Relaxed);
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
@@ -143,8 +154,16 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let run = match cover(start as usize, len as usize) {
         Cover::None => None,
         Cover::Run(section, offset) if views_on() => Some((section, offset)),
-        _ => {
-            STATS[4].fetch_add(1, Ordering::Relaxed);
+        Cover::Holes => {
+            down(0);
+            return None;
+        }
+        Cover::Scattered => {
+            down(1);
+            return None;
+        }
+        Cover::Run(..) => {
+            down(2);
             return None;
         }
     };
@@ -165,7 +184,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             Some(placed)
         }
         Err(None) => {
-            STATS[4].fetch_add(1, Ordering::Relaxed);
+            down(if run.is_some() { 2 } else { 3 });
             None
         }
         Err(Some(e)) => {
@@ -275,6 +294,14 @@ fn say() {
         s[5],
         s[6],
         s[7]
+    );
+    let d: Vec<u64> = DOWN.iter().map(|d| d.load(Ordering::Relaxed)).collect();
+    tracing::info!(
+        "title memory in place, turned down by reason: {} holes in the views, {} views from more than one place, {} one run of a section not known committed (or VICTORY_INPLACE_VIEWS off), {} no view and not private memory committed whole",
+        d[0],
+        d[1],
+        d[2],
+        d[3]
     );
 }
 
