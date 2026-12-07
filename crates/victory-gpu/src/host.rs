@@ -12242,6 +12242,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
+    /// `VICTORY_REFRESH_APART`: per copy (by address), ranges kept apart from
+    /// its entry in `refreshes` instead of joined into it ([`refresh_apart`]).
+    apart: ByCopy<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -12285,6 +12288,63 @@ pub(crate) fn asked_spans(runs: &[&HostList]) -> Vec<(usize, usize)> {
     let mut batch = Batch::default();
     batch.copy_spans(runs);
     batch.asked().collect()
+}
+
+/// `VICTORY_REFRESH_APART=<KiB>`: refreshes of one copy in a submission
+/// that lie more than that far from each other are done as separate ranges,
+/// not joined into one from the lowest start to the furthest end (off
+/// unset; `1` alone means 64 KiB). Made for root view sizes
+/// (`crate::rootsize`): two sized views far apart in one buffer joined back
+/// to nearly the whole buffer (notes/ROOT-SIZE-TRIED-2026-12-06.md).
+fn refresh_apart() -> Option<usize> {
+    static GAP: OnceLock<Option<usize>> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let v = std::env::var("VICTORY_REFRESH_APART").ok()?;
+        let kib: usize = v.trim().parse().ok().filter(|&k| k > 0)?;
+        let gap = if kib == 1 { 64 << 10 } else { kib << 10 };
+        tracing::info!(gap, "refreshes of a copy further apart than this are kept apart (VICTORY_REFRESH_APART)");
+        Some(gap)
+    })
+}
+
+/// Most ranges kept apart per copy in a submission; past it they join.
+const APART_MAX: usize = 16;
+
+/// [`Batch::add`] with `VICTORY_REFRESH_APART`: `new` is kept apart from
+/// the copy's joined range `main` (true) when it lies more than `gap` from
+/// it, joined into a range already apart within `gap` of it, or as a new one
+/// while there is room; false: join it into `main` as before.
+fn keep_apart(ranges: &mut Vec<(usize, usize)>, main: (usize, usize), new: (usize, usize), gap: usize) -> bool {
+    let near = |r: (usize, usize)| new.0 <= r.1.saturating_add(gap) && r.0 <= new.1.saturating_add(gap);
+    if near(main) {
+        return false;
+    }
+    if let Some(r) = ranges.iter_mut().find(|r| near(**r)) {
+        (r.0, r.1) = (r.0.min(new.0), r.1.max(new.1));
+        return true;
+    }
+    if ranges.len() < APART_MAX {
+        ranges.push(new);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod refresh_apart_tests {
+    #[test]
+    fn far_ranges_stay_apart_near_ones_join() {
+        let mut r = Vec::new();
+        let main = (0x1000, 0x2000);
+        assert!(!super::keep_apart(&mut r, main, (0x2100, 0x2200), 0x1000), "near main: joined");
+        assert!(super::keep_apart(&mut r, main, (0x10_0000, 0x10_1000), 0x1000));
+        assert!(super::keep_apart(&mut r, main, (0x10_1800, 0x10_2000), 0x1000));
+        assert_eq!(r, vec![(0x10_0000, 0x10_2000)], "near an apart one: joined into it");
+        for i in 1..super::APART_MAX {
+            assert!(super::keep_apart(&mut r, main, (0x100_0000 * i, 0x100_0000 * i + 16), 0x1000));
+        }
+        assert!(!super::keep_apart(&mut r, main, (0x7000_0000, 0x7000_0010), 0x1000), "full: joined into main");
+    }
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -12516,6 +12576,7 @@ impl Batch {
     /// Emptied (the room kept) for the thread's next submission.
     fn give_back(mut self) {
         self.refreshes.clear();
+        self.apart.clear();
         self.index.clear();
         self.textures.clear();
         self.due.clear();
@@ -12594,6 +12655,12 @@ impl Batch {
         match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
+                if let Some(gap) = refresh_apart() {
+                    let (_, ranges) = self.apart.entry(key).or_insert_with(|| (shadow.clone(), Vec::new()));
+                    if keep_apart(ranges, (r.1, r.2), (address, end), gap) {
+                        return;
+                    }
+                }
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
             None => {
@@ -12611,7 +12678,15 @@ impl Batch {
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if let Some((shadow, ranges)) = self.apart.remove(&key) {
+            for (from, to) in ranges {
+                if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+                    Self::update(&shadow, from, to);
+                }
+            }
+        }
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -12829,6 +12904,9 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        for (_, (shadow, ranges)) in self.apart.drain() {
+            self.refreshes.extend(ranges.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        }
         if self.refreshes.is_empty() {
             return;
         }
