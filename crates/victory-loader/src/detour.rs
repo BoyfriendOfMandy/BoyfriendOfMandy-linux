@@ -153,6 +153,25 @@ pub fn replaceable(site: &Site) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether `site` names a direct call that [`Hook::Call`] can aim elsewhere: five bytes, its hash well formed.
+pub fn call_well_formed(site: &Site) -> Result<(), Error> {
+    if site.len != 5 {
+        return Err(Error::Length(site.len));
+    }
+    if !hash_ok(site.hash) {
+        return Err(Error::NoHash);
+    }
+    Ok(())
+}
+
+/// The five bytes written over a direct call at `target`: a call of `relay`.
+pub fn call_code(target: usize, relay: usize) -> Result<Vec<u8>, Error> {
+    let to = i32::try_from(relay as i64 - (target + 5) as i64).map_err(|_| Error::Reach(relay))?;
+    let mut code = vec![0xE8];
+    code.extend_from_slice(&to.to_le_bytes());
+    Ok(code)
+}
+
 /// Whether `patch` can be placed as it is written: 1 to [`MAX_PATCH`]
 /// bytes rewritten with as many, its hash well formed.
 pub fn patch_well_formed(patch: &Patch) -> Result<(), Error> {
@@ -274,6 +293,9 @@ pub enum Hook<'a> {
     Replace { site: &'a Site, handler: usize },
     /// Whole instructions rewritten in place, the same length.
     Patch(&'a Patch),
+    /// A direct call in title code (`call rel32`, the five bytes `site` names) made to call `handler`, through a relay
+    /// of ours in reach; the function it called stays as it is for every other caller.
+    Call { site: &'a Site, handler: usize },
 }
 
 impl Hook<'_> {
@@ -283,6 +305,7 @@ impl Hook<'_> {
         match self {
             Hook::Detour { site, .. } | Hook::Replace { site, .. } => (site.at, site.len, site.hash),
             Hook::Patch(patch) => (patch.at, patch.len, patch.hash),
+            Hook::Call { site, .. } => (site.at, site.len, site.hash),
         }
     }
 
@@ -292,6 +315,7 @@ impl Hook<'_> {
             Hook::Detour { site, .. } => well_formed(site),
             Hook::Replace { site, .. } => replaceable(site),
             Hook::Patch(patch) => patch_well_formed(patch),
+            Hook::Call { site, .. } => call_well_formed(site),
         }
     }
 }
@@ -433,6 +457,10 @@ pub unsafe fn place_all(base: usize, size: usize, hooks: &[(&str, Hook)]) -> Res
                 entry_code(target, site.len, slot).map_err(|why| refused(name, site.at, why))?
             }
             Hook::Patch(patch) => patch.new.to_vec(),
+            Hook::Call { site, handler } => {
+                let slot = new_slot(target, |_| Ok(relay_code(handler).to_vec())).map_err(|why| refused(name, site.at, why))?;
+                call_code(target, slot).map_err(|why| refused(name, site.at, why))?
+            }
         };
         writes.push((target, write));
     }
@@ -565,6 +593,23 @@ mod tests {
         let upper = Site { hash: "B5F350944D522A7931D90CCF29586793029E98B63A69DBAC975909953924A23D", ..site(7, &[]) };
         assert_eq!(well_formed(&upper), Err(Error::NoHash));
         assert_eq!(well_formed(&Site { hash: "", ..site(7, &[]) }), Err(Error::NoHash));
+    }
+
+    /// A call aimed elsewhere ([`Hook::Call`]): five bytes and a hash, written as a call of the relay, which may lie
+    /// either side of the call; one out of a 32-bit displacement's reach is refused.
+    #[test]
+    fn a_call_is_aimed_at_its_relay() {
+        let hash = leak_hash(b"x");
+        let site = |len| Site { at: 0, len, hash, rip_relative: &[] };
+        assert_eq!(call_well_formed(&site(5)), Ok(()));
+        assert_eq!(call_well_formed(&site(6)), Err(Error::Length(6)));
+        assert_eq!(call_well_formed(&Site { hash: "", ..site(5) }), Err(Error::NoHash));
+        assert_eq!(call_code(0x1000, 0x1105).unwrap(), [0xE8, 0x00, 0x01, 0x00, 0x00]);
+        assert_eq!(call_code(0x1000, 0x0F05).unwrap(), [0xE8, 0x00, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(call_code(0x1000, 0x1_0000_1005), Err(Error::Reach(0x1_0000_1005)));
+        let hook = Hook::Call { site: &site(5), handler: 0 };
+        assert_eq!(hook.span(), (0, 5, hash));
+        assert_eq!(hook.well_formed(), Ok(()));
     }
 
     #[test]

@@ -98,6 +98,18 @@ pub(crate) struct ResourceDesc {
     flags: u32,
 }
 
+impl ResourceDesc {
+    /// Its flags (render target 1, depth 2, unordered access 4, ...).
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// Its samples.
+    pub(crate) fn samples(&self) -> u32 {
+        self.sample_count
+    }
+}
+
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
@@ -4633,6 +4645,8 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
+            // (Build plan part A4: its readback buffer goes, `crate::copyback::buffers`; one load without one.)
+            crate::copyback::buffers::forget(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5224,8 +5238,21 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(not(windows))]
+    let _ = read;
     if !out.is_null() {
+        // (Build plan part A4: a texture the card writes that the title read-locks is read in its readback buffer,
+        // brought up to date first, `crate::copyback::buffers`; one load without the part.)
+        #[cfg(windows)]
+        if resource(this).desc.dimension != BUFFER
+            && crate::copyback::on()
+            && let Some(buffer) = crate::copyback::buffers::mapped(this, read, out)
+        {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(buffer) };
+            return S_OK;
+        }
         let data = resource(this).data();
         // (`VICTORY_PAGER`: a buffer at a piece's address is mapped at its system copy, `crate::pieces`. One load
         // without it.)

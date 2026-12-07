@@ -598,11 +598,18 @@ pub fn run(
     // whole where every byte of it matches this build, nothing of it otherwise. The log says placed, or why not.
     // The group replaces the root view setters (and hands their sizes on itself): with it placed, the root sizes'
     // detours of the same two functions are not.
+    // With the build plan's textures (VICTORY_TEXTURES, part A3) the group goes in its full mode, in one group with the
+    // title's mip streaming replaced (victory_hle::mips_front): the arena is both windows, the title's pool is not
+    // made, mip levels are the layer's handles. Refused whole, the group's own mode is tried. Either way it holds the
+    // same functions the root sizes and the finals would (the creation, the lock, the root view setters), so their
+    // relations to it below are those of `pager_front::placed()` in both modes; the full mode's other functions (the
+    // init and span replaced, the readback's destination, the mip functions) are no other group's (the overlap test,
+    // victory-loader `finals`).
     #[cfg(windows)]
     if execute && victory_loader::pager::wanted() {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_hle::pager_front::install(image.base(), size) };
+        unsafe { victory_hle::pager_front::install(image.base(), size, victory_loader::pager::full_wanted()) };
     }
     // The sizes of root views from the engine's own setters (VICTORY_ROOT_SIZES=1, VICTORY_LARP=1, or the A/B
     // turning VICTORY_ROOT_SIZES; off without them): the two setters detoured where the build's bytes match, each
@@ -675,10 +682,9 @@ pub fn run(
         unsafe { victory_hle::tables_front::install(image.base(), size) };
     }
     // Textures and mip levels (VICTORY_TEXTURES, part A3; off without it, and with it only with the pager's group in
-    // place, which it needs): the part's built groups (streamed chunks, the view pool's frees, the band choice, the
-    // video planes), each whole or not at all. The pager's full mode, and the title's mip streaming replaced, are not
-    // ported: the pager's group stays in its own mode above, so the root sizes' and the finals' relations to it are as
-    // they were. The log says which groups went in.
+    // place, which it needs): the part's other groups (streamed chunks, the view pool's frees, the band choice, the
+    // video planes; with the full mode in place, the mip counts in diagnostics builds), each whole or not at all. The
+    // title's mip streaming went in with the pager's group above, in its full mode. The log says which groups went in.
     #[cfg(windows)]
     if execute && victory_loader::textures::wanted() {
         if victory_hle::pager_front::placed() {
@@ -693,11 +699,14 @@ pub fn run(
         }
     }
     // The copy-backs (VICTORY_COPYBACK, part A4): their readback objects need no hook of their own (the finals
-    // group's creation, lock and release tell them, placed above for them if need be); the texture half's hooks are
-    // not ported, so its group is not placed. The log says which.
+    // group's creation, lock and release tell them, placed above for them if need be); the texture half (the water's
+    // functions replaced at their boundary, the query step's call aimed at the layer, the samplers as read points) is
+    // placed whole or not at all. The log says which.
     #[cfg(windows)]
     if execute && copyback {
-        victory_hle::copyback_front::installed(finals_placed);
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::copyback_front::install(image.base(), size, finals_placed) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

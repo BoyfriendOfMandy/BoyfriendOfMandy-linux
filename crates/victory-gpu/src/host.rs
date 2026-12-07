@@ -3734,6 +3734,8 @@ struct Deferred {
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
+    /// Build plan part A4: textures with a readback buffer its shaders write (`crate::copyback::buffers`).
+    kept_written: Vec<usize>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
@@ -3815,6 +3817,7 @@ impl Deferred {
             writes,
             backs,
             back_wanted,
+            kept_written,
             texture_backs,
             budget_zeroed,
             indirect_readable,
@@ -3838,6 +3841,7 @@ impl Deferred {
         writes.clear();
         backs.clear();
         back_wanted.clear();
+        kept_written.clear();
         texture_backs.clear();
         *budget_zeroed = false;
         *indirect_readable = 0;
@@ -4967,6 +4971,7 @@ mod deferred_review {
             writes,
             backs,
             back_wanted,
+            kept_written,
             texture_backs,
             budget_zeroed,
             indirect_readable,
@@ -4990,6 +4995,7 @@ mod deferred_review {
             && writes.is_empty()
             && backs.is_empty()
             && back_wanted.is_empty()
+            && kept_written.is_empty()
             && texture_backs.is_empty()
             && !*budget_zeroed
             && *indirect_readable == 0
@@ -11012,6 +11018,15 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        // (Build plan part A4: a texture with a readback buffer is copied back at the title's read, not here,
+        // `crate::copyback::buffers`; one load without the part.)
+        if crate::copyback::buffers::any()
+            && crate::resource::made_copy(resource)
+                .is_some_and(|copy| crate::copyback::buffers::kept_copy(std::sync::Arc::as_ptr(&copy) as usize))
+        {
+            self.deferred().kept_written.push(resource as usize);
+            return;
+        }
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -11038,6 +11053,32 @@ impl HostList {
     /// back go into read-back buffers ([`crate::texback::record`]).
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
+        // (Build plan part A4: a texture with a readback buffer is left in the common state, where the copy queue
+        // takes it at the title's read, and its use noted for the submission, `crate::copyback::buffers`; one load
+        // without the part.)
+        if crate::copyback::buffers::any() {
+            const COMMON: u32 = 0;
+            let written = std::mem::take(&mut self.deferred().kept_written);
+            let kept: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)> = self
+                .states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(key, _)| crate::copyback::buffers::kept_copy(**key))
+                .map(|(_, (start, end, copy))| {
+                    let wrote = crate::copyback::buffers::writes(*start) || crate::copyback::buffers::writes(*end);
+                    (copy.clone(), wrote)
+                })
+                .collect();
+            let list = self.list.as_raw() as usize;
+            for (copy, wrote) in kept {
+                let noted = written.iter().any(|&r| {
+                    crate::resource::made_copy(r as crate::object::This).is_some_and(|c| std::sync::Arc::ptr_eq(&c, &copy))
+                });
+                self.settle(&copy, COMMON);
+                crate::copyback::buffers::closing(list, std::sync::Arc::as_ptr(&copy) as usize, wrote || noted);
+            }
+        }
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
