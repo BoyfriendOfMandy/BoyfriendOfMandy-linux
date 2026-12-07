@@ -316,22 +316,34 @@ fn full_mode() -> [(&'static str, Hook<'static>); 3] {
 
 /// Places the group in the image of `size` bytes at `base`, whole or not at
 /// all, and says which; `full`: in its full mode, in one group with the
-/// title's mip streaming replaced (build plan part A3; the own mode is
-/// tried if that is refused). True if placed (in either mode).
+/// title's mip streaming replaced (build plan part A3); `own`: its own mode
+/// may go in, without `full` or if that is refused (the group named,
+/// `victory_loader::pager::Mode::FullOrOwn`; under `VICTORY_ARCH=new` alone
+/// it may not). True if placed (in either mode).
 ///
 /// # Safety
 /// The image is mapped at `base` and no title thread runs yet.
-pub unsafe fn install(base: usize, size: usize, full: bool) -> bool {
+pub unsafe fn install(base: usize, size: usize, full: bool, own: bool) -> bool {
     if full {
         // SAFETY: by the caller.
         if unsafe { install_as(base, size, true) } {
             crate::mips_front::mips_placed();
             return true;
         }
+        if !own {
+            tracing::warn!(
+                "pager (VICTORY_ARCH=new): the full mode was not placed; nothing of the group is (its own mode goes in \
+                 only with VICTORY_PAGER=1 named): the title's pager and mip streaming as before"
+            );
+            return false;
+        }
         tracing::warn!(
             "pager (VICTORY_TEXTURES): the full mode was not placed; the group's own mode is tried, and the title's mip \
              streaming stays the title's"
         );
+    }
+    if !own {
+        return false;
     }
     // SAFETY: by the caller.
     unsafe { install_as(base, size, false) }

@@ -605,11 +605,22 @@ pub fn run(
     // relations to it below are those of `pager_front::placed()` in both modes; the full mode's other functions (the
     // init and span replaced, the readback's destination, the mip functions) are no other group's (the overlap test,
     // victory-loader `finals`).
+    // Under VICTORY_ARCH=new alone the group goes in only in its full mode, with the textures part (the larp project's
+    // only way, `victory_loader::pager::mode_from`); its own mode only when VICTORY_PAGER=1 or VICTORY_LARP=1 is named.
+    #[cfg(windows)]
+    if execute && victory_loader::pager::mode() == victory_loader::pager::Mode::OffWithoutTextures {
+        tracing::info!(
+            "pager (VICTORY_ARCH=new): not placed, as the textures part (VICTORY_TEXTURES) is off: under VICTORY_ARCH=new \
+             the group goes in only in its full mode, with the textures part; the title's pager and mip streaming as \
+             before (VICTORY_PAGER=1 places its own mode)"
+        );
+    }
     #[cfg(windows)]
     if execute && victory_loader::pager::wanted() {
         let size = image.info().size_of_image as usize;
+        let own = victory_loader::pager::mode() == victory_loader::pager::Mode::FullOrOwn;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_hle::pager_front::install(image.base(), size, victory_loader::pager::full_wanted()) };
+        unsafe { victory_hle::pager_front::install(image.base(), size, victory_loader::pager::full_wanted(), own) };
     }
     // The sizes of root views from the engine's own setters (VICTORY_ROOT_SIZES=1, VICTORY_LARP=1, or the A/B
     // turning VICTORY_ROOT_SIZES; off without them): the two setters detoured where the build's bytes match, each

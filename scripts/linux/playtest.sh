@@ -379,7 +379,7 @@ computeq|VICTORY_ASYNC_QUEUE=on|no|a part of the build plan alone on the layer o
 threads16|VICTORY_THIN_THREADS=16|no|a part of the build plan alone on the layer of today, B6: sixteen list threads, not eight (list threads ms)|base
 archnofeednotes|VICTORY_ARCH=new VICTORY_FEED_NOTES=0|no|arch without one part (VICTORY_FEED_NOTES=0): what that part gives inside the whole|arch
 archnocopysend|VICTORY_ARCH=new VICTORY_COPY_SEND=0|no|arch without one part (VICTORY_COPY_SEND=0): what that part gives inside the whole|arch
-archnotextures|VICTORY_ARCH=new VICTORY_TEXTURES=0|no|arch without one part (VICTORY_TEXTURES=0): what that part gives inside the whole|arch
+archnotextures|VICTORY_ARCH=new VICTORY_TEXTURES=0|no|arch without one part (VICTORY_TEXTURES=0; the pager group, which goes in with it under the arch alone, stays out too): what that part gives inside the whole|arch
 archnocopyback|VICTORY_ARCH=new VICTORY_COPYBACK=0|no|arch without one part (VICTORY_COPYBACK=0): what that part gives inside the whole|arch
 archnoinplace|VICTORY_ARCH=new VICTORY_IN_PLACE_PAGES=0|no|arch without one part (VICTORY_IN_PLACE_PAGES=0): what that part gives inside the whole|arch
 archnotables|VICTORY_ARCH=new VICTORY_TABLES=0|no|arch without one part (VICTORY_TABLES=0): what that part gives inside the whole|arch

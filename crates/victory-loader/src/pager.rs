@@ -331,13 +331,59 @@ pub fn wanted_from(pager: Option<&str>, larp: Option<&str>, arch: victory_core::
     victory_core::arch::part_from(trimmed, larp.map(str::trim) == Some("1"), arch, true)
 }
 
-/// Whether the group is to be placed (the switches read once).
-pub fn wanted() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+/// How the group goes in ([`mode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Not placed: the title's own pager.
+    Off,
+    /// On only through `VICTORY_ARCH=new`, and the textures part off: not placed either (the title's own pager).
+    OffWithoutTextures,
+    /// On only through `VICTORY_ARCH=new`, with the textures part: its full mode, or nothing if that is refused.
+    FullOnly,
+    /// Named (`VICTORY_PAGER=1` or `VICTORY_LARP=1`): its full mode with the textures part, its own mode without it or
+    /// if the full mode is refused.
+    FullOrOwn,
+}
+
+/// How the group goes in, from its switches and whether the textures part is on (`textures`:
+/// `crate::textures::part_from`, the pager aside).
+///
+/// The group's own mode (the title's pool, windows and mip streaming kept, its resource maps from the layer's arena)
+/// is this program's: the larp project places its pager with its mip replacement always (its `apps/larp/src/run.rs`
+/// installs `stream_pager`, then `mips`), so the full mode is the one it has run. Under `VICTORY_ARCH=new` alone the
+/// group goes in only that way: with the textures part off (the `archnotextures` row), it stays out and the title's
+/// pager and mip streaming are as before. (Session X, 2026-12-07: of the `VICTORY_ARCH=new` runs, only the one with
+/// `VICTORY_TEXTURES=0`, the own mode, stopped on a check of the title's own, 25 s in.) The own mode stays for a
+/// named `VICTORY_PAGER=1` or `VICTORY_LARP=1`, as it was.
+pub fn mode_from(pager: Option<&str>, larp: Option<&str>, arch: victory_core::arch::Arch, textures: bool) -> Mode {
+    if !wanted_from(pager, larp, arch) {
+        return Mode::Off;
+    }
+    let named = pager.map(str::trim) == Some("1") || larp.map(str::trim) == Some("1");
+    match (named, textures) {
+        (true, _) => Mode::FullOrOwn,
+        (false, true) => Mode::FullOnly,
+        (false, false) => Mode::OffWithoutTextures,
+    }
+}
+
+/// [`mode_from`] with the switches read once.
+pub fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        wanted_from(var("VICTORY_PAGER").as_deref(), var("VICTORY_LARP").as_deref(), victory_core::arch::arch())
+        mode_from(
+            var("VICTORY_PAGER").as_deref(),
+            var("VICTORY_LARP").as_deref(),
+            victory_core::arch::arch(),
+            crate::textures::part(),
+        )
     })
+}
+
+/// Whether the group is to be placed (the switches read once; [`mode`]).
+pub fn wanted() -> bool {
+    matches!(mode(), Mode::FullOnly | Mode::FullOrOwn)
 }
 
 #[cfg(test)]
@@ -359,6 +405,34 @@ mod tests {
         assert!(!wanted_from(Some("0"), Some("1"), Arch::New), "its own 0 wins over both");
         // `wanted` reads no other variable: an A/B naming the switch is no
         // value of it (the test above passes it as one and is refused).
+    }
+
+    /// Under `VICTORY_ARCH=new` alone the group goes in only in its full mode, with the textures part (the larp
+    /// project's only way); without the part it stays out. Named, it goes in as before (negative control: the same
+    /// switches with `VICTORY_PAGER=1` or `VICTORY_LARP=1` keep the own mode). Its own `0`, or the switches unset,
+    /// keep it out.
+    #[test]
+    fn under_the_arch_alone_the_group_goes_in_only_in_its_full_mode() {
+        use victory_core::arch::Arch;
+        assert_eq!(mode_from(None, None, Arch::New, true), Mode::FullOnly);
+        assert_eq!(mode_from(None, None, Arch::New, false), Mode::OffWithoutTextures, "archnotextures");
+        assert_eq!(mode_from(Some(""), Some("0"), Arch::New, false), Mode::OffWithoutTextures);
+        assert_eq!(mode_from(Some("1"), None, Arch::New, false), Mode::FullOrOwn, "named: its own mode as before");
+        assert_eq!(mode_from(Some(" 1 "), None, Arch::Old, false), Mode::FullOrOwn);
+        assert_eq!(mode_from(None, Some("1"), Arch::New, false), Mode::FullOrOwn, "VICTORY_LARP=1: as before");
+        assert_eq!(mode_from(Some("1"), None, Arch::New, true), Mode::FullOrOwn);
+        assert_eq!(mode_from(Some("0"), Some("1"), Arch::New, true), Mode::Off, "its own 0");
+        assert_eq!(mode_from(None, None, Arch::Old, true), Mode::Off, "off by default");
+        // `wanted` is the two placed modes; the textures part rides on it as before.
+        for (pager, larp, arch, textures) in [
+            (None, None, Arch::New, true),
+            (None, None, Arch::New, false),
+            (Some("1"), None, Arch::Old, false),
+            (Some("0"), None, Arch::New, true),
+        ] {
+            let placed = matches!(mode_from(pager, larp, arch, textures), Mode::FullOnly | Mode::FullOrOwn);
+            assert_eq!(placed, wanted_from(pager, larp, arch) && (textures || pager == Some("1")), "{pager:?} {arch:?}");
+        }
     }
 
     /// The detoured sites can be detoured, the replaced ones replaced, the
