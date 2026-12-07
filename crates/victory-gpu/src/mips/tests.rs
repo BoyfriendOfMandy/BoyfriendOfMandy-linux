@@ -397,6 +397,34 @@ fn a_live_handle_is_there_and_a_released_one_is_not() {
     assert_eq!(mapped(handle_of(1 << 20, 9), 64), 0);
 }
 
+/// The layer's texture at a handle (`crate::resource::texture_at`): none for a handle not known; one object for the
+/// handle's life whatever the view's filler words; no title memory, and all of it there for the slots
+/// (`crate::texture::mapped_bytes`). Negative control: a texture at a title address is today's, its memory there.
+#[cfg(windows)]
+#[test]
+fn a_texture_at_a_handle_is_its_one_object_with_no_title_memory() {
+    let _s = serial();
+    let desc = words(64, 64, 1, 7, 9);
+    assert!(crate::resource::texture_at(handle_of(3, 1), &desc).is_none(), "a handle not known: none");
+    let h = hand_out(&range(Kind::InPlace, desc, 0, 1 << 20));
+    let a = crate::resource::texture_at(h, &desc).expect("made at the handle");
+    let mut filler = desc;
+    filler[1] = 7;
+    assert_eq!(crate::resource::texture_at(h, &filler), Some(a), "one object for the handle");
+    assert!(crate::resource::texture_memory(a).is_none(), "no title memory at a handle");
+    assert_eq!(crate::texture::mapped_bytes(h as *const u8, 4096), 4096, "all there for the slots");
+    let layout = layout_of(&key_of(&desc)).unwrap();
+    let memory = Box::leak(vec![0u8; layout.size as usize + 65536].into_boxed_slice());
+    let at = (memory.as_ptr() as u64).next_multiple_of(65536);
+    let b = crate::resource::texture_at(at, &desc).expect("today's");
+    assert!(crate::resource::texture_memory(b).is_some_and(|(m, _)| m as u64 == at), "its memory where it is");
+    let waiting = || LINGER.lock().unwrap().as_ref().map_or(0, |q| q.len());
+    let before = waiting();
+    release(h);
+    assert_eq!(crate::texture::mapped_bytes(h as *const u8, 4096), 0, "a released handle's: none");
+    assert_eq!(waiting(), before + 1, "its object waits to be let go");
+}
+
 #[test]
 fn the_line_says_the_counts_and_only_the_premises_broken() {
     let mut c = [0u64; COUNTS];

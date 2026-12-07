@@ -792,6 +792,165 @@ mod tests {
         assert!(!writes(0), "common");
     }
 
+    /// WARP, the plan's row: a read of a texture's buffer while a writer flight is still in the air. The writer, on the
+    /// direct queue, copies new texels (2) into the texture and leaves it in the common state, held back behind a fence
+    /// of the test's until a helper thread lets it go. With the wait for the writer, the copy-back on a copy queue of its
+    /// own (the texture promoted from the common state, `record_copy`), waited for on its own fence, returns the
+    /// writer's texels; without it (negative control), the texels from before (1).
+    #[cfg(windows)]
+    #[test]
+    fn warp_a_read_while_a_writer_is_in_the_air_returns_the_writers_texels() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+        let Some(device) = crate::inplace::tests::warp() else {
+            eprintln!("no software device: skipped");
+            return;
+        };
+        const SIDE: u32 = 64;
+        // SAFETY (the rest): D3D12 calls on objects of this test, each waited for before its objects go.
+        unsafe {
+            let texture_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(SIDE),
+                Height: SIDE,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut total) = (0u32, 0u64);
+            device.GetCopyableFootprints(&texture_desc, 0, 1, 0, Some(&mut footprint), Some(&mut rows), None, Some(&mut total));
+            let buffer = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: total,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+                made.unwrap()
+            };
+            let upload = |value: f32| {
+                let b = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut data = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut data)).unwrap();
+                let floats = std::slice::from_raw_parts_mut(data.cast::<f32>(), total as usize / 4);
+                floats.fill(value);
+                b.Unmap(0, None);
+                b
+            };
+            let queue = |kind| device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() });
+            let direct = queue(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let copy = queue(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let wait_for = |fence: &ID3D12Fence, value: u64| {
+                fence.SetEventOnCompletion(value, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            };
+            for wait in [true, false] {
+                let mut texture: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &texture_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut texture,
+                    )
+                    .unwrap();
+                let texture = texture.unwrap();
+                // A writer list: the texels from `from`, the texture left in the common state.
+                let writer = |from: &ID3D12Resource| -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let source = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(from),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                    list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                    list.Close().unwrap();
+                    (allocator, list)
+                };
+                let (old, new) = (upload(1.0), upload(2.0));
+                let flights: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let first = writer(&old);
+                direct.ExecuteCommandLists(&[Some(first.1.cast().unwrap())]);
+                direct.Signal(&flights, 1).unwrap();
+                wait_for(&flights, 1);
+                // The writer flight, held behind the gate.
+                let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let second = writer(&new);
+                direct.Wait(&gate, 1).unwrap();
+                direct.ExecuteCommandLists(&[Some(second.1.cast().unwrap())]);
+                direct.Signal(&flights, 2).unwrap();
+                assert!(flights.GetCompletedValue() < 2, "the writer is in the air");
+                let opener = wait.then(|| {
+                    let gate = gate.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        gate.Signal(1).unwrap();
+                    })
+                });
+                // The read: the wait for every flight in the air that uses the texture, then the copy-back on the copy
+                // queue, waited for on its own fence.
+                if wait {
+                    wait_for(&flights, 2);
+                }
+                let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).unwrap();
+                record_copy(&list, &texture, &back, footprint);
+                list.Close().unwrap();
+                copy.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                let copied: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                copy.Signal(&copied, 1).unwrap();
+                wait_for(&copied, 1);
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let texel = data.cast::<f32>().read();
+                back.Unmap(0, None);
+                if wait {
+                    assert_eq!(texel, 2.0, "the writer's texels");
+                } else {
+                    assert_eq!(texel, 1.0, "negative control: without the wait, the texels from before");
+                    gate.Signal(1).unwrap();
+                }
+                if let Some(opener) = opener {
+                    opener.join().unwrap();
+                }
+                // The writer has run before its objects go.
+                wait_for(&flights, 2);
+                drop((first, second, allocator, list));
+            }
+        }
+    }
+
     #[test]
     fn the_line_says_what_was_made_and_copied() {
         let mut c = [0u64; N];

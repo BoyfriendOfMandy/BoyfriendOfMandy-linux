@@ -489,6 +489,22 @@ mod tests {
         for (name, site) in &MIP_COUNTS {
             assert_eq!(well_formed(site), Ok(()), "{name}");
         }
+        // The mip functions are replaced whole; the calls and globals they read are none of the sites.
+        let c = MIP_CALLS;
+        let calls = [
+            c.pool_release, c.round_size, c.file_offset, c.file_object, c.read, c.issued_seq, c.create_texture, c.name_hash,
+            c.take_storage, c.release_ref, c.set_min_mip, c.slot_set_min_mip, c.level_bytes, c.requested_bytes, c.push_free,
+            c.d3d_desc, c.view_alloc, c.create_srv, c.view_desc, c.create_placed_srv, c.publish_record, c.dict_ready,
+            c.texture_by_hash, c.readback_item, c.item_free_dest, c.item_free, c.bits_per_element, c.linear_offset, c.tls_init,
+        ];
+        let mut sorted = calls.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), calls.len(), "no two calls the same");
+        for (name, site) in &MIPS {
+            assert!(!calls.contains(&site.at), "{name} is a site and a call");
+        }
+        assert!(hash_ok(MIP_GLOBALS_REPLACED.readback_name), "the reader's name hash is a BLAKE3 only");
         assert_eq!(sites().len(), 3 + 1 + 1 + 1 + 10 + 7 + 10);
     }
 
@@ -513,6 +529,11 @@ mod tests {
         }
         for name in DIAGNOSTICS {
             assert!(!sites().iter().any(|(n, _)| n.contains(name)), "{name}");
+        }
+        // The mip functions go in with the pager's group (its full mode), not here; their sites are in the overlap test.
+        for (name, site) in &MIPS {
+            assert!(!built().iter().any(|(_, g)| g.iter().any(|(n, _)| n == name)), "{name}");
+            assert!(sites().iter().any(|(n, s)| n == name && s == *site), "{name}");
         }
         let mut globals = MIP_GLOBALS.to_vec();
         globals.sort_unstable();

@@ -1876,6 +1876,19 @@ fn lazy() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
 }
 
+/// Whether the host copy of a texture described by `desc` (with a clear
+/// value or not) is cut from a block of the pool's (`crate::pool`) rather
+/// than made in memory of its own: one the title fills (or a mip handle's,
+/// `crate::texheap`), single-sampled, with no clear value, in a layout that
+/// is no XOR mode.
+#[cfg(windows)]
+pub(crate) fn cut_from_block(desc: &ResourceDesc, clear: bool) -> bool {
+    fills(desc)
+        && desc.sample_count <= 1
+        && !clear
+        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+}
+
 /// Whether a texture described by `desc` takes its contents from title
 /// memory: one the host neither renders to nor writes (no target, depth or
 /// unordered access flag). Its host copy can be made again from that
@@ -4216,11 +4229,8 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
-        && d.sample_count <= 1
-        && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    // in no texel). (A mip handle's texture too: `crate::texheap`.)
+    if cut_from_block(desc, clear_value.is_some())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture(
@@ -5607,6 +5617,43 @@ mod tests {
 
     /// Only a resource made at an address the title mapped can lose its
     /// memory while it lives (`crate::texture::staged` asks only of those).
+    /// Build plan part A4, the texture half: a read Map of a texture is its memory with the copy-back off (the old
+    /// function), and with it on for any lock but a read lock of a texture the card writes (a write lock; a read lock of
+    /// a texture the title fills): the texture's memory, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_map_is_the_textures_memory_unless_the_copy_back_answers_it() {
+        let null = std::ptr::null();
+        let title = vec![0u8; KIB_64 as usize];
+        let mut at = null;
+        assert_eq!(
+            create_at_address(null, title.as_ptr() as u64, &texture(64, 64, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut at),
+            S_OK
+        );
+        // The title's lock: +0x30 its texture, whose +0x20 is the resource; +0x3C the mode.
+        let mut texture_object = [0u8; 0x40];
+        texture_object[0x20..0x28].copy_from_slice(&(at as usize).to_le_bytes());
+        let lock = |mode: u8| {
+            let mut lock = [0u8; 64];
+            lock[0x30..0x38].copy_from_slice(&(texture_object.as_ptr() as usize).to_le_bytes());
+            lock[0x3C] = mode;
+            lock
+        };
+        let mapped = |l: &mut [u8; 64]| {
+            let out = l.as_mut_ptr().cast::<*mut u8>();
+            assert_eq!(map(at, 0, std::ptr::null(), out), S_OK);
+            // SAFETY: `map` wrote the answer into the lock's first eight bytes.
+            unsafe { out.read() }
+        };
+        for (on, mode) in [(false, 1u8), (true, 2), (true, 1)] {
+            crate::copyback::on_in_test(Some(on));
+            let mut l = lock(mode);
+            assert_eq!(mapped(&mut l), title.as_ptr().cast_mut(), "copy-back {on}, mode {mode}: the texture's memory");
+        }
+        crate::copyback::on_in_test(None);
+        slot::<Release>(at, 0x10)(at);
+    }
+
     #[test]
     fn only_resources_at_a_title_address_may_lose_their_memory() {
         let null = std::ptr::null();

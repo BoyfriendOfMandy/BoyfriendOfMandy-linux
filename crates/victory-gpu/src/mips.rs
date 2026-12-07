@@ -148,7 +148,12 @@ pub(crate) fn key_of(desc: &[u32; 14]) -> [u32; 14] {
 pub(crate) fn layout_of(key: &[u32; 14]) -> Option<Layout> {
     let desc = crate::resource::desc_of_words(key);
     let texture = crate::resource::texture_layout(&desc)?;
-    let [plane]: [_; 1] = texture.planes.try_into().ok()?;
+    let [mut plane]: [_; 1] = texture.planes.try_into().ok()?;
+    // An XOR mode's addresses take the console's pipes and packers; a handle's range starts block-aligned (the title's
+    // allocator hands ranges out on 64 KiB).
+    if plane.layout.desc.swizzle.xor() {
+        plane.layout.configure_xor(crate::console::current().pipes());
+    }
     Some(plane.layout)
 }
 
