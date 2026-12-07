@@ -99,17 +99,18 @@ fn all_and_what_it_leaves_out_are_read() {
     let read = lower::parse_paired_for(Some("71883e40620a567a,34992f2b65a789a5"));
     assert!(!read.all && read.except.is_empty());
     assert_eq!(read.names, ["71883e40620a567a", "34992f2b65a789a5"]);
-    // Through the build plan's reader: the switch's own value first, else `all` under `new`, else
-    // nothing (stage 0 read `all` as nothing until this part was built).
+    // Through the build plan's reader: the switch's own value first, else the two programs of before
+    // under `new` (since Session X3; `all` only by name), else nothing.
     let at = |value: Option<&str>, arch| {
         let value = level_from(value.map(std::ffi::OsStr::new), arch, "VICTORY_PAIRED_FOR");
         lower::parse_paired_for(value.as_deref())
     };
     assert_eq!(at(None, Arch::Old), lower::PairedFor::default());
-    assert_eq!(at(None, Arch::New), lower::parse_paired_for(Some("all")));
-    let own = at(Some("71883e40620a567a,34992f2b65a789a5"), Arch::New);
-    assert!(!own.all, "its own value wins");
-    assert_eq!(own.names, lower::NAMED_BEFORE);
+    let under_new = at(None, Arch::New);
+    assert!(!under_new.all, "all is asked for by name");
+    assert_eq!(under_new.names, lower::NAMED_BEFORE);
+    let own = at(Some("all"), Arch::New);
+    assert!(own.all, "its own value wins");
     assert_eq!(at(Some("all,-71883e40"), Arch::Old).except, ["71883e40"]);
 }
 
@@ -267,4 +268,13 @@ fn under_all_a_program_not_named_is_translated_as_before() {
         assert_eq!(did, None, "{label}: no paired form on a host of 64-lane waves");
         assert_eq!(wide_all, super::paired_lower_tests::emitted_on(&native, None, 64).0, "{label}");
     }
+}
+
+/// Under `VICTORY_ARCH=new` the paired form goes to the programs `play.sh` named before the plan, the
+/// same as without it (victory-core's `VALUED`); `all` is asked for by name only.
+#[test]
+fn under_the_arch_the_paired_list_is_the_one_of_before() {
+    let under_new = victory_core::arch::VALUED.iter().find(|(name, _)| *name == "VICTORY_PAIRED_FOR").map(|(_, v)| *v);
+    assert_eq!(under_new, Some(lower::NAMED_BEFORE.join(",").as_str()));
+    assert_ne!(under_new, Some("all"));
 }

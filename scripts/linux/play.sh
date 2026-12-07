@@ -297,8 +297,8 @@ default WINENTSYNC "1"
 default VICTORY_WINDOWS_BAR_MB "6144"
 default VICTORY_ALIAS_CAST "1"
 default VICTORY_ALIAS_DIRECT "1"
-# (Under VICTORY_ARCH=new the build plan gives VICTORY_PAIRED_FOR its own value, all, which
-# names these two programs too: victory-core's arch.rs, the translator's paired_switch.rs.)
+# (Under VICTORY_ARCH=new the build plan gives VICTORY_PAIRED_FOR its own value, these same two
+# programs since Session X3 (victory-core's arch.rs; `all` is the row archpairedall).)
 if [ "${VICTORY_ARCH:-}" != new ]; then
     default VICTORY_PAIRED_FOR "71883e40620a567a,34992f2b65a789a5"
 fi

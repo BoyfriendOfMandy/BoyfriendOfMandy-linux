@@ -102,8 +102,12 @@ pub const VALUED: [(&str, &str); 8] = [
     ("VICTORY_INDIRECT_MERGE", "2"),
     // D2: one clamp after the pass that wrote the arguments (`1` is today's clamp-once).
     ("VICTORY_CLAMP_ONCE", "2"),
-    // D4: the paired form for every program that reaches the wave-wide or exchange forms.
-    ("VICTORY_PAIRED_FOR", "all"),
+    // D4: the paired form for the two programs `play.sh` names without the plan, as today. `all` (every program that
+    // reaches the wave-wide or exchange forms) is its own row until it is measured (`archpairedall`): it names
+    // programs today's forms translate exactly or drop, and its guarded loads run for every lane, so a loop the lanes
+    // leave at different times issues the slowest lane's loads for all of them (Session X3, 2026-12-07: the card
+    // 53 ms a frame against 30, one submission 31 ms).
+    ("VICTORY_PAIRED_FOR", "71883e40620a567a,34992f2b65a789a5"),
     // D5: the title's compute queues on a host compute queue (`plan` only plans).
     ("VICTORY_ASYNC_QUEUE", "on"),
     // B6: list threads.
