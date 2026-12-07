@@ -6140,7 +6140,8 @@ impl State {
         crate::copystat::add(crate::copystat::C::TableEntries, 1);
         // (Not entries read as unordered access: what shaders write through
         // them is noted at every draw.)
-        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
+        // (Not while a footprint is collected: its reads are noted in `readable`, `crate::elide::collecting`.)
+        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav && !crate::elide::collecting()).then(|| {
             // SAFETY: a descriptor slot in title memory.
             let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0, crate::frame::current())
@@ -6395,7 +6396,8 @@ impl State {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
+                // (Not while a footprint is collected: `crate::elide::collecting`.)
+                let once = ready_once() && selected.is_empty() && !group.has_uav && !crate::elide::collecting();
                 if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
@@ -6496,7 +6498,12 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        // (Not while a footprint is collected: `crate::elide::collecting`.)
+                        if kind == ResourceType::Srv
+                            && listed.ready.0 == list.epoch()
+                            && listed.ready.1 == tested.0
+                            && !crate::elide::collecting()
+                        {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
