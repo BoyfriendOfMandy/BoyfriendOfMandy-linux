@@ -1272,6 +1272,7 @@ pub(crate) fn record_uploads(
             .ok()?;
     }
     let buffer = buffer?;
+    crate::hang::made(&buffer, "uploads of mip levels");
     let mut data = std::ptr::null_mut();
     // SAFETY: our upload buffer, `total` bytes, mapped for the writes below.
     unsafe { buffer.Map(0, None, Some(&mut data)).ok()? };

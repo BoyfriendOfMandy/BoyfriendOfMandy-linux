@@ -1367,6 +1367,10 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         CpuBuffer::Upload => "an upload buffer in a block".into(),
         CpuBuffer::Shared => "a shared buffer in a block".into(),
     });
+    crate::hang::made(&made, match kind {
+        CpuBuffer::Upload => "an upload buffer in a block",
+        CpuBuffer::Shared => "a shared buffer in a block",
+    });
     Some((made, data.cast()))
 }
 

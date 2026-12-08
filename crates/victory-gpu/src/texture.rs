@@ -2802,8 +2802,8 @@ impl Staging {
     /// On the card's way: records in `list` (the prelude of a list of
     /// submission `submission`) the detiling of the staging buffer, unless
     /// a prelude of the same submission already did. False if nothing was
-    /// recorded.
-    pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64) -> bool {
+    /// recorded. What it binds is noted in `binds` (the hang report).
+    pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64, binds: &crate::hang::Binds) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
             return false;
@@ -2811,7 +2811,7 @@ impl Staging {
         if gpu.recorded.swap(submission, Relaxed) == submission {
             return false;
         }
-        crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
+        crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs, binds);
         crate::gpudetile::STATS[0].fetch_add(1, Relaxed);
         crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64, Relaxed);
         true

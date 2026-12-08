@@ -205,6 +205,8 @@ mod tiers;
 /// The check of every tier 1 class (`VICTORY_ARCH_CHECK=1`, diagnostics builds).
 #[allow(dead_code)]
 mod check;
+/// The hang report and the check of raw root views (diagnostics builds; `VICTORY_HANG_REPORT`).
+mod hang;
 /// Title addresses to the copies that live as long as the process (part B2, `VICTORY_ADDR_MAP`).
 #[allow(dead_code)]
 mod addrmap;

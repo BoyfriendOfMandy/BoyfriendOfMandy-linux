@@ -1285,6 +1285,7 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
+        list.binds.set_kind(crate::hang::Kind::Own, "steps done on the card");
         Some(Own { list, between })
     }
 }

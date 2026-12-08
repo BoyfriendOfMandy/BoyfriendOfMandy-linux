@@ -448,6 +448,8 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             };
             let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            crate::hang::made(&from, "the residency wait's copy source");
+            crate::hang::made(&to, "the residency wait's copy destination");
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 ..Default::default()
@@ -541,6 +543,8 @@ pub(crate) fn with_copy_queue_sync_naming(
             };
             let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            crate::hang::made(&from, "the residency wait's copy source");
+            crate::hang::made(&to, "the residency wait's copy destination");
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 ..Default::default()
@@ -1175,6 +1179,8 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
+    // The hang report, at once: the run may end before its watchdog sees a stall.
+    crate::hang::failed("the host device was found removed");
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
         return;
@@ -1376,6 +1382,8 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    // The hang report names the work on the card before the run ends (diagnostics builds).
+    crate::hang::failed(&text);
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
@@ -2228,6 +2236,12 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// The pipelines set on it and the raw root views bound, for the hang
+    /// report (`crate::hang`; nothing in a build without diagnostics).
+    binds: crate::hang::Binds,
+    /// The same of its prelude, recorded as its submission is prepared
+    /// ([`HostList::prelude`]).
+    prelude_binds: crate::hang::Binds,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3108,11 +3122,16 @@ fn timing() -> bool {
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
-    if crate::book::on()
+    if (crate::book::on() || crate::hang::on())
         && let Ok(resource) = object.cast::<ID3D12Resource>()
     {
         let text = text();
-        crate::book::made(&resource, || text.clone());
+        if crate::book::on() {
+            crate::book::made(&resource, || text.clone());
+        }
+        // (The hang report's live buffers: a buffer named is booked, or named
+        // anew if it was booked where it was made, `crate::hang::made`.)
+        crate::hang::made(&resource, &text);
         return name_it(object, || text);
     }
     name_it(object, text);
@@ -3766,6 +3785,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
+    /// What the compare noted for the hang report (`crate::hang`; nothing
+    /// in a build without diagnostics).
+    check_binds: crate::hang::Binds,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -7516,9 +7538,12 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording.
+    /// A new list, open for recording: one of the layer's own (the title's
+    /// are made by [`Host::new_list_of`]).
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.new_list_of(two_queues::Engine::Direct)
+        let list = self.new_list_of(two_queues::Engine::Direct)?;
+        list.binds.set_kind(crate::hang::Kind::Own, "");
+        Ok(list)
     }
 
     /// A new list of `engine`'s type ([`queues::list_type`]; the direct type
@@ -7648,6 +7673,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                binds: crate::hang::Binds::default(),
+                prelude_binds: crate::hang::Binds::default(),
             })
         }
     }
@@ -7892,6 +7919,8 @@ impl Host {
         // (`send::fill_beside`).
         let mut record = |own: Option<&send::Own>, filled: &dyn Fn()| {
             if !dirty.is_empty() {
+                // What the list notes for the hang report (`crate::hang`).
+                let binds = crate::hang::Binds::default();
                 let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                     fail(format_args!("no host list to bring host copies in the card's memory up to date"));
                 };
@@ -7907,7 +7936,7 @@ impl Host {
                         #[cfg(feature = "diagnostics")]
                         let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends, two_queues::Engine::Direct);
                         if upcheck::on() {
-                            looks = upcheck::record(self, list, &dirty);
+                            looks = upcheck::record(self, list, &dirty, &binds);
                         }
                         // Every copy first, then one barrier call, then every
                         // pass: a wait between each copy and its pass had the
@@ -7955,7 +7984,7 @@ impl Host {
                                 }
                             }
                             own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                                upload_slot.as_ref().and_then(upq::Slot::bounce));
+                                upload_slot.as_ref().and_then(upq::Slot::bounce), &binds);
                         }
                         for (shadow, ranges) in &dirty {
                             let Some((staging, before, _)) = shadow.card_sides() else {
@@ -7988,7 +8017,10 @@ impl Host {
                         }
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        let differs_gpu = work.differs.0.GetGPUVirtualAddress();
+                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        binds.ours("card compare");
+                        binds.raw(crate::hang::Tag::of("card rehash results"), differs_gpu, work.differs.2);
                         for (shadow, ranges) in &dirty {
                             let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                                 continue;
@@ -7999,8 +8031,12 @@ impl Host {
                             // hashed again, all of them the first time; the
                             // compare after the lists hashes the declared
                             // pieces and flags those whose hash is another.
-                            list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
+                            let buffer_gpu = shadow.buffer_gpu();
+                            list.SetComputeRootShaderResourceView(1, buffer_gpu);
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            // (The copy's bytes its hashes cover, and those hashes.)
+                            binds.raw(crate::hang::Tag::of("card rehash copy"), buffer_gpu, size);
+                            binds.raw(crate::hang::Tag::of("card rehash hashes"), before_gpu, crate::shadow::card_hash_bytes(size));
                             let joins = rehash_runs() || own.is_some();
                             let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                                 vec![shadow.card_run(0, usize::MAX)]
@@ -8035,6 +8071,8 @@ impl Host {
                         list.Close()?;
                         // The list reads the memory.
                         filled();
+                        #[cfg(feature = "diagnostics")]
+                        crate::hang::ahead(binds.listed_as(crate::hang::Kind::Sends, "copies in the card's memory brought up to date"));
                         // With `VICTORY_CARD_SPANS=lists`, between stamps.
                         #[cfg(feature = "diagnostics")]
                         if let Some(at) = stamped {
@@ -8090,6 +8128,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             upload_slot,
+            check_binds: crate::hang::Binds::default(),
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -8226,7 +8265,11 @@ impl Host {
                     }]);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let differs_gpu = work.differs.0.GetGPUVirtualAddress();
+                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    let binds = &plan.check_binds;
+                    binds.ours("card compare");
+                    binds.raw(crate::hang::Tag::of("card compare results"), differs_gpu, work.differs.2);
                     let mut last_bound = (0u64, 0u64);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
@@ -8236,6 +8279,8 @@ impl Host {
                         if last_bound != (buf_gpu, before_gpu) {
                             list.SetComputeRootShaderResourceView(1, buf_gpu);
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            binds.raw(crate::hang::Tag::of("card compare copy"), buf_gpu, size);
+                            binds.raw(crate::hang::Tag::of("card compare hashes"), before_gpu, crate::shadow::card_hash_bytes(size));
                             last_bound = (buf_gpu, before_gpu);
                         }
                         // (What is only looked at keeps its hashes: what
@@ -8523,9 +8568,18 @@ impl Host {
                 #[cfg(not(feature = "diagnostics"))]
                 let lists = [Some(fetch_list)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
+                // (The hang report: on a fence of its own, so no stall is told
+                // by it; it is said among the submissions around it.)
+                #[cfg(feature = "diagnostics")]
+                let relay_listed = || {
+                    let what = if copy_queue.is_some() { "on the copy queue" } else { "on the direct queue" };
+                    vec![crate::hang::Listed::plain(crate::hang::Kind::RelayFetch, what)]
+                };
                 if let Some(queue) = &copy_queue {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::hang::sent(STARTED.load(Ordering::Acquire), [0, 0], relay_listed());
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
@@ -8550,6 +8604,8 @@ impl Host {
                 };
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
+                #[cfg(feature = "diagnostics")]
+                crate::hang::sent(STARTED.load(Ordering::Acquire), [0, 0], relay_listed());
                 self.fetch_sent(&fence, sent);
                 drop(order);
                 meanwhile();
@@ -8877,6 +8933,12 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::hang::sent(
+                        STARTED.load(Ordering::Acquire),
+                        [*submitted, 0],
+                        vec![crate::hang::Listed::plain(crate::hang::Kind::Fetch, "pieces shaders wrote in the card's memory")],
+                    );
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -9490,7 +9552,7 @@ impl Host {
         // ahead to the direct queue alone is stamped, by the kind noted here
         // for each of `lists` as it goes in (nothing without the switch).
         #[cfg(feature = "diagnostics")]
-        let listed = late && self.compute.is_none() && spans::lists();
+        let by_list = late && self.compute.is_none() && spans::lists();
         #[cfg(feature = "diagnostics")]
         let mut kinds: Vec<spans::Kind> = Vec::new();
         let split = Split::begin();
@@ -9564,6 +9626,14 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // The hang report (`crate::hang`): what each of `lists` is, at its
+        // place there, with what it noted.
+        #[cfg(feature = "diagnostics")]
+        let hang = crate::hang::on();
+        #[cfg(feature = "diagnostics")]
+        let mut listed: Vec<crate::hang::Listed> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mip_listed = || crate::hang::Listed::plain(crate::hang::Kind::Own, "uploads of mip levels");
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -9571,7 +9641,11 @@ impl Host {
                 lists.push(Some(uploads));
                 engines.push(two_queues::Engine::Direct);
                 #[cfg(feature = "diagnostics")]
-                if listed {
+                if hang {
+                    listed.push(mip_listed());
+                }
+                #[cfg(feature = "diagnostics")]
+                if by_list {
                     kinds.push(spans::Kind::Other);
                 }
             }
@@ -9586,14 +9660,22 @@ impl Host {
                 lists.push(Some(prelude));
                 engines.push(engine);
                 #[cfg(feature = "diagnostics")]
-                if listed {
+                if hang {
+                    listed.push(list.prelude_binds.listed_as(crate::hang::Kind::Prelude, ""));
+                }
+                #[cfg(feature = "diagnostics")]
+                if by_list {
                     kinds.push(spans::Kind::Prelude);
                 }
             }
             lists.push(list.list.cast().ok());
             engines.push(list.engine);
             #[cfg(feature = "diagnostics")]
-            if listed {
+            if hang {
+                listed.push(list.binds.listed());
+            }
+            #[cfg(feature = "diagnostics")]
+            if by_list {
                 kinds.push(spans::run_kind(own.as_ref().is_some_and(|own| std::ptr::eq(own.list(), *list))));
             }
         }
@@ -9601,7 +9683,11 @@ impl Host {
             lists.push(Some(uploads));
             engines.push(two_queues::Engine::Direct);
             #[cfg(feature = "diagnostics")]
-            if listed {
+            if hang {
+                listed.push(mip_listed());
+            }
+            #[cfg(feature = "diagnostics")]
+            if by_list {
                 kinds.push(spans::Kind::Other);
             }
         }
@@ -9642,12 +9728,15 @@ impl Host {
         // `VICTORY_CARD_SPANS=lists`: the direct queue's signal behind this
         // submission, which follows the sends' stamps ahead of it too.
         #[cfg(feature = "diagnostics")]
-        let stamped = listed.then(|| *submitted + 1);
+        let stamped = by_list.then(|| *submitted + 1);
         #[cfg(not(feature = "diagnostics"))]
         let stamped = None;
         let card = self.card_before(runs, &declared, &picked, flown, stamped);
         #[cfg(feature = "diagnostics")]
         crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
+        // (The hang report: the sends that went ahead of every list, just now.)
+        #[cfg(feature = "diagnostics")]
+        let mut ahead_listed = if hang { crate::hang::take_ahead() } else { Vec::new() };
         // A copy of a texture it names in flight on the copy queue (part A4's
         // texture half): its first lists go to the card behind it.
         let mut copy_wait = self.copy_backs_named(runs);
@@ -9678,7 +9767,11 @@ impl Host {
             lists.push(Some(check));
             engines.push(two_queues::Engine::Direct);
             #[cfg(feature = "diagnostics")]
-            if listed {
+            if hang && let Some(card) = &card {
+                listed.push(card.check_binds.listed_as(crate::hang::Kind::Own, "the compare of the copies in the card's memory"));
+            }
+            #[cfg(feature = "diagnostics")]
+            if by_list {
                 kinds.push(spans::Kind::Compare);
             }
         }
@@ -9708,7 +9801,11 @@ impl Host {
             lists.push(Some(behind.1));
             engines.push(behind.0);
             firsts.iter_mut().for_each(|first| *first += 1);
-            if listed {
+            if hang {
+                listed.insert(0, crate::hang::Listed::plain(crate::hang::Kind::Own, "timestamps"));
+                listed.push(crate::hang::Listed::plain(crate::hang::Kind::Own, "timestamps"));
+            }
+            if by_list {
                 kinds.insert(0, spans::Kind::Other);
                 kinds.push(spans::Kind::Other);
             }
@@ -9719,11 +9816,15 @@ impl Host {
         crate::re_frame::sent(&lists);
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        // (The hang report: the value signalled behind the lists on each
+        // host queue's fence.)
+        #[cfg(feature = "diagnostics")]
+        let mut done_at: [u64; 2];
         if late {
             let end = if self.compute.is_none() {
                 *submitted += 1;
                 #[cfg(feature = "diagnostics")]
-                if listed {
+                if by_list {
                     // A pair of stamps around each list (`VICTORY_CARD_SPANS=lists`):
                     // list `i` goes to `3 * i + 1`, and a call that began at it
                     // begins at its first stamp.
@@ -9740,6 +9841,10 @@ impl Host {
                     lists.insert(0, Some(front));
                     lists.push(Some(behind));
                     firsts.iter_mut().for_each(|first| *first += 1);
+                    if hang {
+                        listed.insert(0, crate::hang::Listed::plain(crate::hang::Kind::Own, "timestamps"));
+                        listed.push(crate::hang::Listed::plain(crate::hang::Kind::Own, "timestamps"));
+                    }
                 }
                 let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
                 // SAFETY: closed lists; the fence is ours.
@@ -9756,6 +9861,10 @@ impl Host {
                 };
                 if let Err(e) = signalled {
                     fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    done_at = [*submitted, 0];
                 }
                 (two_queues::Engine::Direct, *submitted)
             } else {
@@ -9775,18 +9884,32 @@ impl Host {
                         lists.push(Some(behind));
                         engines.push(engine);
                         firsts.iter_mut().for_each(|first| *first += 1);
+                        if hang {
+                            listed.insert(0, crate::hang::Listed::plain(crate::hang::Kind::Own, "timestamps"));
+                            listed.push(crate::hang::Listed::plain(crate::hang::Kind::Own, "timestamps"));
+                        }
                     }
                 }
                 let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
                 // SAFETY: closed lists of their queues' types; the fences are ours.
                 let (end, signalled, waited) =
                     unsafe { self.send_submission(&lists, &engines, &cuts, &mut submitted, first_wait, copy_wait.take()) };
+                #[cfg(feature = "diagnostics")]
+                {
+                    done_at = signalled.map(|value| value.unwrap_or(0));
+                }
                 if let Some(probe) = real_plan.take() {
                     let steps = own.is_some();
                     two_queues::went(probe, this_submission, card.is_some(), steps, runs.len(), finished_now, signalled, end, waited);
                 }
                 end
             };
+            // (The hang report: the sends ahead, then the lists in order.)
+            #[cfg(feature = "diagnostics")]
+            if hang {
+                ahead_listed.append(&mut listed);
+                crate::hang::sent(this_submission, done_at, ahead_listed);
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(
@@ -9851,6 +9974,10 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[group.clone()]);
                     self.card_sent();
                     end_all = (two_queues::Engine::Direct, *submitted);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        done_at = [*submitted, 0];
+                    }
                     self.queue.Signal(&self.fence, *submitted).and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event))
                 } else {
                     // With the compute queue: in parts by queue, the first
@@ -9868,8 +9995,20 @@ impl Host {
                     }
                     waited_any |= waited;
                     end_all = end;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        done_at = signalled.map(|value| value.unwrap_or(0));
+                    }
                     self.fence_of(end.0).SetEventOnCompletion(end.1, self.event)
                 };
+                // (The hang report: this group's lists, the sends ahead with
+                // the first; kept before the wait, which a stall never ends.)
+                #[cfg(feature = "diagnostics")]
+                if hang {
+                    let mut sent = if i == 0 { std::mem::take(&mut ahead_listed) } else { Vec::new() };
+                    sent.extend(listed.get(group.clone()).into_iter().flatten().cloned());
+                    crate::hang::sent(this_submission, done_at, sent);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(
                     sending,
@@ -10507,6 +10646,9 @@ impl HostList {
                         )
                         .ok()?;
                 }
+                if let Some(back) = &back {
+                    crate::hang::made(back, "a list's timestamps, read back");
+                }
                 Some((heap?, back?))
             })
             .as_ref()
@@ -10766,6 +10908,8 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.binds.reset();
+        self.prelude_binds.reset();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -10859,6 +11003,7 @@ impl HostList {
         }
         if crate::mesh_rest::record(&self.list) {
             self.rests.fetch_add(1, Ordering::Relaxed);
+            self.binds.ours("mesh rest");
         }
     }
 
@@ -11154,6 +11299,7 @@ impl HostList {
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
+        self.binds.ours("depth plane pass");
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -11478,6 +11624,8 @@ impl HostList {
         let kind = unsafe { list.GetType() };
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1], kind);
         let (allocator, list) = (&*allocator, &*list);
+        // (What the prelude binds, for the hang report: recorded anew.)
+        self.prelude_binds.reset();
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live. A fresh allocator is new and empty.
         let recorded = unsafe {
@@ -11497,7 +11645,7 @@ impl HostList {
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
                 for (upload, _) in uploads {
-                    upload.staging().record_detile(list, submission);
+                    upload.staging().record_detile(list, submission, &self.prelude_binds);
                 }
                 for (upload, _) in uploads {
                     upload.record(list);
@@ -11507,7 +11655,7 @@ impl HostList {
                 }
                 // Buffers only: the textures' states above are not touched.
                 for staging in &detiles {
-                    staging.record_detile(list, submission);
+                    staging.record_detile(list, submission, &self.prelude_binds);
                 }
                 #[cfg(feature = "diagnostics")]
                 if let Some(h) = host() {
@@ -11596,6 +11744,12 @@ impl HostList {
         if dred_on() || dred_light() {
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
         }
+    }
+
+    /// What the list notes for the hang report: the pipelines set on it and
+    /// the raw root views bound (`crate::hang`).
+    pub(crate) fn binds(&self) -> &crate::hang::Binds {
+        &self.binds
     }
 
     /// Notes a pipeline the list binds.
@@ -13786,6 +13940,14 @@ impl Host {
         &self.queue
     }
 
+    /// How far the card has run each queue (direct, compute; 0 without a
+    /// compute queue), read without a lock: for the hang report's watchdog
+    /// (`crate::hang`), which must not wait on the submission lock.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn completed_now(&self) -> [u64; 2] {
+        self.completed_values()
+    }
+
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
@@ -13819,6 +13981,12 @@ impl Host {
                 &mut buffer,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::hang::made(b, "a read-back buffer");
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -13881,6 +14049,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+            crate::hang::made(b, "an upload buffer");
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -13946,6 +14115,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a write-back upload buffer".into());
+            crate::hang::made(b, "a write-back upload buffer");
         }
         match made {
             Ok(()) => {
@@ -14918,6 +15088,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            copy.binds.set_kind(crate::hang::Kind::Present, "");
             copy.keep(texture);
             let list = &copy.list;
             #[cfg(feature = "diagnostics")]
@@ -14935,6 +15106,7 @@ impl Host {
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     list.ResourceBarrier(&pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
+                    copy.binds.ours("compose planes");
                     if let Err(err) = composer.record(
                         self,
                         compose_slot,
@@ -15558,6 +15730,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+            crate::hang::made(b, "a shared buffer");
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -15642,6 +15815,12 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::hang::made(b, "a buffer in card memory the CPU maps");
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -15689,6 +15868,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+            crate::hang::made(b, "an unordered access buffer");
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| buffer_resident(&self.device, b))).and_then(|()| buffer_mapped(&self.device));
         match made {
@@ -15840,7 +16020,9 @@ fn defrag_buffer(
             &mut made,
         )?;
     }
-    made.ok_or_else(windows::core::Error::empty)
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    crate::hang::made(&made, "the face-relocation counter");
+    Ok(made)
 }
 
 /// 人脸重定位会合计数的 GPU 缓冲区；第一次绑定前先在当前列表里清零。

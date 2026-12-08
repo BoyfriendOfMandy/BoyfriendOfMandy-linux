@@ -53,6 +53,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use crate::hang::Tag;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -3210,6 +3211,8 @@ impl State {
             census!(Pipeline);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            // (The hang report: the pipeline set, `crate::hang`.)
+            list.binds().title(&p.name);
             self.host_pipeline = p.pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();
@@ -3322,6 +3325,7 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
                             }
+                            list.binds().raw_title(&p.name, Tag::of("title memory directory"), m.directory, 0);
                         }
                         continue;
                     }
@@ -3338,6 +3342,7 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
+                                list.binds().raw_title(&p.name, Tag::of("view heap's element strides"), gpu, 0);
                             },
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
@@ -3357,6 +3362,7 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
+                                list.binds().raw_title(&p.name, Tag::of("view heap's table view kinds"), gpu, 0);
                             },
                             None => once!("a shader inspects table view kinds without a view heap set"),
                         }
@@ -3403,6 +3409,8 @@ impl State {
                     let Some(mut gpu) = root_view(list, address, srv, size) else {
                         continue;
                     };
+                    #[cfg(feature = "diagnostics")]
+                    let unbiased = gpu;
                     if biased {
                         gpu -= u64::from(self.host_word(
                             compute,
@@ -3422,6 +3430,14 @@ impl State {
                             (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
                         }
                     }
+                    // (The hang report: a raw view of the title's, which may
+                    // reach all that is left of its buffer's copy, `root_view`.)
+                    #[cfg(feature = "diagnostics")]
+                    if srv && crate::hang::on() {
+                        let left = crate::shadow::find(address, 1).map_or(0, |s| s.left(address));
+                        let extent = if left == 0 { 0 } else { left + (unbiased - gpu) };
+                        list.binds().raw_title(&p.name, Tag::slot("title root SRV", u32::from(slot)), gpu, extent);
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -3433,6 +3449,9 @@ impl State {
                                 census!(RootView);
                                 l.SetComputeRootUnorderedAccessView(param, gpu);
                             }
+                        }
+                        if compute {
+                            list.binds().raw_title(&p.name, Tag::of("face-relocation counter"), gpu, 16);
                         }
                     }
                     continue;
@@ -3450,6 +3469,7 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
                             }
                         }
+                        list.binds().raw_title(&p.name, Tag::of("title memory faults"), m.faults, 0);
                     }
                     continue;
                 }
@@ -3466,6 +3486,7 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, gpu);
                             }
                         }
+                        list.binds().raw_title(&p.name, Tag::of("root views' reach"), gpu, 0);
                     }
                     continue;
                 }
@@ -3482,6 +3503,7 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, gpu);
                             }
                         }
+                        list.binds().raw_title(&p.name, Tag::of("texture slots sampled"), gpu, 0);
                     }
                     continue;
                 }
@@ -3496,7 +3518,7 @@ impl State {
                 crate::reach::bound(stage.reach, slot, || {
                     address.map_or(0, |a| crate::reach::window(a, root_uav_limit()))
                 });
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, (&p.name, slot)) {
                     return false;
                 }
             }
@@ -3518,6 +3540,9 @@ impl State {
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer
     /// (`VICTORY_ROOT_UAV_MB` sets a limit for all three).
+    /// `title`: the pipeline and the title's slot, for the hang report.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     fn root_uav(
         &mut self,
         list: &HostList,
@@ -3525,6 +3550,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        title: (&std::sync::Arc<str>, u8),
     ) -> bool {
         let limit = root_uav_limit();
         let find = |a: u64| {
@@ -3566,6 +3592,12 @@ impl State {
                 } else {
                     list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
                 }
+            }
+            // (The hang report: what the view reaches, as `ready` refreshes it.)
+            #[cfg(feature = "diagnostics")]
+            if crate::hang::on() {
+                let extent = s.gpu(a) - gpu + s.left(a).min(limit);
+                list.binds().raw_title(title.0, Tag::slot("title root UAV", u32::from(title.1)), gpu, extent);
             }
             return true;
         }

@@ -151,11 +151,13 @@ struct Stale {
 static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
 
 /// Records the looks at what `dirty` sends up into `list`, ahead of the
-/// sends.
+/// sends; its pipeline and raw root views are noted in `binds` (the hang
+/// report, `crate::hang`).
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    binds: &crate::hang::Binds,
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
@@ -181,14 +183,20 @@ pub(super) fn record(
         std::ptr::write_bytes(answers, 0, size as usize);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pso);
-        list.SetComputeRootShaderResourceView(2, bytes.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
+        let (bytes_gpu, found_gpu) = (bytes.GetGPUVirtualAddress(), found.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(2, bytes_gpu);
+        list.SetComputeRootUnorderedAccessView(3, found_gpu);
+        binds.ours("up-copy check");
+        binds.raw(crate::hang::Tag::of("up-copy check bytes"), bytes_gpu, total.min(MOST) as u64);
+        binds.raw(crate::hang::Tag::of("up-copy check answers"), found_gpu, size);
         let mut at = 0usize;
         for (i, (shadow, taken)) in all.iter().enumerate() {
             let n = taken.was.len();
             std::ptr::copy_nonoverlapping(taken.was.as_ptr(), to.add(at), n);
             std::ptr::copy_nonoverlapping(taken.new.as_ptr(), to.add(at + n), n);
-            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+            let copy_gpu = shadow.buffer.GetGPUVirtualAddress();
+            list.SetComputeRootShaderResourceView(1, copy_gpu);
+            binds.raw(crate::hang::Tag::of("up-copy check copy"), copy_gpu, 0);
             let constants = [taken.at as u32, (n / 4) as u32, at as u32, (at + n) as u32, (i as u64 * ANSWER) as u32];
             list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             list.Dispatch((n / 4).div_ceil(64) as u32, 1, 1);
@@ -548,12 +556,18 @@ fn look(host: &Host) -> Option<u64> {
     let (found, answers) = host.shared_buffer(size)?;
     // SAFETY: a mapping of that size.
     unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
+    // (A list of its own on a fence of its own, at rest: its views are
+    // checked as they are bound, `crate::hang`, and kept by no submission.)
+    let binds = crate::hang::Binds::default();
     run(host, |list| {
         // SAFETY: an open list; live buffers (held by `pieces`).
         unsafe {
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
-            list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
+            let found_gpu = found.GetGPUVirtualAddress();
+            list.SetComputeRootUnorderedAccessView(3, found_gpu);
+            binds.ours("up-copy check at rest");
+            binds.raw(crate::hang::Tag::of("up-copy check answers"), found_gpu, size);
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
                 let Some((staging, ..)) = shadow.card_sides() else {
@@ -561,8 +575,11 @@ fn look(host: &Host) -> Option<u64> {
                 };
                 if bound != shadow.id() {
                     bound = shadow.id();
-                    list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootShaderResourceView(2, staging.GetGPUVirtualAddress());
+                    let (copy_gpu, staging_gpu) = (shadow.buffer.GetGPUVirtualAddress(), staging.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(1, copy_gpu);
+                    list.SetComputeRootShaderResourceView(2, staging_gpu);
+                    binds.raw(crate::hang::Tag::of("up-copy check copy"), copy_gpu, 0);
+                    binds.raw(crate::hang::Tag::of("up-copy check staging"), staging_gpu, 0);
                 }
                 let at = *at as u32;
                 let constants = [at, (*n / 4) as u32, at, at, (i as u64 * ANSWER) as u32];

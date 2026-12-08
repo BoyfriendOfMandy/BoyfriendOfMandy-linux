@@ -329,6 +329,7 @@ mod host {
                 return None;
             }
             let buffer = buffer?;
+            crate::hang::made(&buffer, "a texture copy-back's read-back block");
             let mut data = std::ptr::null_mut();
             // SAFETY: our read-back buffer; mapped for its life, so the whole range may be read at any time.
             unsafe {

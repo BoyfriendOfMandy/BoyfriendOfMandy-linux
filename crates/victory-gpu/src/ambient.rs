@@ -950,8 +950,13 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        let (cells, points) = (pass.cells.GetGPUVirtualAddress(), pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, cells);
+        l.SetComputeRootUnorderedAccessView(4, points);
+        // (The hang report, `crate::hang`: the stand-in's passes and their two buffers.)
+        list.binds().ours("ambient stand-in");
+        list.binds().raw(crate::hang::Tag::of("ambient cells"), cells, CELL_BYTES);
+        list.binds().raw(crate::hang::Tag::of("ambient points"), points, POINT_BYTES);
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -1020,8 +1025,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        let (cells, points) = (pass.cells.GetGPUVirtualAddress(), pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, cells);
+        l.SetComputeRootUnorderedAccessView(4, points);
+        // (The hang report, `crate::hang`: the stand-in's passes and their two buffers.)
+        list.binds().ours("ambient stand-in");
+        list.binds().raw(crate::hang::Tag::of("ambient cells"), cells, CELL_BYTES);
+        list.binds().raw(crate::hang::Tag::of("ambient points"), points, POINT_BYTES);
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
