@@ -381,8 +381,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes. The build plan's tier
-/// 2 regions on it retire, and our views of them are unmapped once nothing
-/// holds their heaps (`crate::port::section_gone`).
+/// 2 regions on it retire, the copies in place over them are let go at the
+/// next sweep, and our views of them are unmapped once nothing holds their
+/// heaps (`crate::port::section_gone`).
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
     crate::port::section_gone(section);
@@ -1416,9 +1417,10 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    // The build plan's tier 2 (`VICTORY_IN_PLACE_PAGES`): what demoted arrays
-    // had in place is let go, and our views of retired regions are unmapped
-    // once nothing holds their heaps (one load while there is none).
+    // The build plan's tier 2 (`VICTORY_IN_PLACE_PAGES`): what the regions of
+    // demoted arrays and of sections gone had in place is let go, and our
+    // views of retired regions are unmapped once nothing holds their heaps
+    // (one load while there is none).
     crate::port::tick();
     if level() > 0 {
         say();

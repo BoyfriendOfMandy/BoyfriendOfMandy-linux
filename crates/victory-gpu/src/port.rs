@@ -72,6 +72,13 @@
 //!    (`crate::tiers::demote`): what it had in place is let go at the next
 //!    sweep ([`tick`]), and all of its memory takes today's tracked path.
 //!
+//! What the card's memory takes stays there: a title buffer big enough for
+//! the card's memory (`crate::shadow`'s card limits: read too often to stay in
+//! the PC's memory) is never placed in a page array, and a window goes to card
+//! memory the CPU maps first, to a page array only where that does not take
+//! it (`crate::shadow`'s order of ways). Renderer port 1 takes its memory as
+//! before, big or not, ahead of both.
+//!
 //! A page array's region is not kept for good as port 1's are: when the title
 //! maps other pages over it ([`forget`], from
 //! `crate::inplace::title_memory_freeing`), when its section goes
@@ -79,7 +86,13 @@
 //! of it is unmapped once nothing holds its heap or a buffer placed in it: the
 //! last list that held one has run and been reset ([`Regions::sweep`]). Until
 //! then our view keeps the section's pages, so that a flight still in the air
-//! reads and writes what it was given. Memory that a class on tier 1 holds
+//! reads and writes what it was given. The copies made of the buffers placed
+//! in a region (title buffers' and windows', in `crate::shadow`'s tables) hold
+//! those buffers: when the title maps other pages, the caller lets go of the
+//! copies over them at once, and of those over the rest of a page array's
+//! region at the next sweep; when the section goes or the array is demoted,
+//! every copy over the region is let go at the next sweep, before our views
+//! are looked at ([`Regions::let_go`]). Memory that a class on tier 1 holds
 //! (buffer objects, taken buffers) stays that class's ([`claimed`]).
 //!
 //! With the address map kept (`VICTORY_ADDR_MAP`, part B2), a copy
@@ -174,11 +187,18 @@ struct Taken {
 struct Regions<H, B> {
     open: Vec<Region<H, B>>,
     retired: Vec<Retired<H, B>>,
+    /// The ranges of page arrays' regions retired because their section went
+    /// ([`Regions::section_gone`]) or their array was demoted
+    /// ([`Regions::demoted`]): every copy over them is let go at the next
+    /// sweep ([`tick`]; not where they retire, since a demotion's caller holds
+    /// the copies' tables), before our views are looked at. Until then those
+    /// copies hold the buffers placed in the regions, and the views stay.
+    let_go: Vec<(u64, u64)>,
 }
 
 impl<H, B> Regions<H, B> {
     const fn new() -> Self {
-        Regions { open: Vec::new(), retired: Vec::new() }
+        Regions { open: Vec::new(), retired: Vec::new(), let_go: Vec::new() }
     }
 
     /// The region that holds `[at, end)`, if one does.
@@ -216,21 +236,32 @@ impl<H, B> Regions<H, B> {
 
     /// The title maps other pages at `[at, end)`: the regions over it are
     /// taken out of use ([`Regions::take_out`]). How many, and what of the
-    /// page arrays'.
+    /// page arrays'. The caller lets go at once of the copies over `[at, end)`;
+    /// what was placed in the rest of a page array's region is let go at the
+    /// next sweep ([`Regions::let_go`]), as on a demotion, so that no copy reads
+    /// through a region that is retired.
     fn forget(&mut self, at: u64, end: u64) -> (usize, Taken) {
         let before = self.open.len();
         let taken = self.take_out(|r| r.end > at && r.start < end);
+        self.let_go.extend(taken.ranges.iter().copied());
         (before - self.open.len(), taken)
     }
 
-    /// The runtime let go of `section`: the page arrays' regions on it retire.
+    /// The runtime let go of `section`: the page arrays' regions on it retire,
+    /// and what was placed in them is let go at the next sweep
+    /// ([`Regions::let_go`]), as on a demotion.
     fn section_gone(&mut self, section: usize) -> Taken {
-        self.take_out(|r| r.array.as_ref().is_some_and(|a| a.section == section))
+        let taken = self.take_out(|r| r.array.as_ref().is_some_and(|a| a.section == section));
+        self.let_go.extend(taken.ranges.iter().copied());
+        taken
     }
 
-    /// The array `array` left tier 2: its regions retire.
+    /// The array `array` left tier 2: its regions retire, and what was placed
+    /// in them is let go at the next sweep ([`Regions::let_go`]).
     fn demoted(&mut self, array: u64) -> Taken {
-        self.take_out(|r| r.array.as_ref().is_some_and(|a| a.array == array))
+        let taken = self.take_out(|r| r.array.as_ref().is_some_and(|a| a.array == array));
+        self.let_go.extend(taken.ranges.iter().copied());
+        taken
     }
 
     /// A copy in place of `[start, start + len)` was made on a buffer (`ours`:
@@ -350,19 +381,32 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
 }
 
-/// Title memory `[start, start + len)` in place, if renderer port 1 wants it
-/// ([`wanted`]) or it is a page array on tier 2 ([`pages_for`]), and the
-/// memory is one stretch of a section: a buffer placed in the region's heap.
-/// `None` leaves the caller to do what it did before.
-pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+/// Title memory `[start, start + len)` in place by renderer port 1, if it
+/// wants it ([`wanted`]) and the memory is one stretch of a section: a buffer
+/// placed in the region's heap. `None` leaves the caller to do what it did
+/// before. The caller asks this ahead of everything else, big buffer or not
+/// (`crate::shadow`'s order of ways).
+pub(crate) fn port1_place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     match route(on(), pages_on(), start, len) {
         Route::Port1 => port1_for(start, len, window),
-        Route::Pages => pages_for(start, len, window),
-        Route::Neither => None,
+        Route::Pages | Route::Neither => None,
     }
 }
 
-/// [`place_for`] for renderer port 1, as it was.
+/// Title memory `[start, start + len)` in place in a page array on tier 2
+/// ([`pages_for`], the build plan's part A5), if the memory is one: a buffer
+/// placed in the region's heap. `None` leaves the caller to do what it did
+/// before. The caller asks this only for what the card's memory does not take:
+/// a title buffer that is not big, a window that card memory the CPU maps did
+/// not take (`crate::shadow`'s order of ways).
+pub(crate) fn pages_place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    match route(on(), pages_on(), start, len) {
+        Route::Pages => pages_for(start, len, window),
+        Route::Port1 | Route::Neither => None,
+    }
+}
+
+/// [`port1_place_for`]'s work, as it was.
 fn port1_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
@@ -392,7 +436,7 @@ fn port1_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
-/// [`place_for`]'s work: the region holding the pages of `[start, start +
+/// [`port1_for`]'s work: the region holding the pages of `[start, start +
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
@@ -844,17 +888,13 @@ fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
 }
 
-/// Ranges whose placed buffers are let go at the next sweep ([`tick`]): those
-/// of the regions of arrays demoted.
-static LET_GO: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-
 /// Whether [`tick`] has anything to do: a range to let go, a region retired.
 static WORK: AtomicBool = AtomicBool::new(false);
 
 /// The array `array` leaves tier 2, saying why once (`crate::tiers::demote`):
 /// its regions retire, and what was placed in them is let go at the next
-/// sweep (not here: the caller holds the copies' tables). With the regions
-/// locked, as their opening is.
+/// sweep (not here: the caller holds the copies' tables; [`Regions::let_go`]).
+/// With the regions locked, as their opening is.
 fn demote(regions: &mut Heaps, array: u64, why: &str) {
     if !crate::tiers::demote(Class::PageArrays, array, why) {
         return;
@@ -862,17 +902,16 @@ fn demote(regions: &mut Heaps, array: u64, why: &str) {
     PAGES[P_DEMOTED].fetch_add(1, Ordering::Relaxed);
     let taken = regions.demoted(array);
     bounds(regions);
-    LET_GO.lock().unwrap_or_else(|e| e.into_inner()).extend(taken.ranges.iter().copied());
     pages_retired(&taken);
 }
 
 /// A copy `crate::shadow` made of title memory in place (of what
-/// [`place_for`] gave, or another part placed): if it is on a buffer placed in
-/// a page array's region, the address map names it on tier 2
-/// (`crate::shadow::hold`, the build plan's part B2) until the region retires
-/// ([`pages_retired`]). Under the regions' lock, so that a region retired
-/// meanwhile registers nothing. Nothing unless the map is kept and the page
-/// arrays are on tier 2.
+/// [`port1_place_for`] or [`pages_place_for`] gave, or another part placed):
+/// if it is on a buffer placed in a page array's region, the address map
+/// names it on tier 2 (`crate::shadow::hold`, the build plan's part B2) until
+/// the region retires ([`pages_retired`]). Under the regions' lock, so that a
+/// region retired meanwhile registers nothing. Nothing unless the map is kept
+/// and the page arrays are on tier 2.
 pub(crate) fn copy_made(copy: &std::sync::Arc<crate::shadow::Shadow>) {
     if !pages_on() || !crate::addrmap::kept() {
         return;
@@ -913,8 +952,11 @@ fn held_let_go(held: &[(u64, u64)], mut remove: impl FnMut(u64, u64)) {
 }
 
 /// The runtime let go of `section`: the page arrays' regions on it retire,
-/// and our views of them are unmapped once nothing holds their heaps (our
-/// view keeps the section's pages for a flight still in the air).
+/// what was placed in them is let go at the next sweep, as on a demotion (the
+/// copies over them would go on showing the section's pages through our view
+/// after the title maps others there), and our views of them are unmapped once
+/// nothing holds their heaps (our view keeps the section's pages for a flight
+/// still in the air).
 pub(crate) fn section_gone(section: usize) {
     if !pages_on() {
         return;
@@ -926,16 +968,19 @@ pub(crate) fn section_gone(section: usize) {
 }
 
 /// Before a submission, with nothing in the air (`crate::inplace::tick`):
-/// what demoted arrays had in place is let go, and our views of retired
-/// regions that nothing holds any more are unmapped. One load while there is
-/// nothing to do.
+/// what the regions retired because their section went or their array was
+/// demoted had in place is let go ([`Regions::let_go`]), and then our views of
+/// retired regions that nothing holds any more are unmapped. One load while
+/// there is nothing to do.
 pub(crate) fn tick() {
     if !WORK.load(Ordering::SeqCst) {
         return;
     }
     // Cleared first: what is noted after the take below is done next time.
     WORK.store(false, Ordering::SeqCst);
-    let let_go = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
+    // Taken out under the regions' lock and let go outside it: the copies'
+    // tables are locked before the regions where both are.
+    let let_go = std::mem::take(&mut regions().let_go);
     for (at, end) in let_go {
         crate::shadow::in_place_let_go(at, end - at);
     }
@@ -1042,7 +1087,7 @@ mod tests {
     /// wholly above the 32-bit graphics memory, and port 1 keeps all of its.
     #[test]
     fn the_page_arrays_take_only_memory_port_1_does_not_and_nothing_with_their_switch_off() {
-        // What `place_for` asked before: `wanted` with port 1 on or off.
+        // What port 1 asked before the page arrays: `wanted` with port 1 on or off.
         let before = |port1: bool, at: u64, len: u64| port1 && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         let cases = [
             (0x3431_0000, 0x1000),
@@ -1267,6 +1312,59 @@ mod tests {
         assert_eq!(regions.sweep(held, held, unmap), 1);
         assert_eq!(*log.borrow(), ["buffer let go", "heap let go", "view 0xa0000000 unmapped"]);
         assert!(regions.retired.is_empty());
+    }
+
+    /// The copies the tables keep of title buffers and windows in place hold a
+    /// buffer placed in the region and its heap (as `crate::shadow`'s copies
+    /// in place do). When the region's section goes, every copy over it is let
+    /// go at the next sweep, as on a demotion, and only then are the views
+    /// unmapped. A region forgotten because the title mapped other pages over
+    /// part of it lets go of the copies over the rest of it the same way (its
+    /// caller lets go of those over the pages mapped at once); a region of
+    /// another section leaves nothing to let go. Left in the tables, the copies would
+    /// show the gone section's pages through our view for good, and the view
+    /// would never be unmapped.
+    #[test]
+    fn section_gone_lets_go_of_what_was_placed_in_its_regions_as_a_demotion_does() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut regions = Fake::new();
+        let (gone, heap, buffer) = region(&log, "heap", 0x10_0000_0000, 0xa000_0000, 7, 1);
+        let (demoted, demoted_heap, demoted_buffer) = region(&log, "demoted heap", 0x10_1000_0000, 0xb000_0000, 8, 2);
+        let (stays, stays_heap, stays_buffer) = region(&log, "other heap", 0x10_2000_0000, 0xc000_0000, 9, 3);
+        let (forgotten, forgotten_heap, forgotten_buffer) = region(&log, "forgotten heap", 0x10_3000_0000, 0xd000_0000, 10, 4);
+        regions.open.extend([gone, demoted, stays, forgotten]);
+        // The tables: copies in place of a title buffer and of a window in the
+        // region whose section goes, of a title buffer in the demoted array's
+        // region and in the region that stays, and of one in the forgotten
+        // region past the pages the title mapped over it (its caller let go of
+        // the copies over those).
+        let mut tables = vec![
+            (0x10_0000_0000 + 0x80, (heap.clone(), buffer.clone())),
+            (0x10_0000_0000 + 2 * K64, (heap, buffer)),
+            (0x10_1000_0000 + K64, (demoted_heap, demoted_buffer)),
+            (0x10_2000_0000, (stays_heap, stays_buffer)),
+            (0x10_3000_0000 + 2 * K64, (forgotten_heap, forgotten_buffer)),
+        ];
+        assert_eq!(regions.section_gone(7).ranges, [(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]);
+        assert_eq!(regions.demoted(2).ranges.len(), 1);
+        assert_eq!(regions.forget(0x10_3000_0000, 0x10_3000_0000 + K64).0, 1);
+        // The next sweep (`tick`): the copies over what is to be let go first
+        // (`crate::shadow::in_place_let_go`), then the views.
+        let let_go = std::mem::take(&mut regions.let_go);
+        tables.retain(|(at, _)| !let_go.iter().any(|&(start, end)| (start..end).contains(at)));
+        assert_eq!(
+            tables.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+            [0x10_2000_0000],
+            "every copy over the regions of the gone section, of the demoted array and of the forgotten region is let go: {let_go:x?}"
+        );
+        let mut views = Vec::new();
+        assert_eq!(regions.sweep(held, held, |view| {
+            views.push(view);
+            true
+        }), 3);
+        assert_eq!(views, [0xa000_0000, 0xb000_0000, 0xd000_0000], "the gone section's view is unmapped too");
+        assert_eq!(regions.open.len(), 1, "the other section's region stays");
+        assert!(regions.let_go.is_empty());
     }
 
     /// A list or a descriptor slot can keep a buffer and not its heap: the
