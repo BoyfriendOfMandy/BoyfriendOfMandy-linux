@@ -1,7 +1,8 @@
 //! The build plan of 2026-12-06 (event-fed memory, described binding, batched card work): one master switch,
 //! `VICTORY_ARCH`, and the parts it turns on.
 //!
-//! - `VICTORY_ARCH=new`: every part of the plan, the larp ports among them.
+//! - `VICTORY_ARCH=new`: every part of the plan, the larp ports among them, but those left out of it
+//!   ([`OUT_OF_NEW`]: each on only when its own variable is `1`).
 //! - `VICTORY_ARCH=old`, unset, or anything else: every part off, as before.
 //!
 //! A part's own variable set to `1` or `0` wins over `VICTORY_ARCH` and over `VICTORY_LARP` ([`part`]), so a run can
@@ -79,10 +80,25 @@ fn larp() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LARP").is_some_and(|v| v == "1"))
 }
 
+/// Parts that `VICTORY_ARCH=new` leaves off: each is on only when its own variable is `1` (its own row).
+///
+/// - `VICTORY_IN_PLACE_PAGES` (A5), after Session X4 (2026-12-07): every run in which the card faulted had demoted a
+///   page array and retired its regions first (as had the clean run with breadcrumbs, so it is not proven the cause),
+///   and its letting go of what was placed in a retired region was not whole. It is measured and checked alone
+///   (`archinplace`, with breadcrumbs) until its runs are clean.
+pub const OUT_OF_NEW: [&str; 1] = ["VICTORY_IN_PLACE_PAGES"];
+
+/// The architecture the part `name` follows: [`Arch::Old`] for a part left out of `new` ([`OUT_OF_NEW`]), whatever
+/// `VICTORY_ARCH` asks for; else `arch`.
+pub fn arch_for(name: &str, arch: Arch) -> Arch {
+    if OUT_OF_NEW.contains(&name) { Arch::Old } else { arch }
+}
+
 /// Whether the part `name` is on: its own variable at `1` or `0` first; then `VICTORY_LARP=1` for a larp part
-/// ([`LARP_PARTS`]); then `VICTORY_ARCH=new` for any part. Read each call: callers keep the answer.
+/// ([`LARP_PARTS`]); then `VICTORY_ARCH=new` for any part not left out of it ([`OUT_OF_NEW`]). Read each call:
+/// callers keep the answer.
 pub fn part(name: &str) -> bool {
-    part_from(std::env::var_os(name).as_deref(), larp(), arch(), LARP_PARTS.contains(&name))
+    part_from(std::env::var_os(name).as_deref(), larp(), arch_for(name, arch()), LARP_PARTS.contains(&name))
 }
 
 /// [`part`] for a value of the part's variable, of `VICTORY_LARP` (`larp`), of `VICTORY_ARCH`, and whether it is
@@ -95,9 +111,14 @@ pub fn part_from(value: Option<&OsStr>, larp: bool, arch: Arch, larp_part: bool)
     }
 }
 
-/// Switches with a level or a list, and their value under `VICTORY_ARCH=new`. The first five are parts of the plan;
+/// Switches with a level or a list, and their value under `VICTORY_ARCH=new`. The first four are parts of the plan;
 /// the rest are older switches the plan's parts need ([`PREREQUISITES`]), set to what they need under `new`.
-pub const VALUED: [(&str, &str); 8] = [
+///
+/// D5, the title's compute queues on a host compute queue (`VICTORY_ASYNC_QUEUE=on`), is left out of `new` after
+/// Session X4 (2026-12-07): its queue did 1.0 ms of the card's work a frame, against cross-queue waits on nearly
+/// every submission (each has sends, and sends go to the direct queue behind every compute flight). It is its own
+/// row (`archasync`) until its overlap is designed again.
+pub const VALUED: [(&str, &str); 7] = [
     // D1: executions joined beyond today's rule (`1` is today's rule).
     ("VICTORY_INDIRECT_MERGE", "2"),
     // D2: one clamp after the pass that wrote the arguments (`1` is today's clamp-once).
@@ -108,8 +129,6 @@ pub const VALUED: [(&str, &str); 8] = [
     // leave at different times issues the slowest lane's loads for all of them (Session X3, 2026-12-07: the card
     // 53 ms a frame against 30, one submission 31 ms).
     ("VICTORY_PAIRED_FOR", "71883e40620a567a,34992f2b65a789a5"),
-    // D5: the title's compute queues on a host compute queue (`plan` only plans).
-    ("VICTORY_ASYNC_QUEUE", "on"),
     // B6: list threads.
     ("VICTORY_THIN_THREADS", "16"),
     // Prerequisites.
@@ -224,6 +243,28 @@ mod tests {
             assert!(!part_from(os(v), false, Arch::Old, true), "{v:?}");
             assert!(part_from(os(v), false, Arch::New, false), "{v:?}");
         }
+    }
+
+    /// A part left out of `new` ([`OUT_OF_NEW`]) is off under `new` unless its own variable is `1`; every other part
+    /// follows `new` as before. And `new` sets no level for the compute queue (D5, out of `new` too).
+    #[test]
+    fn a_part_left_out_of_new_is_on_only_when_named() {
+        let in_place = "VICTORY_IN_PLACE_PAGES";
+        assert_eq!(arch_for(in_place, Arch::New), Arch::Old);
+        assert!(!part_from(None, false, arch_for(in_place, Arch::New), false), "off under new");
+        assert!(!part_from(None, true, arch_for(in_place, Arch::New), false), "and under larp");
+        assert!(part_from(os("1"), false, arch_for(in_place, Arch::New), false), "on when named");
+        assert!(!part_from(os("0"), false, arch_for(in_place, Arch::New), false));
+        assert!(part_from(os("1"), false, arch_for(in_place, Arch::Old), false), "on when named under old too");
+        for name in PARTS.iter().filter(|n| !OUT_OF_NEW.contains(n)) {
+            assert_eq!(arch_for(name, Arch::New), Arch::New, "{name}");
+            assert!(part_from(None, false, arch_for(name, Arch::New), LARP_PARTS.contains(name)), "{name}: on under new");
+        }
+        for name in OUT_OF_NEW {
+            assert!(PARTS.contains(&name), "{name} is a part");
+        }
+        assert_eq!(level_from(None, Arch::New, "VICTORY_ASYNC_QUEUE"), None, "the compute queue: its reader's default");
+        assert_eq!(level_from(os("on"), Arch::New, "VICTORY_ASYNC_QUEUE").as_deref(), Some("on"), "its own row");
     }
 
     #[test]

@@ -362,6 +362,16 @@ archprofile|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_OWN_STAMPS=1|no|arch p
 archoldprofile|VICTORY_ARCH=old VICTORY_CARD_SPANS=1 VICTORY_OWN_STAMPS=1|no|archold profiled the same way: the lanes of the layer of today, against archprofile|-
 archgputiming|VICTORY_ARCH=new VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|arch with each list of a submission run and timed on its own, every command noted: the card time of the new layer by command and by pipeline in the report, the heaviest first, beside that of gputiming on the layer of today; slow, so not timed|-
 archdred|VICTORY_ARCH=new VICTORY_D3D12_DRED=light|no|arch with the breadcrumbs of the card and the faulting address kept: if the card hangs or faults, the report names the list and the command it stopped in, and the address it faulted at; not timed|-
+archspans|VICTORY_ARCH=new VICTORY_CARD_SPANS=1|no|arch with the own stamps of the card around each submission (not timed): its work inside our submissions and the longest one, the reference of the archspans rows of the same batch|-
+archspansold|VICTORY_ARCH=old VICTORY_CARD_SPANS=1|no|archold with the stamps of the card (not timed): the card work of the layer of today, against archspans|-
+archspansnocuts|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_LIST_CUTS=0|no|archspans without list cuts (not timed): whether the extra card work of the new layer goes with them|-
+archspansnomerge|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_INDIRECT_MERGE=0|no|archspans with executions joined by the rule of today (not timed): whether the extra card work goes with merge level 2|-
+archspansnoclamp|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_CLAMP_ONCE=0|no|archspans with each batch of clamps as today (not timed): whether the extra card work goes with clamp once 2|-
+archspansnotextures|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_TEXTURES=0|no|archspans with textures and the pager the old way (not timed): whether the extra card work goes with them|-
+archspansnocopyback|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_COPYBACK=0|no|archspans with read-backs the old way (not timed): whether the extra card work goes with them|-
+archspansnoheapfeed|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_HEAP_FEED=0|no|archspans without the fed graphics heap (not timed): whether the extra card work goes with it|-
+archspansnocutsmerge|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_LIST_CUTS=0 VICTORY_INDIRECT_MERGE=0|no|archspans without list cuts and with executions joined as today (not timed): if the two share the extra card work, neither alone shows it|-
+archspansasync|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_ASYNC_QUEUE=on|no|archspans with the host compute queue (not timed): the card work of both queues with it|-
 feednotes|VICTORY_FEED_NOTES=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A1: the written ranges of the fed heap noted on the title threads and copied by a drain at the submission and a worker, not on the title threads (heapfeed line; title thread time)|base
 copysend|VICTORY_COPY_SEND=1 VICTORY_UPLOAD_QUEUE=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A2: copies a title event made final go on the copy queue straight into the card buffer when no list still to run reads them with the fed heap on to give it title-final ranges (without one nothing goes straight) (submitting thread time, flights_wait; against heapfeed)|heapfeed
 textures|VICTORY_TEXTURES=1|no|a part of the build plan alone on the layer of today, A3: textures and mip levels on the card fed at the title events, the pager in its full mode (texture lines; the picture: stale or missing textures, pop-in)|base
@@ -385,7 +395,7 @@ archnofeednotes|VICTORY_ARCH=new VICTORY_FEED_NOTES=0|no|arch without one part (
 archnocopysend|VICTORY_ARCH=new VICTORY_COPY_SEND=0|no|arch without one part (VICTORY_COPY_SEND=0): what that part gives inside the whole|arch
 archnotextures|VICTORY_ARCH=new VICTORY_TEXTURES=0|no|arch without one part (VICTORY_TEXTURES=0; the pager group, which goes in with it under the arch alone, stays out too): what that part gives inside the whole|arch
 archnocopyback|VICTORY_ARCH=new VICTORY_COPYBACK=0|no|arch without one part (VICTORY_COPYBACK=0): what that part gives inside the whole|arch
-archnoinplace|VICTORY_ARCH=new VICTORY_IN_PLACE_PAGES=0|no|arch without one part (VICTORY_IN_PLACE_PAGES=0): what that part gives inside the whole|arch
+archinplace|VICTORY_ARCH=new VICTORY_IN_PLACE_PAGES=1 VICTORY_D3D12_DRED=light|no|arch with page arrays in place (A5), left out of new after Session X4: whether the card faults with it, its breadcrumbs kept so the report names where (not timed)|-
 archnotables|VICTORY_ARCH=new VICTORY_TABLES=0|no|arch without one part (VICTORY_TABLES=0): what that part gives inside the whole|arch
 archnoaddrmap|VICTORY_ARCH=new VICTORY_ADDR_MAP=0|no|arch without one part (VICTORY_ADDR_MAP=0): what that part gives inside the whole|arch
 archnopermanent|VICTORY_ARCH=new VICTORY_PERMANENT=0|no|arch without one part (VICTORY_PERMANENT=0): what that part gives inside the whole|arch
@@ -404,7 +414,8 @@ archnopager|VICTORY_ARCH=new VICTORY_PAGER=0|no|arch without one of the parts po
 archnomerge2|VICTORY_ARCH=new VICTORY_INDIRECT_MERGE=0|no|arch with VICTORY_INDIRECT_MERGE at the value of today (0): what that part gives inside the whole|arch
 archnoclamp2|VICTORY_ARCH=new VICTORY_CLAMP_ONCE=0|no|arch with VICTORY_CLAMP_ONCE at the value of today (0): what that part gives inside the whole|arch
 archpairedall|VICTORY_ARCH=new VICTORY_PAIRED_FOR=all|no|arch with the paired form for every program that reaches the wave-wide or exchange forms (taken out of new after Session X3, where the card took 53 ms a frame: under new the two programs of before): what it gives inside the whole (needs a preload; card busy, the picture)|arch
-archnocomputeq|VICTORY_ARCH=new VICTORY_ASYNC_QUEUE=off|no|arch with VICTORY_ASYNC_QUEUE at the value of today (off): what that part gives inside the whole|arch
+archasync|VICTORY_ARCH=new VICTORY_ASYNC_QUEUE=on|no|arch with the host compute queue (D5), left out of new after Session X4: what that part gives or costs inside the whole|arch
+archnocutsmerge|VICTORY_ARCH=new VICTORY_LIST_CUTS=0 VICTORY_INDIRECT_MERGE=0|no|arch without list cuts and with executions joined by the rule of today: if the two share the extra card time of the new layer, neither row alone shows it|arch
 archnothreads16|VICTORY_ARCH=new VICTORY_THIN_THREADS=8|no|arch with VICTORY_THIN_THREADS at the value of today (8): what that part gives inside the whole|arch
 abarchcopysend|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_COPY_SEND|no|inside one arch run, VICTORY_COPY_SEND on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
 abarchaddrmap|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_ADDR_MAP|no|inside one arch run, VICTORY_ADDR_MAP on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
