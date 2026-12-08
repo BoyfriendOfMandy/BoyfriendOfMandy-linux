@@ -266,22 +266,29 @@ switches on as it finds them.
   - the line: `VICTORY_PLAN_SKIP`, `VICTORY_RELAY_SHORT`,
     `VICTORY_CHUNKED_SEND`;
   - the card: `VICTORY_BARRIER_ELIDE`.
-- `new` leaves `VICTORY_IN_PLACE_PAGES` off: it is on only when set to `1`
-  (row `archinplace`). After Session X4 every run in which the card faulted
-  had demoted a page array first.
+- `new` leaves two parts off; each is on only when set to `1`:
+  - `VICTORY_IN_PLACE_PAGES` (row `archinplace`). After Session X4 every run
+    in which the card faulted had demoted a page array first.
+  - `VICTORY_TAKEN_RINGS` (row `archtakenrings`). In Session X5 its check
+    found 754 buffers taken for the card at their creation whose bytes the
+    title changed with no event: the copies held old bytes, and the card drew
+    them (the flashing sign and lights).
 - Parts with a level take their own value first, then their value under
   `new`:
 
   | Switch | Under `new` |
   |---|---|
-  | `VICTORY_INDIRECT_MERGE` | `2` |
-  | `VICTORY_CLAMP_ONCE` | `2` |
   | `VICTORY_PAIRED_FOR` | the two programs `play.sh` names (`all` is row `archpairedall`) |
   | `VICTORY_THIN_THREADS` | `16` |
 
   `VICTORY_ASYNC_QUEUE` is unset under `new` since Session X4 (row
   `archasync` sets `on`): its queue did 1.0 ms of the card's work a frame
   against waits between the queues on nearly every submission.
+  `VICTORY_INDIRECT_MERGE` and `VICTORY_CLAMP_ONCE` are unset under `new`
+  since Session X5 (rows `archmerge2` and `archclamp2` set `2`). Every card
+  fault of the new layer stops at one instruction of a pass made early, as
+  ours are, and the clamp at level 2 is the first suspect. Neither level has
+  a measured gain.
 
   A level not built yet is read as the one below it, and the log says so once.
 - The card's parts:

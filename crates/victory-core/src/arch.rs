@@ -89,7 +89,12 @@ fn larp() -> bool {
 ///   page array and retired its regions first (as had the clean run with breadcrumbs, so it is not proven the cause),
 ///   and its letting go of what was placed in a retired region was not whole. It is measured and checked alone
 ///   (`archinplace`, with breadcrumbs) until its runs are clean.
-pub const OUT_OF_NEW: [&str; 1] = ["VICTORY_IN_PLACE_PAGES"];
+/// - `VICTORY_TAKEN_RINGS` (larp port), after Session X5 (2026-12-08): its check (`VICTORY_FINALS_CHECK`) found 754
+///   ranges of buffers it takes for the card's alone at their creation (class "taken", made final "a creation") whose
+///   bytes the title changed with no event of its; their copies held old bytes, and the card drew them: the flashing
+///   sign and lights of the new layer, which the old layer (these buffers write-watched) never shows. Its own row
+///   (`archtakenrings`) until the writes it misses are known.
+pub const OUT_OF_NEW: [&str; 2] = ["VICTORY_IN_PLACE_PAGES", "VICTORY_TAKEN_RINGS"];
 
 /// The architecture the part `name` follows: [`Arch::Old`] for a part left out of `new` ([`OUT_OF_NEW`]), whatever
 /// `VICTORY_ARCH` asks for; else `arch`.
@@ -114,18 +119,22 @@ pub fn part_from(value: Option<&OsStr>, larp: bool, arch: Arch, larp_part: bool)
     }
 }
 
-/// Switches with a level or a list, and their value under `VICTORY_ARCH=new`. The first four are parts of the plan;
+/// Switches with a level or a list, and their value under `VICTORY_ARCH=new`. The first two are parts of the plan;
 /// the rest are older switches the plan's parts need ([`PREREQUISITES`]), set to what they need under `new`.
+///
+/// D1 and D2, executions joined beyond today's rule (`VICTORY_INDIRECT_MERGE=2`) and one clamp after the pass that
+/// wrote the arguments (`VICTORY_CLAMP_ONCE=2`), are left out of `new` after Session X5 (2026-12-08). Every card fault
+/// of the new layer (Xid 13, an SM warp's MMU fault) stops at one instruction, the same in three builds and in loading
+/// too: a pass made early and in a fixed order, as ours are. The clamp at level 2 is the first suspect (it clamps at the
+/// title's wait, which can be on a later list than the scratch it writes), and the one row without it did not freeze.
+/// Neither has a measured gain: level 2 joined 10 of about 5,500 executions a frame, and clamp-once was slower in its
+/// A/B (Session S). Their rows (`archclamp2`, `archmerge2`) put each back.
 ///
 /// D5, the title's compute queues on a host compute queue (`VICTORY_ASYNC_QUEUE=on`), is left out of `new` after
 /// Session X4 (2026-12-07): its queue did 1.0 ms of the card's work a frame, against cross-queue waits on nearly
 /// every submission (each has sends, and sends go to the direct queue behind every compute flight). It is its own
 /// row (`archasync`) until its overlap is designed again.
-pub const VALUED: [(&str, &str); 7] = [
-    // D1: executions joined beyond today's rule (`1` is today's rule).
-    ("VICTORY_INDIRECT_MERGE", "2"),
-    // D2: one clamp after the pass that wrote the arguments (`1` is today's clamp-once).
-    ("VICTORY_CLAMP_ONCE", "2"),
+pub const VALUED: [(&str, &str); 5] = [
     // D4: the paired form for the two programs `play.sh` names without the plan, as today. `all` (every program that
     // reaches the wave-wide or exchange forms) is its own row until it is measured (`archpairedall`): it names
     // programs today's forms translate exactly or drop, and its guarded loads run for every lane, so a loop the lanes
@@ -268,6 +277,18 @@ mod tests {
         }
         assert_eq!(level_from(None, Arch::New, "VICTORY_ASYNC_QUEUE"), None, "the compute queue: its reader's default");
         assert_eq!(level_from(os("on"), Arch::New, "VICTORY_ASYNC_QUEUE").as_deref(), Some("on"), "its own row");
+        // The buffers taken for the card at creation (a larp part): off under new since Session X5, on by name, and
+        // still on with `VICTORY_LARP=1` (the larp port as it was).
+        let taken = "VICTORY_TAKEN_RINGS";
+        assert!(!part_from(None, false, arch_for(taken, Arch::New), true), "taken rings: off under new");
+        assert!(part_from(os("1"), false, arch_for(taken, Arch::New), true), "on when named");
+        assert!(part_from(None, true, arch_for(taken, Arch::New), true), "on with larp, as the port was");
+        // Levels 2 of joining and of the clamp after the writing pass: unset under new since Session X5 (today's 0),
+        // and their own values win.
+        for name in ["VICTORY_INDIRECT_MERGE", "VICTORY_CLAMP_ONCE"] {
+            assert_eq!(level_from(None, Arch::New, name), None, "{name}: its reader's default under new");
+            assert_eq!(level_from(os("2"), Arch::New, name).as_deref(), Some("2"), "{name}: its own row");
+        }
     }
 
     #[test]
