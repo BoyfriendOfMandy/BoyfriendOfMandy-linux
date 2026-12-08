@@ -753,6 +753,13 @@ mod permanent_tests {
     }
 }
 
+/// Whether a submission is queued or running now: what [`retire`] would keep
+/// a released object behind (the check of kept slots asks, at a host heap's
+/// release, `crate::check::slots`).
+pub(crate) fn submissions_running() -> bool {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued() > FINISHED.load(Ordering::Acquire)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -776,6 +783,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// process outlives every submission, so this reference goes at once.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     if passed_by(crate::shadow::permanent_on(), || crate::shadow::permanent_buffer(object.as_raw() as usize)) {
+        // (The check of kept slots: a permanent copy's buffer this destroys is
+        // a finding, `crate::check::slots`. One load without it.)
+        crate::check::slots::gone(&object, crate::check::slots::Gone::Dropped);
         drop(object);
         return;
     }
@@ -783,6 +793,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        crate::check::slots::gone(&object, crate::check::slots::Gone::Dropped);
         drop(object);
         return;
     }
@@ -906,6 +917,15 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    // (The check of kept slots: whether a slot names a buffer this destroys,
+    // `crate::check::slots`. One load without it.)
+    if crate::check::on() {
+        for (_, retired) in &done {
+            if let Retired::Resource(object) = retired {
+                crate::check::slots::gone(object, crate::check::slots::Gone::Dropped);
+            }
+        }
+    }
     drop(done);
 }
 
@@ -3146,6 +3166,15 @@ struct Chunk {
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
+
+impl Drop for Chunk {
+    /// A chunk is dropped where it is freed (lists and the spare ones only
+    /// move it): the check of kept slots is told (`crate::check::slots`; one
+    /// load without it).
+    fn drop(&mut self) {
+        crate::check::slots::gone(&self.buffer, crate::check::slots::Gone::LetGo);
+    }
+}
 
 /// Upload chunks handed out front to back: the chunks (each with its
 /// bytes), the one in use and the bytes used in it.

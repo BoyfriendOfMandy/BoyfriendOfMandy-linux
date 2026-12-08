@@ -881,11 +881,23 @@ fn place_locked(regions: &mut Heaps, device: &ID3D12Device, start: u64, len: u64
     })?;
     // (Those nothing else holds any more go: the list stays as short as what
     // is in use.)
-    array.placed.retain(|b| crate::host::references(b) > 1);
+    array.placed.retain(held_placed);
     array.placed.push(buffer.clone());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+}
+
+/// Whether anything but a region's record holds `buffer`, placed in it
+/// (`crate::host::references`): if not, the record lets it go, and it is
+/// destroyed. The check of kept slots (`crate::check::slots`) is told of
+/// that: one load without it.
+fn held_placed(buffer: &ID3D12Resource) -> bool {
+    let held = crate::host::references(buffer) > 1;
+    if !held {
+        crate::check::slots::gone(buffer, crate::check::slots::Gone::Destroyed);
+    }
+    held
 }
 
 /// Whether [`tick`] has anything to do: a range to let go, a region retired.
@@ -987,7 +999,7 @@ pub(crate) fn tick() {
     let mut regions = regions();
     let unmapped = regions.sweep(
         |heap| crate::host::references(heap) > 1,
-        |buffer| crate::host::references(buffer) > 1,
+        held_placed,
         // SAFETY: our own view; nothing is opened on it any more.
         |view| unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) } != 0,
     );

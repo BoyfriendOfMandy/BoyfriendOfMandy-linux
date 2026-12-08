@@ -4014,6 +4014,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // (The check of kept slots: whether a slot names the buffer's memory and holds nothing of it,
+        // `crate::check::slots`. One load without it.)
+        crate::check::slots::gone(&self.buffer, crate::check::slots::Gone::LetGo);
         #[cfg(feature = "diagnostics")]
         crate::re_mem::copy_dropped(self.id);
         #[cfg(feature = "diagnostics")]

@@ -3117,6 +3117,68 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+impl Drop for HostHeap {
+    /// The check of kept slots forgets what this heap's slots named, and says whether submissions were queued or in
+    /// flight (`crate::check::slots`); nothing without it. What the slots hold ([`HostHeap::kept`]) goes behind every
+    /// submission running now with `VICTORY_HEAP_RETIRE` ([`heap_retire_on`]), as every other resource we let go
+    /// does: a list in flight keeps this heap's descriptors, not what they view, so a resource dropped here at once is
+    /// read freed by a submission still running (a page fault of the card).
+    fn drop(&mut self) {
+        let retire = heap_retire_on();
+        crate::check::slots::heap_released(self.id, retire);
+        release_kept(std::mem::take(&mut self.kept), retire, crate::host::retire);
+    }
+}
+
+/// `VICTORY_HEAP_RETIRE` (a part: on under `VICTORY_ARCH=new`, under `old` only when its own variable is `1`), read
+/// once: a released host heap's held resources go behind the running submissions ([`release_kept`]).
+fn heap_retire_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::part("VICTORY_HEAP_RETIRE"))
+}
+
+/// What a released heap's slots hold (`kept`): given to `retire` (`crate::host::retire`: dropped once every
+/// submission running now has finished, at once if none is) with the part on (`on`), else dropped here, as before.
+/// One entry for the whole heap, not one a slot: a view heap has 2^18 slots or more.
+fn release_kept<K>(kept: K, on: bool, retire: impl FnOnce(K)) {
+    if on {
+        retire(kept);
+    } else {
+        drop(kept);
+    }
+}
+
+#[cfg(test)]
+mod heap_retire_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Tells when it is dropped, as a held resource's last reference going would free it.
+    struct Held(Rc<Cell<bool>>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    /// With the part on, a released heap's held resources are given to the retirement queue and live until it lets
+    /// them go (when the submissions running at the release have finished); with it off they go at the release, as
+    /// before, and the queue is not asked.
+    #[test]
+    fn a_released_heaps_held_resources_go_behind_the_running_submissions_with_the_part() {
+        let freed = Rc::new(Cell::new(false));
+        let mut queue = Vec::new();
+        super::release_kept(vec![Held(freed.clone()), Held(freed.clone())], true, |kept| queue.push(kept));
+        assert!(!freed.get(), "held until the submissions running now have finished");
+        assert_eq!(queue.len(), 1, "one entry for the whole heap");
+        queue.clear();
+        assert!(freed.get(), "let go by the queue");
+        let freed = Rc::new(Cell::new(false));
+        super::release_kept(vec![Held(freed.clone())], false, |_| panic!("the queue is not asked with the part off"));
+        assert!(freed.get(), "off: let go at the release, as before");
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -5221,6 +5283,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            // (The check of kept slots books what the slot holds now, under its lock: `crate::check::slots`.)
+            if crate::check::on() {
+                crate::check::slots::view(self.id, index, resource.as_ref());
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // Not the stand-in any more, if it was ([`HostHeap::keep_standin`]
@@ -5257,6 +5323,10 @@ impl HostHeap {
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
+            }
+            // (As [`HostHeap::keep`].)
+            if crate::check::on() {
+                crate::check::slots::view(self.id, index, resource);
             }
             std::mem::replace(&mut *slot, resource.cloned())
         };
@@ -5457,6 +5527,12 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+        // (The check of kept slots books the range the slot shows, and whether
+        // it holds that: `crate::check::slots`. A dynamic slot has one writer,
+        // the list that took it.)
+        if crate::check::on() {
+            crate::check::slots::constant(self.id, index, buffer, gpu, u64::from(desc.SizeInBytes), holds);
+        }
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

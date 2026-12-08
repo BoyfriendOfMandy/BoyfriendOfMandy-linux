@@ -259,7 +259,10 @@ switches on as it finds them.
   - memory: `VICTORY_FEED_NOTES`, `VICTORY_COPY_SEND`, `VICTORY_TEXTURES`,
     `VICTORY_COPYBACK`, `VICTORY_IN_PLACE_PAGES`;
   - binding: `VICTORY_TABLES`, `VICTORY_ADDR_MAP`, `VICTORY_PERMANENT`,
-    `VICTORY_VIEW_TABLE`, `VICTORY_LIST_CUTS`;
+    `VICTORY_VIEW_TABLE`, `VICTORY_LIST_CUTS`, `VICTORY_HEAP_RETIRE` (a
+    released descriptor heap's held resources go behind the running
+    submissions, as every other release does: lists in flight keep the heap,
+    not what its slots view);
   - the line: `VICTORY_PLAN_SKIP`, `VICTORY_RELAY_SHORT`,
     `VICTORY_CHUNKED_SEND`;
   - the card: `VICTORY_BARRIER_ELIDE`.

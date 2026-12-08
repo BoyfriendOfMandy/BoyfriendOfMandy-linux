@@ -254,6 +254,10 @@ pub(crate) fn hold(copy: &Arc<Shadow>, class: Class, permanent: bool) {
     if permanent && marks {
         PERMANENT.put(copy.buffer.as_raw() as u64, ());
         PERMANENT.put(list_key(copy) as u64, ());
+        // (Lists and slots pass its buffer by from now on: the check of kept slots books it, `crate::check::slots`.)
+        if crate::check::on() {
+            crate::check::slots::permanent(copy.id(), &copy.buffer);
+        }
     }
     if map {
         let (start, len) = copy.span();
