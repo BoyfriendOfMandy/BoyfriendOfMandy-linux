@@ -3117,6 +3117,13 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+impl Drop for HostHeap {
+    /// The check of kept slots forgets what this heap's slots named (`crate::check::slots`). Nothing without it.
+    fn drop(&mut self) {
+        crate::check::slots::heap_released(self.id);
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -5221,6 +5228,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            // (The check of kept slots books what the slot holds now, under its lock: `crate::check::slots`.)
+            if crate::check::on() {
+                crate::check::slots::view(self.id, index, resource.as_ref());
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // Not the stand-in any more, if it was ([`HostHeap::keep_standin`]
@@ -5257,6 +5268,10 @@ impl HostHeap {
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
+            }
+            // (As [`HostHeap::keep`].)
+            if crate::check::on() {
+                crate::check::slots::view(self.id, index, resource);
             }
             std::mem::replace(&mut *slot, resource.cloned())
         };
@@ -5457,6 +5472,12 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+        // (The check of kept slots books the range the slot shows, and whether
+        // it holds that: `crate::check::slots`. A dynamic slot has one writer,
+        // the list that took it.)
+        if crate::check::on() {
+            crate::check::slots::constant(self.id, index, buffer, gpu, u64::from(desc.SizeInBytes), holds);
+        }
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

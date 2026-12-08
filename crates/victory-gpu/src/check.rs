@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::tiers::Class;
 
+/// The check of kept slots: whether a slot the card may still read names memory of a host buffer let go.
+pub(crate) mod slots;
+
 /// One statement's record: its end, its bytes' hash, the frame it came in and its class.
 #[derive(Clone, Copy, Debug)]
 struct Stated {
