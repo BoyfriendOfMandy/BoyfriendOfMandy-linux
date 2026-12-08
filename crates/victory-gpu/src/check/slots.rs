@@ -258,11 +258,34 @@ pub(crate) fn permanent(copy: u64, buffer: &ID3D12Resource) {
     }
 }
 
-/// The host view heap `heap` was released ([`Slots::forget_heap`]). Nothing without the check.
-pub(crate) fn heap_released(heap: u64) {
+/// The host view heap `heap` was released ([`Slots::forget_heap`]), what its slots hold kept behind the running
+/// submissions (`retired`, `VICTORY_HEAP_RETIRE`) or let go at once. Said when a submission was queued or running
+/// (a list among them may read the heap's slots): a finding if what they held was let go at once. Nothing without the
+/// check.
+pub(crate) fn heap_released(heap: u64, retired: bool) {
     if let Some(mut books) = books() {
         books.forget_heap(heap);
+        drop(books);
+        #[cfg(windows)]
+        if crate::host::submissions_running() {
+            let (what, finding) = released_text(heap, retired);
+            tracing::warn!("{what}");
+            if finding {
+                crate::tiers::count(crate::tiers::Count::CheckFindings, 1);
+            }
+        }
     }
+}
+
+/// [`heap_released`]'s line for a heap released while submissions were queued or running, and whether it is a
+/// finding (what the heap's slots held let go at once, not kept behind them).
+fn released_text(heap: u64, retired: bool) -> (String, bool) {
+    let what = if retired {
+        "what its slots hold is kept behind them (VICTORY_HEAP_RETIRE)"
+    } else {
+        "what its slots held is let go at once: a list among them that reads its slots reads memory let go"
+    };
+    (format!("check (VICTORY_ARCH_CHECK): host heap {heap} released with submissions queued or running; {what}"), !retired)
 }
 
 /// The host buffer `buffer` goes, `how` ([`Slots::gone`]): each slot found is said once and counted. Nothing without
@@ -407,6 +430,22 @@ mod tests {
             return;
         }
         assert!(books().is_none());
-        heap_released(1);
+        heap_released(1, false);
+    }
+
+    /// A heap released while submissions run is said either way; it is a finding only when what its slots held was
+    /// let go at once (without `VICTORY_HEAP_RETIRE`).
+    #[test]
+    fn a_heap_released_with_submissions_running_is_a_finding_only_when_let_go_at_once() {
+        let (text, finding) = released_text(3, false);
+        assert!(finding);
+        assert_eq!(
+            text,
+            "check (VICTORY_ARCH_CHECK): host heap 3 released with submissions queued or running; what its slots held \
+             is let go at once: a list among them that reads its slots reads memory let go"
+        );
+        let (text, finding) = released_text(3, true);
+        assert!(!finding, "kept behind them: said, not a finding");
+        assert!(text.ends_with("what its slots hold is kept behind them (VICTORY_HEAP_RETIRE)"), "{text}");
     }
 }

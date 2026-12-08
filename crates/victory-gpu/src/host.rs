@@ -753,6 +753,13 @@ mod permanent_tests {
     }
 }
 
+/// Whether a submission is queued or running now: what [`retire`] would keep
+/// a released object behind (the check of kept slots asks, at a host heap's
+/// release, `crate::check::slots`).
+pub(crate) fn submissions_running() -> bool {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued() > FINISHED.load(Ordering::Acquire)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
