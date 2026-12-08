@@ -145,6 +145,14 @@ FLUSH_LOG_LINES = (
         "changed bytes against the title's flushes (the last window): ",
     ),
 )
+# The card's own stamps by list (VICTORY_CARD_SPANS=lists, host/spans.rs), each as the layer begins it and as the
+# report says it: the card's time per frame by the kind of list inside our submissions, and between one list's end
+# and the next one's start with what was sent; then each copy queue's line, by its name.
+CARD_LISTS_LOG_LINES = (
+    ("the card's own stamps by list per frame: ", "card stamps by list (the last): "),
+    ("the card's own stamps between lists per frame: ", "card stamps between lists (the last): "),
+)
+COPY_QUEUE_STAMPS = re.compile(r"^the card's own stamps on the copy queue of (.+?) per frame: (.*)$")
 # Wine's wait settings (Proton's own launcher sets all three; play.sh none).
 WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
@@ -668,6 +676,22 @@ def report(path, defaults):
     stamps = last("the card's own stamps per frame:")
     if stamps:
         out.append("card stamps (the last): " + scrub(stamps.split("the card's own stamps per frame: ", 1)[1], 300))
+    # VICTORY_CARD_SPANS=lists (host/spans.rs): the card's time by the kind of list and between lists inside our
+    # submissions, then each copy queue's own stamps (the last of each), and whether copy queues can stamp at all.
+    for begins, says in CARD_LISTS_LOG_LINES:
+        found = last(begins)
+        if found:
+            out.append(says + scrub(found.split(begins, 1)[1], 700))
+    copy_queues = {}
+    for _, text in messages:
+        m = COPY_QUEUE_STAMPS.match(text)
+        if m:
+            copy_queues[m.group(1)] = m.group(2)
+    for name, rest in copy_queues.items():
+        out.append(f"card stamps on the copy queue of {name} (the last): " + scrub(rest, 400))
+    support = last("copy queue timestamps: ")
+    if support:
+        out.append("copy queue timestamps: " + scrub(support.split("copy queue timestamps: ", 1)[1], 300))
     # The layer's own lists, timed on the card (VICTORY_OWN_STAMPS=1, host/ownstamps.rs): the work no command of the
     # title's carries, which gputiming leaves out (notes/CARD-TIME-PLAN.md 3).
     own = last("the layer's own lists on the card per frame:")

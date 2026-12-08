@@ -7,7 +7,8 @@ One profile run (playtest.sh's archprofile or archoldprofile rows, FRAMES=1 with
 our own lists' stamps and Wine's counts on) holds everything the frame diagram needs:
 
   RUN.log            the card's own stamps line (working inside our submissions, and between them),
-                     our own lists on the card, the frame line;
+                     our own lists on the card, the frame line; with VICTORY_CARD_SPANS=lists the card's
+                     time by the kind of list and between lists, and each copy queue's stamps;
   RUN.framelog.csv   a line a second: the submitting thread's stages, the title's waits, Wine's calls
                      on memory, the waits for the trackers' locks, the build plan's columns;
   RUN.threads.csv    each thread's processor time every 5 s (the title's busiest thread, the list
@@ -43,6 +44,18 @@ COMPUTE_STAMPS = re.compile(
     r"([\d.]+) ms, between brackets ([\d.]+) ms"
 )
 OWN_LISTS = re.compile(r"the layer's own lists on the card per frame: (.*?) \(lists per frame")
+# VICTORY_CARD_SPANS=lists (host/spans.rs): the card's time inside our submissions by the kind of list, the time
+# between lists (within one call, and from one call to the next) with what was sent, and each copy queue's stamps.
+CARD_LISTS = re.compile(r"the card's own stamps by list per frame: (.*?) \(lists read per frame")
+CARD_GAPS = re.compile(
+    r"the card's own stamps between lists per frame: ([\d.]+) ms between the lists of one call in ([\d.]+) gaps, "
+    r"([\d.]+) ms between the calls of a submission in ([\d.]+) gaps; sent ([\d.]+) lists in ([\d.]+) "
+    r"ExecuteCommandLists calls and ([\d.]+) submissions"
+)
+COPY_STAMPS = re.compile(
+    r"the card's own stamps on the copy queue of (.+?) per frame: ([\d.]+) submissions, working inside their "
+    r"brackets ([\d.]+) ms, between brackets ([\d.]+) ms"
+)
 OWN_ITEM = re.compile(r"([a-z][a-z ]*?) ([\d.]+) ms")
 
 # The submitting thread's stages (framelog.rs COLUMNS), in the order a submission does them, with the
@@ -187,6 +200,37 @@ def lanes(log, last=frames.REPORT_LAST_S, end_skip=frames.END_SKIP_S):
              "the compute queue between its submissions (idle, or waiting for the direct queue)",
              "the card's own stamps, the compute queue")
         walls.append(("the card's compute queue", working))
+    # VICTORY_CARD_SPANS=lists: inside our submissions on the direct queue, each kind of list and the time between
+    # lists (the boundaries' cost: two stamp lists back to back within a call); then each copy queue, a lane of its
+    # own beside the direct queue's.
+    by_list = last_match(texts, CARD_LISTS)
+    if by_list:
+        for name, ms in OWN_ITEM.findall(by_list.group(1)):
+            step("gpu-lists", name, float(ms), "M", "w", "card", f"the card on our submissions' lists: {name}",
+                 "the card's own stamps by list")
+    gaps = last_match(texts, CARD_GAPS)
+    sent = None
+    if gaps:
+        step("gpu-lists", "between the lists of a call", float(gaps.group(1)), "M", "w", "port",
+             f"from one list's end to the next one's start in one call ({gaps.group(2)} a frame)",
+             "the card's own stamps between lists")
+        step("gpu-lists", "between the calls", float(gaps.group(3)), "M", "w", "port",
+             f"from one call's last list to the next call's first in a submission ({gaps.group(4)} a frame)",
+             "the card's own stamps between lists")
+        sent = {"lists": float(gaps.group(5)), "calls": float(gaps.group(6)), "submissions": float(gaps.group(7))}
+    copies = {}
+    for t in texts:
+        m = COPY_STAMPS.search(t)
+        if m:
+            copies[m.group(1)] = m
+    for name, m in copies.items():
+        working, between = float(m.group(3)), float(m.group(4))
+        step("gpu-copy", f"{name}: working", working, "M", "w", "card",
+             f"the card working on the copy queue of {name}", "the card's own stamps, the copy queues")
+        step("gpu-copy", f"{name}: between submissions", between, "M", "wait", "port",
+             f"the copy queue of {name} between its submissions (idle, or another queue's turn)",
+             "the card's own stamps, the copy queues")
+        walls.append((f"the card's copy queue of {name}", working))
     own = last_match(texts, OWN_LISTS)
     if own:
         for name, ms in OWN_ITEM.findall(own.group(1)):
@@ -201,7 +245,7 @@ def lanes(log, last=frames.REPORT_LAST_S, end_skip=frames.END_SKIP_S):
             walls.append(("the relay", ms))
     walls.sort(key=lambda w: -w[1])
     return {"frame": frame, "fps": means.get("fps"), "steps": steps, "walls": walls, "missing": missing,
-            "arch": {k: means[k] for k in frames.ARCH_COLUMNS if k in means}}
+            "arch": {k: means[k] for k in frames.ARCH_COLUMNS if k in means}, "sent": sent}
 
 
 def text(result):
@@ -217,6 +261,10 @@ def text(result):
         value = "  (?)" if st[2] is None else f"{st[2][0]:7.2f} ms {st[2][1]}"
         summed = " (summed over threads)" if st[3] == "s" else ""
         out.append(f"  {st[1]:<34} {value}{summed}")
+    if result.get("sent"):
+        sent = result["sent"]
+        out.append(f"sent to the direct queue per frame: {sent['lists']:.1f} lists in {sent['calls']:.1f} "
+                   f"ExecuteCommandLists calls and {sent['submissions']:.1f} submissions")
     if result["arch"]:
         out.append("build plan: " + ", ".join(f"{k} {frames.fmt(v)}" for k, v in result["arch"].items()))
     if result["walls"]:

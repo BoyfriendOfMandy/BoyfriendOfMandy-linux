@@ -1130,6 +1130,20 @@ class Playtest(unittest.TestCase):
         # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
         self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
         self.assertEqual(runs["gputiming"], ["VICTORY_GPU_TIMING=1", "VICTORY_D3D12_DRED=1"])
+        # The card's stamps around each list and on the copy queues, under the build plan and without it: not timed,
+        # in no list of their own, the value read by the layer.
+        self.assertEqual(runs["archspanslists"], ["VICTORY_ARCH=new", "VICTORY_CARD_SPANS=lists"])
+        self.assertEqual(runs["archoldspanslists"], ["VICTORY_ARCH=old", "VICTORY_CARD_SPANS=lists"])
+        with open(os.path.join(here, "..", "linux", "playtest.sh")) as f:
+            table = {line.split("|", 1)[0]: line.rstrip("\n").split("|") for line in f if "spanslists|" in line}
+        for name in ("archspanslists", "archoldspanslists"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            self.assertEqual(len(table[name]), 5, name)
+            self.assertEqual(table[name][4], "-", "not timed")
+            self.assertNotIn("'", "|".join(table[name]), "the table is one single-quoted string")
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "host", "spans.rs")) as f:
+            self.assertIn('Some("lists") => Mode::Lists', f.read())
         # The picture runs for the coloured strips: the scrub off (the launcher's 1 turned off), its two
         # corrected forms, and the reflections' miss program run; none by default.
         self.assertEqual(defaults.get("VICTORY_NAN_SCRUB"), "1", "nanscrub0 is the launcher's value turned off")
@@ -2125,6 +2139,62 @@ class ReportNames(unittest.TestCase):
         self.assertNotIn("99.0 ms", text)
         self.assertNotIn("card stamps", self.run_report(["# nothing"]))
         self.assertNotIn("card time by command", self.run_report(["# nothing"]))
+
+    def test_the_cards_time_by_list_and_the_copy_queues_are_reported(self):
+        # VICTORY_CARD_SPANS=lists' lines: the kinds of list and the time between them, the last of each; each copy
+        # queue by its name, its last line; whether copy queues can stamp. An older line of each is not shown.
+        spans = "victory_gpu::host::spans"
+        by_list = ("the card's own stamps by list per frame: title {} ms, preludes 1.20 ms, sends 3.00 ms, compares "
+                   "0.40 ms, own steps 0.20 ms, relay fetches 0.00 ms, present 0.30 ms, waits for the copy queue 6.50 "
+                   "ms, other 0.10 ms (lists read per frame: title 120.0, preludes 100.0, sends 40.0, compares 2.0, own "
+                   "steps 9.0, relay fetches 0.0, present 1.0, waits for the copy queue 38.0, other 1.0; "
+                   "VICTORY_CARD_SPANS=lists)")
+        between = ("the card's own stamps between lists per frame: {} ms between the lists of one call in 230.0 gaps, "
+                   "4.25 ms between the calls of a submission in 21.0 gaps; sent 273.0 lists in 102.0 "
+                   "ExecuteCommandLists calls and 40.0 submissions; 0.0 pairs unwritten (VICTORY_CARD_SPANS=lists)")
+        copy = ("the card's own stamps on the copy queue of {} per frame: 38.0 submissions, working inside their "
+                "brackets {} ms, between brackets 30.00 ms (idle, or another queue's turn), the longest 2.00 ms, 0.0 "
+                "samples skipped, 0.0 pairs unwritten, 3900.0 copies, 24.10 MB (VICTORY_CARD_SPANS=lists)")
+        lines = [
+            traced("INFO", spans, "copy queue timestamps: supported (D3D12 OPTIONS3 CopyQueueTimestampQueriesSupported), "
+                                  "the copy queues' submissions are stamped (VICTORY_CARD_SPANS=lists)"),
+            traced("INFO", spans, by_list.format("99.00")),
+            traced("INFO", spans, between.format("88.00")),
+            traced("INFO", spans, copy.format("uploads", "77.00")),
+            traced("INFO", spans, by_list.format("22.10")),
+            traced("INFO", spans, between.format("9.40")),
+            traced("INFO", spans, copy.format("uploads", "14.50")),
+            traced("INFO", spans, copy.format("copy-backs", "0.30")),
+        ]
+        text = self.run_report(lines)
+        self.assertIn("card stamps by list (the last): title 22.10 ms, preludes 1.20 ms, sends 3.00 ms", text)
+        self.assertIn("waits for the copy queue 6.50 ms, other 0.10 ms (lists read per frame: title 120.0", text)
+        self.assertIn("card stamps between lists (the last): 9.40 ms between the lists of one call in 230.0 gaps, 4.25 "
+                      "ms between the calls of a submission in 21.0 gaps; sent 273.0 lists in 102.0 ExecuteCommandLists "
+                      "calls and 40.0 submissions", text)
+        self.assertIn("card stamps on the copy queue of uploads (the last): 38.0 submissions, working inside their "
+                      "brackets 14.50 ms", text)
+        self.assertIn("3900.0 copies, 24.10 MB", text)
+        self.assertIn("card stamps on the copy queue of copy-backs (the last): 38.0 submissions, working inside their "
+                      "brackets 0.30 ms", text)
+        self.assertIn("copy queue timestamps: supported (D3D12 OPTIONS3 CopyQueueTimestampQueriesSupported)", text)
+        for older in ("99.00", "88.00", "77.00"):
+            self.assertNotIn(older, text)
+        # Not supported: the report says so.
+        text = self.run_report([traced(
+            "INFO", spans, "copy queue timestamps: not supported (D3D12 OPTIONS3 CopyQueueTimestampQueriesSupported is "
+                           "false or not answered), the copy queues' working time is not measured "
+                           "(VICTORY_CARD_SPANS=lists)")])
+        self.assertIn("copy queue timestamps: not supported", text)
+        self.assertNotIn("card stamps on the copy queue", text)
+        # The line of 1 alone gives none of these.
+        text = self.run_report([traced(
+            "INFO", spans, "the card's own stamps per frame: 40.0 submissions, working inside their brackets 21.5 ms, "
+                           "between brackets 9.0 ms (includes unmeasured helpers and idle), the longest 4.0 ms, 0.0 "
+                           "samples skipped")])
+        self.assertIn("card stamps (the last): 40.0 submissions", text)
+        for absent in ("card stamps by list", "card stamps between lists", "copy queue"):
+            self.assertNotIn(absent, text)
 
 
 class ReportPicture(unittest.TestCase):

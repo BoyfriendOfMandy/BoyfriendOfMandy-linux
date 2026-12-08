@@ -143,6 +143,9 @@
 #             naming where the card stopped if it hangs or faults (not timed)
 #   archprofile, archoldprofile: arch and archold profiled (not timed): where the frame
 #             goes lane by lane from the run alone, and the wall (scripts/bench/lanes.py)
+#   archspanslists, archoldspanslists: arch and archold with the card stamps around each
+#             list and on the copy queues (not timed): where the card time inside our
+#             submissions goes, by kind of list and between lists (lanes.py too)
 #   pager     the streaming pager's resource maps from an arena of plain memory and
 #             streamed buffers as pieces of the layer's (the pager and pieces lines)
 #   gpurocheck, gpuroskip, lazycompare, lazynarrow, pagesbeside, abbeside: the
@@ -372,6 +375,8 @@ archspansnocopyback|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_COPYBACK=0|no|
 archspansnoheapfeed|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_HEAP_FEED=0|no|archspans without the fed graphics heap (not timed): whether the extra card work goes with it|-
 archspansnocutsmerge|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_LIST_CUTS=0 VICTORY_INDIRECT_MERGE=0|no|archspans without list cuts and with executions joined as today (not timed): if the two share the extra card work, neither alone shows it|-
 archspansasync|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_ASYNC_QUEUE=on|no|archspans with the host compute queue (not timed): the card work of both queues with it|-
+archspanslists|VICTORY_ARCH=new VICTORY_CARD_SPANS=lists|no|arch with a pair of the own stamps of the card around each list of a submission and on the copy queues (not timed): where the card time inside our submissions goes, by kind of list (the title lists, preludes, sends, compares, the steps done on the card, the present, the direct queue waiting for the copy queue, the rest) and between lists (within one call, and from one call to the next), with the lists, calls and submissions a frame; and each copy queue working, with its copies and MB a frame (the report lines card stamps by list, between lists and on the copy queue, and the lanes; the log says once whether copy queues can stamp). The card stamps line stays: against archspans it says what the stamps around each list add|-
+archoldspanslists|VICTORY_ARCH=old VICTORY_CARD_SPANS=lists|no|archold stamped the same way (not timed): the card time by kind of list and between lists, and the copy queues, of the layer of today, against archspanslists|-
 feednotes|VICTORY_FEED_NOTES=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A1: the written ranges of the fed heap noted on the title threads and copied by a drain at the submission and a worker, not on the title threads (heapfeed line; title thread time)|base
 copysend|VICTORY_COPY_SEND=1 VICTORY_UPLOAD_QUEUE=1 VICTORY_HEAP_FEED=1|no|a part of the build plan alone on the layer of today, A2: copies a title event made final go on the copy queue straight into the card buffer when no list still to run reads them with the fed heap on to give it title-final ranges (without one nothing goes straight) (submitting thread time, flights_wait; against heapfeed)|heapfeed
 textures|VICTORY_TEXTURES=1|no|a part of the build plan alone on the layer of today, A3: textures and mip levels on the card fed at the title events, the pager in its full mode (texture lines; the picture: stale or missing textures, pop-in)|base
@@ -525,9 +530,10 @@ for run in "${RUNS[@]}"; do
             echo "frame times against $against (frames.py compare, the last 60 s of each, ending 2 s before its end):"
             python3 "$FRAMES_PY" compare --a "$against_csv" --b "$this_csv" --last 60 2>&1 || true
         fi
-        # A profile run (archprofile, archoldprofile): where its frame goes, lane by lane, and the
+        # A profile run (archprofile, archoldprofile), or one with the card stamps around each list
+        # (archspanslists, archoldspanslists): where its frame goes, lane by lane, and the
         # wall (lanes.py, the last 60 s); the steps for the frame diagram beside the log.
-        if [ "${run%profile}" != "$run" ] && [ -f "$LOG_DIR/play-$stamp.log" ]; then
+        if { [ "${run%profile}" != "$run" ] || [ "${run%spanslists}" != "$run" ]; } && [ -f "$LOG_DIR/play-$stamp.log" ]; then
             echo "where the frame goes (lanes.py, the last 60 s):"
             python3 "$LANES_PY" "$LOG_DIR/play-$stamp.log" --json "$LOG_DIR/play-$stamp.lanes.json" 2>&1 || true
         fi

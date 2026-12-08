@@ -560,7 +560,23 @@ pub(crate) fn with_copy_queue_sync_naming(
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
         let mut copying = (!textures.is_empty()).then(|| queues::COPYING.lock().unwrap_or_else(|e| e.into_inner()));
+        // `VICTORY_CARD_SPANS=lists`: a stamp before what `f` sends and one
+        // after it, read by this queue's fence (the host as made: it is never
+        // made here).
+        #[cfg(feature = "diagnostics")]
+        let pair = match HOST.get() {
+            Some(Some(host)) => host.span_one(spans::Line::CopyBacks, &a.queue, &a.fence, a.value + 1),
+            _ => None,
+        };
+        #[cfg(feature = "diagnostics")]
+        if let Some([front, _]) = &pair {
+            a.queue.ExecuteCommandLists(&[Some(front.clone())]);
+        }
         f(&a.queue);
+        #[cfg(feature = "diagnostics")]
+        if let Some([_, behind]) = pair {
+            a.queue.ExecuteCommandLists(&[Some(behind)]);
+        }
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
         if let Some(copying) = copying.as_mut() {
@@ -7752,14 +7768,22 @@ impl Host {
     /// the card buffers on the copy queue where no submission in the air
     /// touches them (`upq`, `VICTORY_COPY_SEND`), and what this one touches
     /// stays in the air with it.
+    ///
+    /// `stamped`: with `VICTORY_CARD_SPANS=lists` (diagnostics), the value of
+    /// the direct queue's signal behind the submission: the sends' list goes
+    /// to the queue between stamps, and so does the queue's wait for the
+    /// upload copy queue before it (`spans`).
     fn card_before(
         &self,
         runs: &[&HostList],
         declared: &[Declared],
         picked: &crate::picked::Ranges,
         flown: bool,
+        stamped: Option<u64>,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = stamped;
         // heap feed's notes: what the title stated so far goes into the fed
         // copy's CPU side before what changed is taken below (nothing
         // without them).
@@ -7890,6 +7914,11 @@ impl Host {
                         // card do them one after the other.
                         let mut sent = Vec::new();
                         let mut transitioned = Vec::new();
+                        // `VICTORY_CARD_SPANS=lists`: the second stamp of the
+                        // pair around the direct queue's wait for the copy
+                        // queue, to go first in the sends' call.
+                        #[cfg(feature = "diagnostics")]
+                        let mut waited: Option<ID3D12CommandList> = None;
                         if let Some(own) = own {
                             // Only the private snapshot is immutable for the entire
                             // asynchronous transfer. Keep shared staging on DIRECT.
@@ -7909,6 +7938,12 @@ impl Host {
                                         _ => Vec::new(),
                                     };
                                     let staged = if own.staged_left() { used } else { 0 };
+                                    // (The direct queue is made to wait only for
+                                    // a send that goes.)
+                                    #[cfg(feature = "diagnostics")]
+                                    if let Some(at) = stamped.filter(|_| staged > 0 || !straight.is_empty()) {
+                                        waited = self.wait_begins(at);
+                                    }
                                     upload_slot = upq::send(self, &self.queue, source, staged, &straight);
                                     if upload_slot.is_none() {
                                         own.unstraight();
@@ -8000,6 +8035,12 @@ impl Host {
                         list.Close()?;
                         // The list reads the memory.
                         filled();
+                        // With `VICTORY_CARD_SPANS=lists`, between stamps.
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(at) = stamped {
+                            self.direct_ahead(&self.stamped_sends(list.cast()?, waited.take(), at));
+                            return Ok(());
+                        }
                         // (With the compute queue: behind its flights first, [`queues`].)
                         self.direct_ahead(&[Some(list.cast()?)]);
                         Ok(())
@@ -8464,7 +8505,23 @@ impl Host {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
-                let lists = [Some(list.cast::<ID3D12CommandList>()?)];
+                let fetch_list: ID3D12CommandList = list.cast()?;
+                // With `VICTORY_CARD_SPANS=lists`, between stamps read by the
+                // fetch's own fence, on whichever queue it goes to.
+                #[cfg(feature = "diagnostics")]
+                let lists = match &copy_queue {
+                    Some(queue) => {
+                        let copies = check.as_ref().map_or(&pieces, |c| &c.copies).len();
+                        spans::moved(spans::Line::FetchesCopy, copies as u64, total);
+                        self.spanned(spans::Line::FetchesCopy, queue, &fence, sent, fetch_list)
+                    }
+                    None => {
+                        spans::sent(1, 1, 0);
+                        self.spanned(spans::Line::Fetches, &self.queue, &fence, sent, fetch_list)
+                    }
+                };
+                #[cfg(not(feature = "diagnostics"))]
+                let lists = [Some(fetch_list)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
                     queue.ExecuteCommandLists(&lists);
@@ -9429,6 +9486,13 @@ impl Host {
         let mut engines: Vec<two_queues::Engine> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        // `VICTORY_CARD_SPANS=lists` (`spans`): each list of a submission sent
+        // ahead to the direct queue alone is stamped, by the kind noted here
+        // for each of `lists` as it goes in (nothing without the switch).
+        #[cfg(feature = "diagnostics")]
+        let listed = late && self.compute.is_none() && spans::lists();
+        #[cfg(feature = "diagnostics")]
+        let mut kinds: Vec<spans::Kind> = Vec::new();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -9506,6 +9570,10 @@ impl Host {
             if let Some(uploads) = mip_uploads.take() {
                 lists.push(Some(uploads));
                 engines.push(two_queues::Engine::Direct);
+                #[cfg(feature = "diagnostics")]
+                if listed {
+                    kinds.push(spans::Kind::Other);
+                }
             }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let preluding = std::time::Instant::now();
@@ -9517,13 +9585,25 @@ impl Host {
             if let Some((engine, prelude)) = prelude {
                 lists.push(Some(prelude));
                 engines.push(engine);
+                #[cfg(feature = "diagnostics")]
+                if listed {
+                    kinds.push(spans::Kind::Prelude);
+                }
             }
             lists.push(list.list.cast().ok());
             engines.push(list.engine);
+            #[cfg(feature = "diagnostics")]
+            if listed {
+                kinds.push(spans::run_kind(own.as_ref().is_some_and(|own| std::ptr::eq(own.list(), *list))));
+            }
         }
         if let Some(uploads) = mip_uploads.take() {
             lists.push(Some(uploads));
             engines.push(two_queues::Engine::Direct);
+            #[cfg(feature = "diagnostics")]
+            if listed {
+                kinds.push(spans::Kind::Other);
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -9559,7 +9639,13 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = walked(|| declared_writes(runs));
-        let card = self.card_before(runs, &declared, &picked, flown);
+        // `VICTORY_CARD_SPANS=lists`: the direct queue's signal behind this
+        // submission, which follows the sends' stamps ahead of it too.
+        #[cfg(feature = "diagnostics")]
+        let stamped = listed.then(|| *submitted + 1);
+        #[cfg(not(feature = "diagnostics"))]
+        let stamped = None;
+        let card = self.card_before(runs, &declared, &picked, flown, stamped);
         #[cfg(feature = "diagnostics")]
         crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
         // A copy of a texture it names in flight on the copy queue (part A4's
@@ -9591,6 +9677,10 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
             engines.push(two_queues::Engine::Direct);
+            #[cfg(feature = "diagnostics")]
+            if listed {
+                kinds.push(spans::Kind::Compare);
+            }
         }
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -9618,6 +9708,10 @@ impl Host {
             lists.push(Some(behind.1));
             engines.push(behind.0);
             firsts.iter_mut().for_each(|first| *first += 1);
+            if listed {
+                kinds.insert(0, spans::Kind::Other);
+                kinds.push(spans::Kind::Other);
+            }
         }
         // (Every list's queue is known: whatever goes into `lists` goes into `engines` at its place.)
         debug_assert_eq!(lists.len(), engines.len());
@@ -9629,7 +9723,20 @@ impl Host {
             let end = if self.compute.is_none() {
                 *submitted += 1;
                 #[cfg(feature = "diagnostics")]
-                if let Some([front, behind]) = self.span_lists(two_queues::Engine::Direct, *submitted) {
+                if listed {
+                    // A pair of stamps around each list (`VICTORY_CARD_SPANS=lists`):
+                    // list `i` goes to `3 * i + 1`, and a call that began at it
+                    // begins at its first stamp.
+                    let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                    spans::sent(lists.len() as u64, cuts.len() as u64 + 1, 1);
+                    debug_assert_eq!(kinds.len(), lists.len(), "a list went in without its kind");
+                    if kinds.len() == lists.len()
+                        && let Some(pairs) = self.span_each(&kinds, &cuts, *submitted)
+                    {
+                        lists = spans::interleave(lists, pairs);
+                        firsts.iter_mut().for_each(|first| *first *= 3);
+                    }
+                } else if let Some([front, behind]) = self.span_lists(two_queues::Engine::Direct, *submitted) {
                     lists.insert(0, Some(front));
                     lists.push(Some(behind));
                     firsts.iter_mut().for_each(|first| *first += 1);
@@ -14960,15 +15067,20 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             ownstamps::end(self, list, stamp);
             copy.close();
-            let flown = match slot {
-                Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
-                    flown
-                }
-                None => {
-                    self.execute(&[copy]);
-                    0
+            let flown = {
+                // `VICTORY_CARD_SPANS=lists`: the lists sent here are the present's.
+                #[cfg(feature = "diagnostics")]
+                let _presenting = spans::presenting();
+                match slot {
+                    Some(i) => {
+                        let flown = self.execute_own(copy);
+                        p.ahead[i].1 = flown;
+                        flown
+                    }
+                    None => {
+                        self.execute(&[copy]);
+                        0
+                    }
                 }
             };
             #[cfg(feature = "diagnostics")]
