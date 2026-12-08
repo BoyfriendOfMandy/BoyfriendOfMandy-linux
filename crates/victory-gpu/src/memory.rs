@@ -421,24 +421,25 @@ impl Memory {
             let Some(n) = self.number(shadow.clone()) else {
                 return false;
             };
+            let view = CopyView::of(&shadow);
             // Every page the copy holds whole, not only the one asked for.
             // shortcut: a page of a title buffer inside this one that has a
             // copy of its own is given this copy too.
             if fresh {
-                let (first, len) = shadow.span();
+                let (first, len) = (view.first, view.len);
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        close(entry, n, view.offset(at));
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                close(self.entry(page), n, view.offset(start));
             }
             return true;
         }
@@ -531,7 +532,7 @@ impl Memory {
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), copy, CopyView::of(&self.copies[copy]).offset(at as u64));
     }
 
     /// Give `page`'s arena place back and clear its directory entry.
@@ -625,7 +626,8 @@ impl Memory {
         }
         // (Its pages hold what the CPU writes beside the builder's scratch.)
         self.copies[n].keep_stores();
-        let (first, len) = self.copies[n].span();
+        let view = CopyView::of(&self.copies[n]);
+        let (first, len) = (view.first, view.len);
         tracing::info!(
             start = format_args!("{first:#x}"),
             len,
@@ -633,7 +635,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+                fill(self.entry(page), n, view.offset(page * PAGE));
             }
         }
     }
@@ -1034,6 +1036,42 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
     asked
 }
 
+/// A numbered copy as shaders see it by address: the title memory it is of,
+/// `[first, first + len)`, and the bytes of its buffer before `first`.
+///
+/// A copy's view begins at its buffer's first byte, and a directory entry
+/// gives the byte of that view where the page begins (a shader adds the
+/// address's offset in its page). Every copy but one in place begins at
+/// `first`; a copy in place (`crate::inplace`, `crate::port`) is a buffer
+/// placed on the 64 KiB line at or below `first`, so that `first & 0xFFFF`
+/// bytes of other title memory come before it (`crate::inplace::Placed`'s
+/// `bias`). Counted from `first` instead, reads and stores by address would
+/// land that many bytes early, and the view would end that many short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyView {
+    first: u64,
+    len: u64,
+    /// The buffer's bytes before `first`.
+    bias: u64,
+}
+
+impl CopyView {
+    fn of(shadow: &Shadow) -> Self {
+        let (first, len) = shadow.span();
+        CopyView { first, len, bias: shadow.offset(first) }
+    }
+
+    /// The byte of the view that title address `address` (in the copy) is.
+    fn offset(self, address: u64) -> u64 {
+        address - self.first + self.bias
+    }
+
+    /// The view's bytes: from the buffer's first byte to the copy's last.
+    fn bytes(self) -> u64 {
+        self.bias + self.len
+    }
+}
+
 /// [`fill`] of a page stores by address do not reach.
 fn close(entry: *mut u32, n: usize, offset: u64) {
     fill(entry, n | MEMORY_READ_ONLY as usize, offset);
@@ -1235,8 +1273,7 @@ pub(crate) fn ready(
         }
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, CopyView::of(shadow).bytes());
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever
@@ -1551,6 +1588,44 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Title memory read by address through a copy, as a shader reads it:
+    /// the directory's entry of the page gives where the page begins in the
+    /// copy's view, and the address's offset in the page is added. A copy in
+    /// place of a title buffer that does not begin on a 64 KiB line (a buffer
+    /// placed on the line below, as `crate::inplace::place_part` and
+    /// `crate::port` place it) shows each title byte where the title has it,
+    /// from the first page it holds whole to the last, and its view holds
+    /// them all; so does a copy in place that begins on the line, and a copy
+    /// of any other kind (whose buffer begins at the title memory's first
+    /// byte).
+    #[test]
+    fn a_copy_in_place_is_read_by_address_where_the_title_has_it() {
+        let len = 5 * PAGE + 0x1230;
+        for first in [0x10_0000_3400u64, 0x10_0000_0000, 0x10_0000_fffc] {
+            let line = first & !(PAGE - 1);
+            for (what, view, buffer_starts) in [
+                ("in place", CopyView { first, len, bias: first - line }, line),
+                ("a copy", CopyView { first, len, bias: 0 }, first),
+            ] {
+                // The pages the directory takes for the copy (`Memory::map`).
+                let mut page = first.next_multiple_of(PAGE);
+                let mut pages = 0;
+                while page + PAGE <= first + len {
+                    let entry = view.offset(page);
+                    for within in [0, 4, PAGE / 2, PAGE - 4] {
+                        // The byte of the buffer, and so of title memory, the shader reaches.
+                        let reached = buffer_starts + entry + within;
+                        assert_eq!(reached, page + within, "{what} of {first:#x}: page {page:#x} + {within:#x} read at {reached:#x}");
+                        assert!(entry + within + 4 <= view.bytes(), "{what} of {first:#x}: page {page:#x} past the view's end");
+                    }
+                    page += PAGE;
+                    pages += 1;
+                }
+                assert!(pages >= 4, "{what} of {first:#x}: {pages} pages");
+            }
+        }
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

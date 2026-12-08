@@ -4924,6 +4924,9 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        // Before it goes into a table: whoever looks through the tables for
+        // copies in place ([`in_place_let_go`]) reads the bound after locking.
+        LONGEST_PLACED.fetch_max(len, Ordering::Relaxed);
         shadow
     }
 
@@ -7251,8 +7254,7 @@ const NEAREST: usize = 64;
 ///
 /// Read as the map it holds. It is changed through its own methods only,
 /// which let the index go when a buffer comes or goes; what else changes an
-/// entry ([`Buffers::get_mut`], [`Buffers::range_mut`]) changes its copy and
-/// never its end.
+/// entry ([`Buffers::get_mut`]) changes its copy and never its end.
 struct Buffers {
     map: BTreeMap<(u64, usize), Entry>,
     /// The map's keys and ends for [`Buffers::find`], made at the first ask
@@ -7290,14 +7292,6 @@ impl Buffers {
     /// end: the index has it).
     fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
         self.map.get_mut(key)
-    }
-
-    /// Entries, as [`Buffers::get_mut`] gives one.
-    fn range_mut(
-        &mut self,
-        range: impl std::ops::RangeBounds<(u64, usize)>,
-    ) -> std::collections::btree_map::RangeMut<'_, (u64, usize), Entry> {
-        self.map.range_mut(range)
     }
 
     /// The buffer that holds `[address, end)`: of the [`NEAREST`] buffers
@@ -7493,10 +7487,18 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// The longest title memory a copy in place was made of, title buffer or
+/// window ([`Shadow::placed`]); it only grows. No copy in place that begins
+/// further than this below an address reaches it ([`in_place_let_go`]).
+static LONGEST_PLACED: AtomicU64 = AtomicU64::new(0);
+
 /// Title memory `[at, at + len)` is about to show something else or be
-/// given up: what is in place there (`crate::inplace`) is taken out of the
-/// tables, so that the next ask makes a copy or opens the memory anew, and
-/// goes when no list and no slot holds it any more. Returns how many.
+/// given up: what is in place there (`crate::inplace`, `crate::port`) is
+/// taken out of the tables, so that the next ask makes a copy or opens the
+/// memory anew, and goes when no list and no slot holds it any more. Every
+/// copy in place that shares a byte with the range, however many title
+/// buffers begin between (the title's big buffers hold hundreds of small
+/// ones) and however long a window is ([`placed_over`]). Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     // (Build plan part B2: nor does the address map name anything there; a copy of another tier that it named is
@@ -7505,18 +7507,19 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
-            .map(|(key, _)| *key)
-            .collect();
+        // (The bound is read under the table's lock: a copy in the table was counted before it went in.)
+        let longest = LONGEST_PLACED.load(Ordering::Relaxed);
+        let keys = placed_over(&map, at, end, longest, |key, shadow| shadow.place.is_some().then_some(key.0 + key.1));
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+        let longest = LONGEST_PLACED.load(Ordering::Relaxed);
+        let keys = placed_over(&map, at, end, longest, |_, entry| {
+            entry.shadow.as_ref().is_some_and(|s| s.place.is_some()).then_some(entry.end)
+        });
+        for key in keys {
+            if let Some(entry) = map.get_mut(&key) {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -7528,8 +7531,28 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
-/// Title memory in place shaped as a copy, as a window is made of what `crate::port::place_for` gives: for the tests
-/// of the parts that place it.
+/// The keys of the copies in place in `table` (keyed by the start of their
+/// title memory, then anything) that share a byte with `[at, end)`: `placed`
+/// gives a copy's end if it is in place. All of them, however many others
+/// begin between, since none in place is longer than `longest`
+/// ([`LONGEST_PLACED`]): what begins further below `at` ends before it.
+fn placed_over<K: Copy + Ord + Default, V>(
+    table: &BTreeMap<(u64, K), V>,
+    at: u64,
+    end: u64,
+    longest: u64,
+    placed: impl Fn(&(u64, K), &V) -> Option<u64>,
+) -> Vec<(u64, K)> {
+    // (`end` at or below `at` is an empty range: nothing, where `range` would panic.)
+    table
+        .range((at.saturating_sub(longest), K::default())..(end.max(at), K::default()))
+        .filter(|(key, copy)| placed(key, copy).is_some_and(|copy_end| copy_end > at))
+        .map(|(key, _)| *key)
+        .collect()
+}
+
+/// Title memory in place shaped as a copy, as a window is made of what `crate::port::pages_place_for` gives: for the
+/// tests of the parts that place it.
 #[cfg(test)]
 pub(crate) fn placed_copy(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
     Arc::new(Shadow::placed(placed, start, len, true))
@@ -7658,22 +7681,25 @@ fn lookup_today(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
+        // In place, if asked for and the memory can be opened: the buffer is
+        // the title's own memory. Not the big ones `cards` puts in the card's
+        // memory: those are read too often to stay in the PC's. Renderer port
+        // 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`) takes the title's
+        // 32-bit graphics heap big or not ([`buffer_in_place`]).
         let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        let ported = |placed| {
             let copy = Arc::new(Shadow::placed(placed, key.0, len, false));
             // (Build plan parts A5 and B2: a page array's memory in place is named in the address map.)
             crate::port::copy_made(&copy);
+            copy
+        };
+        if let Some(copy) = buffer_in_place(
+            big,
+            || crate::port::port1_place_for(key.0, len, false).map(&ported),
+            || crate::port::pages_place_for(key.0, len, false).map(&ported),
+            || crate::inplace::place_for(key.0, len, false).map(|placed| Arc::new(Shadow::placed(placed, key.0, len, false))),
+        ) {
             entry.shadow = Some(copy);
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
@@ -7751,6 +7777,29 @@ fn lookup_today(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// A title buffer's copy in place, from the first part that takes it
+/// ([`lookup_today`]): renderer port 1 (`port1`, `crate::port`) takes its
+/// memory big or not, as it did; a big buffer (`big`: one the card's memory
+/// takes, read too often to stay in the PC's memory) goes no further; any
+/// other may go to a page array on tier 2 (`pages`, the build plan's part A5)
+/// or to private memory opened in place (`private`, `crate::inplace`; the two
+/// never take the same memory: view memory and private memory). `None`: none
+/// takes it, and the caller makes a copy, in the card's memory if big.
+fn buffer_in_place<T>(
+    big: bool,
+    port1: impl FnOnce() -> Option<T>,
+    pages: impl FnOnce() -> Option<T>,
+    private: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(copy) = port1() {
+        return Some(copy);
+    }
+    if big {
+        return None;
+    }
+    pages().or_else(private)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -8070,24 +8119,31 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow.clone());
     }
     // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    // window is the title's own memory, with nothing to copy. Or one buffer
+    // in the card's memory, filled by the CPU through the bus. A page array's
+    // memory goes in place only where that buffer is not made ([`window_way`]).
+    let in_place = |placed| {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         // (Build plan parts A5 and B2: a page array's memory in place is named in the address map.)
         crate::port::copy_made(&shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+        shadow
+    };
+    let mapped = || {
+        let (buffer, data) = window_mapped_for(len)?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
+        Some(Arc::new(shadow))
+    };
+    if let Some(shadow) = window_way(
+        || crate::port::port1_place_for(start, len, true).map(&in_place),
+        || crate::inplace::place_for(start, len, true).map(&in_place),
+        mapped,
+        || crate::port::pages_place_for(start, len, true).map(&in_place),
+    ) {
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -8132,6 +8188,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)
+}
+
+/// A window's copy, from the first way that takes it ([`loose`]): in place by
+/// renderer port 1 (`port1`, `crate::port`) or in private memory (`private`,
+/// `crate::inplace`), as before; then one buffer in card memory the CPU maps
+/// (`card`, [`window_mapped_for`]); and in place in a page array on tier 2
+/// (`pages`, the build plan's part A5) only where that buffer is not made.
+/// `None`: none takes it, and the caller makes a copy.
+fn window_way<T>(
+    port1: impl FnOnce() -> Option<T>,
+    private: impl FnOnce() -> Option<T>,
+    card: impl FnOnce() -> Option<T>,
+    pages: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    port1().or_else(private).or_else(card).or_else(pages)
 }
 
 /// Minimum bucket size for recycled [`exact`] buffers: D3D12 committed
@@ -9524,5 +9595,111 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use super::{WINDOW, buffer_in_place, placed_over, reach, window_way};
+
+    /// Title memory is about to show something else: every copy in place over
+    /// it is let go ([`super::in_place_let_go`]), however many title buffers
+    /// begin between it and the range. Here a big title buffer in place holds
+    /// 300 small ones that are not (the title's big buffers hold hundreds of
+    /// small ones), and the range lies at the top of them: the big buffer's
+    /// copy is let go, as is a small one in place in the range. One in place
+    /// that ends where the range begins, one that begins where it ends, and
+    /// copies not in place over it stay.
+    #[test]
+    fn every_title_buffer_in_place_over_the_range_is_let_go() {
+        let base = 0x10_0000_0000u64;
+        // Title buffers by (start, resource): their end, and whether their copy is in place.
+        let mut buffers: BTreeMap<(u64, usize), (u64, bool)> = BTreeMap::new();
+        buffers.insert((base, 1), (base + (16 << 20), true));
+        for i in 0..300u64 {
+            let start = base + 0x1000 * (i + 1);
+            buffers.insert((start, 2 + i as usize), (start + 0x800, false));
+        }
+        let (at, end) = (base + 0x12_0000, base + 0x13_0000);
+        buffers.insert((at + 0x1800, 900), (at + 0x1900, true));
+        buffers.insert((base - 0x10_0000, 901), (at, true));
+        buffers.insert((end, 902), (end + 0x100, true));
+        let longest = 16 << 20;
+        let over = placed_over(&buffers, at, end, longest, |_, &(copy_end, in_place)| in_place.then_some(copy_end));
+        assert_eq!(over, [(base, 1), (at + 0x1800, 900)], "{over:x?}");
+    }
+
+    /// The same for windows outside buffers, which are as long as the asks
+    /// that made them: a window in place over three 4 MiB cells is let go
+    /// when the range lies in its last cell, further from its start than a
+    /// cell and its reach.
+    #[test]
+    fn every_window_in_place_over_the_range_is_let_go() {
+        let cell = 0x20_0000_0000u64;
+        // Windows by (start, bytes): whether they are in place.
+        let mut windows: BTreeMap<(u64, u64), bool> = BTreeMap::new();
+        windows.insert((cell, 3 * WINDOW), true);
+        windows.insert((cell + 2 * WINDOW, WINDOW), false);
+        let at = cell + 2 * WINDOW + (1 << 20);
+        assert!(at - cell > WINDOW + reach(), "beyond a cell and its reach");
+        windows.insert((at - WINDOW, WINDOW), true);
+        let over = placed_over(&windows, at, at + (64 << 10), 3 * WINDOW, |key, &in_place| in_place.then_some(key.0 + key.1));
+        assert_eq!(over, [(cell, 3 * WINDOW)], "{over:x?}");
+    }
+
+    /// A way a copy may go, for the tests of the order: it notes that it was
+    /// asked and, if it takes the memory, gives its name.
+    type Way<'a> = Box<dyn FnOnce() -> Option<&'static str> + 'a>;
+
+    /// The ways, each by its name and whether it takes the memory, noting in
+    /// `log` who is asked, in order.
+    fn asked<'a>(log: &'a RefCell<Vec<&'static str>>) -> impl Fn(&'static str, bool) -> Way<'a> + 'a {
+        move |name, takes| {
+            Box::new(move || {
+                log.borrow_mut().push(name);
+                takes.then_some(name)
+            })
+        }
+    }
+
+    /// A title buffer (the build plan's part A5, `VICTORY_IN_PLACE_PAGES`):
+    /// renderer port 1 takes its memory big or not, as before; a big buffer,
+    /// which the card's memory takes, is never asked of a page array; one that
+    /// is not big goes to a page array, then to private memory, as before.
+    #[test]
+    fn a_big_title_buffer_goes_to_the_card_never_to_a_page_array() {
+        let log = RefCell::new(Vec::new());
+        let way = asked(&log);
+        let run = |big, port1, pages, private| {
+            log.borrow_mut().clear();
+            let got = buffer_in_place(big, way("port 1", port1), way("page arrays", pages), way("private", private));
+            (got, log.borrow().clone())
+        };
+        assert_eq!(run(true, false, true, true), (None, vec!["port 1"]), "big: left to the card's memory");
+        assert_eq!(run(true, true, true, true), (Some("port 1"), vec!["port 1"]), "port 1 takes its memory big or not");
+        assert_eq!(run(false, false, true, true), (Some("page arrays"), vec!["port 1", "page arrays"]));
+        assert_eq!(run(false, false, false, true), (Some("private"), vec!["port 1", "page arrays", "private"]));
+        assert_eq!(run(false, false, false, false), (None, vec!["port 1", "page arrays", "private"]), "a copy");
+    }
+
+    /// A window: renderer port 1 and private memory first, as before; then
+    /// card memory the CPU maps; a page array only where that takes nothing.
+    #[test]
+    fn a_window_goes_to_card_memory_the_cpu_maps_before_a_page_array() {
+        let log = RefCell::new(Vec::new());
+        let way = asked(&log);
+        let run = |port1, private, card, pages| {
+            log.borrow_mut().clear();
+            let got = window_way(way("port 1", port1), way("private", private), way("card", card), way("page arrays", pages));
+            (got, log.borrow().clone())
+        };
+        assert_eq!(run(false, false, true, true), (Some("card"), vec!["port 1", "private", "card"]), "the card's window first");
+        assert_eq!(run(false, false, false, true), (Some("page arrays"), vec!["port 1", "private", "card", "page arrays"]));
+        assert_eq!(run(true, true, true, true), (Some("port 1"), vec!["port 1"]), "port 1 as before");
+        assert_eq!(run(false, true, true, true), (Some("private"), vec!["port 1", "private"]), "private memory as before");
+        assert_eq!(run(false, false, false, false), (None, vec!["port 1", "private", "card", "page arrays"]), "a copy");
     }
 }
