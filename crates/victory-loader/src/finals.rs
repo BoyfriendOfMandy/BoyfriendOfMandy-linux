@@ -175,8 +175,11 @@ pub fn wanted_from(
         ab.split(',').skip(1).map(str::trim).any(|s| s == "VICTORY_FINALS" || s == "VICTORY_BUFOBJ")
     });
     let larp = larp.map(str::trim) == Some("1");
-    let on = |v: Option<&str>| victory_core::arch::part_from(v.map(str::trim).map(std::ffi::OsStr::new), larp, arch, true);
-    on(finals) || on(bufobj) || on(taken) || turned
+    // (Each part by the architecture it follows: the taken rings are left out of `new`, `victory_core::arch::OUT_OF_NEW`.)
+    let on = |name: &str, v: Option<&str>| {
+        victory_core::arch::part_from(v.map(str::trim).map(std::ffi::OsStr::new), larp, victory_core::arch::arch_for(name, arch), true)
+    };
+    on("VICTORY_FINALS", finals) || on("VICTORY_BUFOBJ", bufobj) || on("VICTORY_TAKEN_RINGS", taken) || turned
 }
 
 /// Whether the hooks are to be placed (the switches read once).
@@ -385,6 +388,8 @@ mod tests {
         assert!(!wanted_from(None, None, None, None, Some("10,VICTORY_TAKEN_RINGS"), Arch::Old), "not turned by the A/B");
         assert!(!wanted_from(None, None, None, None, Some("VICTORY_FINALS"), Arch::Old), "the first field is the seconds");
         assert!(wanted_from(None, None, None, None, None, Arch::New), "VICTORY_ARCH=new: every part");
+        assert!(!wanted_from(Some("0"), Some("0"), None, None, None, Arch::New), "the taken rings are out of new (Session X5)");
+        assert!(wanted_from(Some("0"), Some("0"), Some("1"), None, None, Arch::New), "on by their own row");
         assert!(
             wanted_from(Some("0"), None, None, Some("1"), None, Arch::Old),
             "VICTORY_LARP=1 with finals 0: the other two classes still want the group"
