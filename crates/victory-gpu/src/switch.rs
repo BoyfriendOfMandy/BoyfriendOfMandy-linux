@@ -217,7 +217,8 @@ mod tests {
         let merge = |v, arch| level_number(level("VICTORY_INDIRECT_MERGE", v, arch).as_deref(), 2, 0);
         assert_eq!(merge(None, Arch::Old), (0, false));
         assert_eq!(merge(Some("1"), Arch::Old), (1, false));
-        assert_eq!(merge(None, Arch::New), (2, false), "2 under new, now built");
+        assert_eq!(merge(None, Arch::New), (0, false), "out of new since Session X5: today's 0");
+        assert_eq!(merge(Some("2"), Arch::New), (2, false), "2 by its own row");
         assert_eq!(merge(Some("1"), Arch::New), (1, false), "its own value wins");
         assert_eq!(merge(Some("3"), Arch::Old), (2, true), "a level not built yet: the one below");
         assert_eq!(merge(Some("0"), Arch::New), (0, false));
@@ -227,7 +228,8 @@ mod tests {
         assert_eq!(clamp(None, Arch::Old), (0, false));
         assert_eq!(clamp(Some("yes"), Arch::Old), (1, false), "on, as before");
         assert_eq!(clamp(Some("1"), Arch::Old), (1, false), "level 1, as before");
-        assert_eq!(clamp(None, Arch::New), (2, false), "2 under new, now built");
+        assert_eq!(clamp(None, Arch::New), (0, false), "out of new since Session X5: today's 0");
+        assert_eq!(clamp(Some("2"), Arch::New), (2, false), "2 by its own row");
         assert_eq!(clamp(Some("0"), Arch::New), (0, false));
         // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on` is the compute queue, build plan D5:
         // `crate::host::two_queues::mode_from`). Left out of `new` after Session X4: unset there too, on by its row.
