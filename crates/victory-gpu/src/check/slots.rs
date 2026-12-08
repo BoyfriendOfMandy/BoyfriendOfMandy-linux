@@ -211,7 +211,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D
 
 /// The GPU range of `resource`, if it is a buffer.
 #[cfg(windows)]
-fn range_of(resource: &ID3D12Resource) -> Option<(u64, u64)> {
+pub(crate) fn range_of(resource: &ID3D12Resource) -> Option<(u64, u64)> {
     // SAFETY: a live resource.
     let (at, desc) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc()) };
     (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && at != 0).then(|| (at, at.saturating_add(desc.Width)))

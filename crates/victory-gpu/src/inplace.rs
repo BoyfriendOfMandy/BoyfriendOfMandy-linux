@@ -266,7 +266,9 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
     let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     // SAFETY: plain creation in a live heap.
     unsafe { device.CreatePlacedResource(heap, offset, &buffer_desc(size, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
-    placed.ok_or_else(windows::core::Error::empty)
+    let placed = placed.ok_or_else(windows::core::Error::empty)?;
+    crate::hang::made(&placed, "a buffer placed in a region of title memory");
+    Ok(placed)
 }
 
 // The title's views of its physical pages, as the runtime maps them: the
@@ -878,7 +880,9 @@ impl Rig {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE), state, None, &mut buffer)?
         };
-        buffer.ok_or_else(windows::core::Error::empty)
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        crate::hang::made(&buffer, "the in-place probe's buffer");
+        Ok(buffer)
     }
 
     /// What the GPU reads of `size` bytes of `resource` from `offset`.
@@ -929,6 +933,11 @@ impl Rig {
             })?;
             (root, pso)
         };
+        // (A list of its own on a queue of its own: its view is checked as it
+        // is bound, `crate::hang`, and kept by no submission.)
+        let binds = crate::hang::Binds::default();
+        binds.ours("in-place probe");
+        binds.raw(crate::hang::Tag::of("in-place probe words"), gpu, 12);
         // SAFETY: an open list of ours; the view names a live buffer.
         self.run(|list| unsafe {
             list.SetComputeRootSignature(&root);

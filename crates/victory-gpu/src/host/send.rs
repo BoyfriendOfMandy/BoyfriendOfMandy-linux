@@ -606,7 +606,8 @@ impl Own {
 
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// left readable by compute shaders. The pass's pipeline and raw root
+    /// views are noted in `binds` (the hang report, `crate::hang`).
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -617,6 +618,7 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
+        binds: &crate::hang::Binds,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -659,9 +661,14 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                let source_gpu = source.GetGPUVirtualAddress();
+                list.SetComputeRootShaderResourceView(1, source_gpu);
+                binds.ours("changed words sent");
+                binds.raw(crate::hang::Tag::of("changed words"), source_gpu, 0);
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
+                    let copy_gpu = shadow.buffer_gpu();
+                    list.SetComputeRootUnorderedAccessView(2, copy_gpu);
+                    binds.raw(crate::hang::Tag::of("changed words' copy"), copy_gpu, 0);
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;

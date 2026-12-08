@@ -381,6 +381,64 @@ It names the wall (the lane that takes most of the frame) and writes the steps f
 `inplace::`) under each of its Wine-map modes. That run, on a machine with the
 card, is what confirms PC memory used in place under Wine.
 
+## Diagnostics: the hang report
+
+When the card stops on a page fault (NVIDIA's Xid 13, "Graphics SM Warp
+Exception ... MMU Fault"), nothing under Proton names the draw or dispatch.
+vkd3d-proton's device-removed data is a stub. So diagnostics builds watch for
+the stall themselves. This is on by default; `VICTORY_HANG_REPORT=0` turns it
+off.
+
+- Every host buffer the layer makes is booked by its GPU range until it is
+  destroyed.
+- Each list notes the pipelines set on it and every raw root view it binds (an
+  SRV or UAV given by address). Only these reach memory that no descriptor
+  bounds.
+- A thread reads the queues' fences four times a second. When the card has
+  finished nothing for 2 s with work outstanding, it writes the report once, at
+  ERROR, each line starting `hang report (VICTORY_HANG_REPORT):`.
+
+Reading it, top to bottom:
+
+1. How long nothing finished, and each queue's fence: completed against sent.
+2. `the oldest unfinished is submission N, sent T s ago, done at direct V`.
+   This is the work the card is stuck in.
+3. One line per list of it, in the order the card runs them:
+   `submission N, list i of k: <kind>; pipelines [...]; ... raw root views,
+   M outside every live buffer`. The kind is `title part`, `prelude`, `sends`,
+   `our own (what it is)`, `fetch`, `relay fetch` or `present`. A pipeline is
+   `ours: <name>` (`indirect clamp`, `batched clamp`, `card compare`, ...) or
+   `the title's [...]`, named as the other logs name it.
+4. Under each list, its distinct raw root views, those outside first:
+   `<tag>, pipeline <p>, at <address>, <extent>: OUTSIDE every live buffer;
+   it was taken from <buffer> <start>..<end>, made at <t> s, gone at <t> s;
+   the nearest live buffer is ...`. A view inside a buffer ends in
+   `inside <buffer> ... (alive)`.
+5. `next, submission ...`: the next two, in brief, with their views outside.
+
+A view marked OUTSIDE in the oldest unfinished submission is the suspect. Its
+tag names the pass and the root parameter, its pipeline the shader, and its
+address is what the fault should name. "Taken from" names the buffer it pointed
+into and when that buffer went. If no view is outside, the fault is not a raw
+root view's: look at the title's descriptors instead (`VICTORY_SLOT_CHECK=1`,
+`VICTORY_ARCH_CHECK=1`).
+
+With `VICTORY_ARCH_CHECK=1` each raw root view is also checked as it is bound.
+A view outside every live buffer is said once per tag and pipeline, at WARN,
+and counted in the frame log's `check_findings_n`:
+
+```
+check (VICTORY_ARCH_CHECK): raw root view outside every live buffer: indirect clamp dst, pipeline ours: indirect clamp, at 0x100040, 0x100 bytes; it was taken from list scratch 0x100000..0x500000, made at 1.0 s, gone at 9.5 s; the nearest live buffer is ...
+```
+
+What it does not see:
+
+- views bound by Streamline (DLSS) or FSR into our lists;
+- our passes on queues of their own (the awake pass, the in-place probe, the
+  up-copy check at rest): their views are checked as they are bound, but they
+  are in no submission of the report;
+- copies: the fetches are listed, but they bind no view.
+
 ## Shader compiler crash with proton-cachyos
 
 | Proton | vkd3d-proton | What happened |

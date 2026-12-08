@@ -349,8 +349,16 @@ pub(crate) fn jobs(
 /// and it goes back to the common state, from which the copies into the
 /// texture take it (a buffer is promoted to the copy source state by the
 /// copy itself). Leaves the list's compute root signature and pipeline
-/// set to the detiler's.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
+/// set to the detiler's. Its pipeline and raw root views are noted in
+/// `binds` (the hang report, `crate::hang`).
+pub(crate) fn record(
+    list: &ID3D12GraphicsCommandList,
+    d: &Detiler,
+    raw: &ID3D12Resource,
+    linear: &ID3D12Resource,
+    jobs: &[Job],
+    binds: &crate::hang::Binds,
+) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
@@ -358,8 +366,13 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
         list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
-        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
+        let (raw_gpu, linear_gpu) = (raw.GetGPUVirtualAddress(), linear.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(1, raw_gpu);
+        list.SetComputeRootUnorderedAccessView(2, linear_gpu);
+        // (Both from their buffers' starts; the jobs' offsets stay inside them.)
+        binds.ours("detile");
+        binds.raw(crate::hang::Tag::of("detile staging"), raw_gpu, 0);
+        binds.raw(crate::hang::Tag::of("detile linear out"), linear_gpu, 0);
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
@@ -555,7 +568,7 @@ mod tests {
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
+            record(list, d, &upload, &linear, &jobs, &crate::hang::Binds::default());
             // SAFETY: an open list; the buffers outlive the run. The linear
             // buffer is promoted to the copy source state by the copy.
             unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };

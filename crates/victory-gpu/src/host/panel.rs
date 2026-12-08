@@ -286,7 +286,9 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        let card = card?;
+        crate::hang::made(&card, "the panel's picture on the card");
+        Some(Buffers { shape, format, scale, pitch, uploads, card, turn: 0, fresh: false })
     }
 
     fn write(&mut self, lines: &[String]) {
@@ -411,7 +413,9 @@ impl Plate {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Plate { format, pixel, room, size: (0, 0), pitch, uploads, card: card?, turn: 0, fresh: None })
+        let card = card?;
+        crate::hang::made(&card, "a plate's picture on the card");
+        Some(Plate { format, pixel, room, size: (0, 0), pitch, uploads, card, turn: 0, fresh: None })
     }
 
     /// Writes the rows `rows` of `canvas` into the next upload buffer, for the next copy to

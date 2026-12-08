@@ -538,6 +538,9 @@ fn readback_buffer(
             )
             .ok()?;
     }
+    if let Some(made) = &made {
+        crate::hang::made(made, "a copy-back's read-back buffer");
+    }
     made
 }
 

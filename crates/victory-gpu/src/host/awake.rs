@@ -163,13 +163,20 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             &mut sum,
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
+        crate::hang::made(&sum, "the awake pass's sum");
+        // (Lists of its own on a queue of its own: its view is checked as it is
+        // bound, `crate::hang`, and kept by no submission.)
+        let binds = crate::hang::Binds::default();
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = Vec::new();
         for _ in 0..2 {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
             list.SetComputeRootSignature(&root);
-            list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
+            let sum_gpu = sum.GetGPUVirtualAddress();
+            list.SetComputeRootUnorderedAccessView(0, sum_gpu);
+            binds.ours("awake count");
+            binds.raw(crate::hang::Tag::of("awake sum"), sum_gpu, 256);
             list.Dispatch(1, 1, 1);
             list.Close()?;
             lists.push(Some(list.cast::<ID3D12CommandList>()?));

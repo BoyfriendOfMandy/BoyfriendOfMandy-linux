@@ -592,7 +592,7 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead, list.binds());
     if recorded {
         list.indirect_readable(dst);
         #[cfg(feature = "diagnostics")]
@@ -605,7 +605,8 @@ fn clamp_into(
 /// indirect arguments after an earlier clamp into it), and leaves `dst` in
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
-/// layout or the addresses do not fit the clamp.
+/// layout or the addresses do not fit the clamp. Its pipeline and raw root
+/// views are noted in `binds` (the hang report, `crate::hang`).
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
@@ -616,6 +617,7 @@ fn record_clamp_as(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    binds: &crate::hang::Binds,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -711,6 +713,17 @@ fn record_clamp_as(
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
+            // What the shader reaches ([`SOURCE`]): the records from the
+            // arguments' offset, the count's word, as many records stored,
+            // and the budget's five words.
+            let span = u64::from(stride) * u64::from(records);
+            binds.ours("indirect clamp");
+            binds.raw(crate::hang::Tag::of("indirect clamp src args"), src_gpu, u64::from(args_offset) + span);
+            if has_count != 0 {
+                binds.raw(crate::hang::Tag::of("indirect clamp count"), count_gpu, u64::from(count_offset) + 4);
+            }
+            binds.raw(crate::hang::Tag::of("indirect clamp dst"), dst_gpu, span);
+            binds.raw(crate::hang::Tag::of("clamp budget"), budget, 20);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         match &narrow {
@@ -798,6 +811,23 @@ pub(crate) fn open_batch(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    // The hang report (`crate::hang`): what the pass reaches ([`batch::SOURCE`]):
+    // the sources (records at offsets its jobs name), the table, its place in
+    // the scratch buffer and the budget's five words.
+    #[cfg(feature = "diagnostics")]
+    if crate::hang::on() {
+        use crate::hang::Tag;
+        let binds = list.binds();
+        binds.ours(if wide { "wide batched clamp" } else { "batched clamp" });
+        for (i, &source) in sources.iter().enumerate() {
+            binds.raw(Tag::slot("batched clamp source", i as u32), source, 0);
+        }
+        binds.raw(Tag::of("batched clamp jobs"), jobs, if wide { batch::TABLE_WIDE } else { batch::TABLE });
+        // SAFETY: a live buffer.
+        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+        binds.raw(Tag::of("batched clamp dst"), dst_gpu, u64::from(base) + u64::from(batch::room(merge::wide())));
+        binds.raw(Tag::of("batched clamp budget"), budget, 20);
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     let table = unsafe { if wide { batch::Table::new_wide(at, base, ids) } else { batch::Table::new(at, base, ids) } };
@@ -2375,6 +2405,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             Some((&count_buf, COUNT_OFFSET_1 as u64)),
             (KIND_DISPATCH, STRIDE, MAX),
             false,
+            &crate::hang::Binds::default(),
         ));
         // SAFETY: open command list, valid worker PSO/root and buffers.
         unsafe {
@@ -2422,6 +2453,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             Some((&count_buf, COUNT_OFFSET_2 as u64)),
             (KIND_DISPATCH, STRIDE, MAX),
             false,
+            &crate::hang::Binds::default(),
         ));
         // SAFETY: open command list, valid worker PSO/root and buffers.
         unsafe {
@@ -2532,6 +2564,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 None,
                 (KIND_MESH, STRIDE, RECORDS),
                 ahead,
+                &crate::hang::Binds::default(),
             ));
             // SAFETY: an open list; the scratch buffer, which the clamp left
             // readable as arguments, is copied for the check.
@@ -2616,6 +2649,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             None,
             (KIND_INDEXED, STRIDE, RECORDS),
             false,
+            &crate::hang::Binds::default(),
         ));
 
         // SAFETY: open command list; copy clamped scratch buffer (left
@@ -2827,6 +2861,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             None,
             (KIND_DRAW, STRIDE, counts.len() as u32),
             false,
+            &crate::hang::Binds::default(),
         ));
         // SAFETY: an open list; the clamped records are copied for the check.
         unsafe {
@@ -3009,6 +3044,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 None,
                 (KIND_DISPATCH, STEP, groups.len() as u32),
                 true,
+                &crate::hang::Binds::default(),
             ));
             state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
             // SAFETY: an open list; the worker's root signature and
@@ -3487,7 +3523,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                             (&src, 12 * i as u64),
                             None,
                             (2, 12, 1),
-                            false
+                            false,
+                            &crate::hang::Binds::default(),
                         ));
                     }
                     // SAFETY: an open list; the record is readable as arguments.
@@ -3580,7 +3617,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false, &crate::hang::Binds::default()));
                     }
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
@@ -3968,6 +4005,7 @@ void main() {
                         None,
                         (*kind, stride, 1),
                         false,
+                        &crate::hang::Binds::default(),
                     ));
                 }
                 // SAFETY: an open list; the records are readable as arguments.
@@ -4245,7 +4283,7 @@ void main() {
                 let mut table = batch::Table::default();
                 for i in 0..EXECUTIONS {
                     if run == 0 {
-                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false, &crate::hang::Binds::default()));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
                         batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);

@@ -158,12 +158,15 @@ impl Book {
     }
 }
 
+/// A COM object of ours held as an object's private data: the object releases it as it is destroyed, and its last
+/// release calls `gone` with its id and the object's interface pointer ([`when_gone`]).
 #[repr(C)]
 struct Notice {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     id: u64,
     object: usize,
+    gone: fn(u64, usize),
 }
 
 struct Methods([*const (); 3]);
@@ -197,9 +200,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     unsafe {
         let left = (*this.cast::<Notice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            let gone = Box::from_raw(this.cast::<Notice>());
-            let now = crate::host::now_ms();
-            with(|b| b.remove(gone.id, gone.object, now));
+            let notice = Box::from_raw(this.cast::<Notice>());
+            (notice.gone)(notice.id, notice.object);
         }
         left
     }
@@ -208,16 +210,28 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// Has the book told when `object` goes.
 fn watch(object: &ID3D12Object, id: u64) {
     const KEY: GUID = GUID::from_u128(0x2c7d1a55_9e0b_46f2_8c11_5b8e70a4d913);
-    let raw = object.as_raw() as usize;
-    let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), id, object: raw }));
+    when_gone(object, &KEY, id, object.as_raw() as usize, |id, object| {
+        let now = crate::host::now_ms();
+        with(|b| b.remove(id, object, now));
+    });
+}
+
+/// Calls `gone(id, raw)` when `object` is destroyed: a notice held as its private data under `key` (one key per
+/// purpose; another notice under the same key replaces this one, which then calls `gone` at once). False if the object
+/// takes no private data: then `gone` is never called.
+pub(crate) fn when_gone(object: &ID3D12Object, key: &GUID, id: u64, raw: usize, gone: fn(u64, usize)) -> bool {
+    let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), id, object: raw, gone }));
     // SAFETY: a COM object of ours with one reference, which this drops; the
-    // object takes its own.
+    // object takes its own. Refused, the reference is let go without its
+    // release (which would call `gone`).
     unsafe {
         let notice = IUnknown::from_raw(notice.cast());
-        if object.SetPrivateDataInterface(&KEY, &notice).is_err() {
+        if object.SetPrivateDataInterface(key, &notice).is_err() {
             std::mem::forget(notice);
+            return false;
         }
     }
+    true
 }
 
 /// A view format for a typeless one (its first with a plain type).
