@@ -47,7 +47,7 @@ pub const LARP_PARTS: [&str; 6] = [
 ];
 
 /// The parts of the plan that are on or off (the larp ports, then the rest, by the plan's letters).
-pub const PARTS: [&str; 20] = [
+pub const PARTS: [&str; 21] = [
     "VICTORY_ROOT_SIZES",
     "VICTORY_FINALS",
     "VICTORY_BUFOBJ",
@@ -66,6 +66,9 @@ pub const PARTS: [&str; 20] = [
     "VICTORY_PERMANENT",
     "VICTORY_VIEW_TABLE",
     "VICTORY_LIST_CUTS",
+    // A released host heap's held resources behind the running submissions (after Session X4: lists in flight
+    // keep the heap, not what its slots view; `victory-gpu` `descriptor::host`).
+    "VICTORY_HEAP_RETIRE",
     // C. The line.
     "VICTORY_PLAN_SKIP",
     "VICTORY_RELAY_SHORT",
