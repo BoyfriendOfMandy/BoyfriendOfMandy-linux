@@ -1163,6 +1163,8 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
+    // The hang report, at once: the run may end before its watchdog sees a stall.
+    crate::hang::failed("the host device was found removed");
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
         return;
@@ -1364,6 +1366,8 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    // The hang report names the work on the card before the run ends (diagnostics builds).
+    crate::hang::failed(&text);
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {

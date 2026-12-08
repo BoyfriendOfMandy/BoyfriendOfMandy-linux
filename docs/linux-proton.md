@@ -426,9 +426,20 @@ Reading it, top to bottom:
 A view marked OUTSIDE in the oldest unfinished submission is the suspect. Its
 tag names the pass and the root parameter, its pipeline the shader, and its
 address is what the fault should name. "Taken from" names the buffer it pointed
-into and when that buffer went. If no view is outside, the fault is not a raw
-root view's: look at the title's descriptors instead (`VICTORY_SLOT_CHECK=1`,
-`VICTORY_ARCH_CHECK=1`).
+into and when that buffer went. A view inside a buffer made after its submission
+was sent is said as "NOT IN THE BUFFER IT WAS GIVEN": the address was taken
+again. Where a pass's extent is not known, only the view's first byte is
+looked at, so a view said to be inside may still reach past its buffer. If no
+view is outside, a raw root view is less likely the cause: look at the title's
+descriptors too (`VICTORY_SLOT_CHECK=1`, `VICTORY_ARCH_CHECK=1`).
+
+With the compute queue on (`VICTORY_ASYNC_QUEUE=on`), or a submission waiting
+for a copy queue, the oldest unfinished submission may be one that waits, not
+the one that faulted: read the next ones too.
+
+The report is also made at once when a call to the card fails or the device is
+found removed, since the run ends before a stall is seen. Its first line then
+says "a call to the card failed".
 
 With `VICTORY_ARCH_CHECK=1` each raw root view is also checked as it is bound.
 A view outside every live buffer is said once per tag and pipeline, at WARN,

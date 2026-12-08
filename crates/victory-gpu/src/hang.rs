@@ -407,20 +407,58 @@ fn watch() {
         let completed = host.completed_now();
         let sent = [LAST[0].load(Ordering::Acquire), LAST[1].load(Ordering::Acquire)];
         let now = crate::host::now_ms();
-        let Some(stuck) = watch.look(now, completed, sent) else {
+        let stuck = watch.look(now, completed, sent);
+        for (seen, value) in SEEN.iter().zip(watch.completed()) {
+            seen.store(value, Ordering::Release);
+        }
+        let Some(stuck) = stuck else {
             continue;
         };
-        let stall = books::Stall { now, stuck, completed: watch.completed(), sent, lost: completed.contains(&u64::MAX) };
-        let ring: Option<Vec<books::Sent>> = had(&RING, |r| r.sent().iter().cloned().collect());
-        if ring.is_none() {
-            tracing::error!("hang report (VICTORY_HANG_REPORT): the submissions kept could not be had (their lock stayed busy)");
+        tell(&books::Stall { failed: None, now, stuck, completed: watch.completed(), sent, lost: completed.contains(&u64::MAX) });
+    }
+}
+
+/// What each host queue's fence (direct, compute) had completed at the watchdog's last look, a lost device's left as
+/// they were before: for a report made at a failure ([`failed`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The report of `stall`, at ERROR. It takes the ring and the registry with `try_lock` only ([`had`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn tell(stall: &books::Stall) {
+    let ring: Option<Vec<books::Sent>> = had(&RING, |r| r.sent().iter().cloned().collect());
+    if ring.is_none() {
+        tracing::error!("hang report (VICTORY_HANG_REPORT): the submissions kept could not be had (their lock stayed busy)");
+    }
+    let ring = ring.unwrap_or_default();
+    let lines = had(&REGISTRY, |r| books::report(stall, &ring, r.as_ref())).unwrap_or_else(|| books::report(stall, &ring, None));
+    for line in lines {
+        tracing::error!("{line}");
+    }
+}
+
+/// A host GPU call failed, `what` (`crate::host::fail`, or the device found removed): the report is made at once, since
+/// the run ends before the watchdog would see a stall. Once in a process, and only once something was sent; nothing
+/// without the report. It waits for no lock (the failing thread may hold the submission lock).
+#[cfg_attr(not(all(windows, feature = "diagnostics")), allow(unused_variables))]
+#[inline]
+pub(crate) fn failed(what: &str) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        use std::sync::atomic::Ordering;
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let sent = [LAST[0].load(Ordering::Acquire), LAST[1].load(Ordering::Acquire)];
+        if !on() || sent == [0, 0] || TOLD.swap(true, Ordering::AcqRel) {
+            return;
         }
-        let ring = ring.unwrap_or_default();
-        let lines = had(&REGISTRY, |r| books::report(&stall, &ring, r.as_ref()))
-            .unwrap_or_else(|| books::report(&stall, &ring, None));
-        for line in lines {
-            tracing::error!("{line}");
-        }
+        let read = crate::host::host_made().map(|host| host.completed_now());
+        let lost = read.is_some_and(|c| c.contains(&u64::MAX));
+        // A fence that reads all ones (or one not read) has completed what the watchdog last saw.
+        let completed = [0usize, 1].map(|q| match read {
+            Some(c) if c[q] != u64::MAX => c[q],
+            _ => SEEN[q].load(Ordering::Acquire),
+        });
+        tell(&books::Stall { failed: Some(what.to_owned()), now: crate::host::now_ms(), stuck: 0, completed, sent, lost });
     }
 }
 

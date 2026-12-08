@@ -294,11 +294,38 @@ impl Registry {
     }
 }
 
+/// Where a view lies ([`placed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lies {
+    /// Inside a live buffer (made before its submission was sent, where that is known).
+    Inside,
+    /// Outside every live buffer.
+    Outside,
+    /// Inside a live buffer made after its submission was sent: the buffer it was given is gone, and its addresses
+    /// were taken again.
+    Reused,
+}
+
+impl Lies {
+    /// Whether the view points where its submission's buffer no longer is.
+    fn suspect(self) -> bool {
+        self != Lies::Inside
+    }
+}
+
 /// Where the range `[start, end)` lies: whether outside every live buffer, and in which live buffer, or else which
-/// buffer gone held it and where the live buffers are.
-fn placed(registry: &Registry, (start, end): (u64, u64)) -> (bool, String) {
+/// buffer gone held it and where the live buffers are. `sent_at`: when the view's submission was sent (milliseconds
+/// since the start), if it was: a live buffer made after it is not the one the view was given.
+fn placed(registry: &Registry, (start, end): (u64, u64), sent_at: Option<u64>) -> (Lies, String) {
     if let Some(b) = registry.holding(start, end) {
-        return (false, format!("inside {b} (alive)"));
+        if sent_at.is_none_or(|at| b.made <= at) {
+            return (Lies::Inside, format!("inside {b} (alive)"));
+        }
+        let mut text = format!("inside {b}, which was made after the submission was sent: the buffer the view was given is gone");
+        if let Some((g, gone)) = registry.gone_at(start) {
+            text.push_str(&format!("; it was taken from {g}, gone at {:.1} s", *gone as f64 / 1e3));
+        }
+        return (Lies::Reused, text);
     }
     let mut text = match registry.gone_at(start) {
         Some((b, gone)) => format!("it was taken from {b}, gone at {:.1} s", *gone as f64 / 1e3),
@@ -310,7 +337,16 @@ fn placed(registry: &Registry, (start, end): (u64, u64)) -> (bool, String) {
         Some((b, Side::Above(n))) => text.push_str(&format!("; the nearest live buffer is {b}, {n:#x} bytes above")),
         None => text.push_str("; no buffer is alive"),
     }
-    (true, text)
+    (Lies::Outside, text)
+}
+
+/// A view's place as the report says it ([`placed`]).
+fn place_text(lies: Lies, place: &str) -> String {
+    match lies {
+        Lies::Inside => place.to_owned(),
+        Lies::Outside => format!("OUTSIDE every live buffer; {place}"),
+        Lies::Reused => format!("NOT IN THE BUFFER IT WAS GIVEN; {place}"),
+    }
 }
 
 /// A view's extent as the logs say it.
@@ -339,7 +375,7 @@ impl Checker {
         if registry.holding(range.0, range.1).is_some() || !self.said.insert((tag, pipe.cloned())) {
             return None;
         }
-        let (_, place) = placed(registry, range);
+        let (_, place) = placed(registry, range, None);
         Some(format!(
             "check (VICTORY_ARCH_CHECK): raw root view outside every live buffer: {tag}, pipeline {}, at {address:#x}, {}; {place}",
             pipe_text(pipe),
@@ -465,6 +501,9 @@ impl Watch {
 /// A stall as the report tells it: when, for how long nothing completed, what each queue completed and was sent, and
 /// whether a fence read all ones (the device is lost).
 pub(crate) struct Stall {
+    /// A host GPU call that failed (`crate::host::fail`, or the device found removed), told at once: then `stuck` is
+    /// not known.
+    pub(crate) failed: Option<String>,
     pub(crate) now: u64,
     pub(crate) stuck: u64,
     pub(crate) completed: [u64; 2],
@@ -486,9 +525,11 @@ const NEXT: usize = 2;
 pub(crate) fn report(stall: &Stall, ring: &[Sent], registry: Option<&Registry>) -> Vec<String> {
     const P: &str = "hang report (VICTORY_HANG_REPORT):";
     let mut lines = vec![format!(
-        "{P} the card has completed nothing for {:.1} s with work outstanding: the direct queue completed {} of {} sent, \
-         the compute queue {} of {}{}",
-        stall.stuck as f64 / 1e3,
+        "{P} {}: the direct queue completed {} of {} sent, the compute queue {} of {}{}",
+        match &stall.failed {
+            Some(what) => format!("a call to the card failed ({what})"),
+            None => format!("the card has completed nothing for {:.1} s with work outstanding", stall.stuck as f64 / 1e3),
+        },
         stall.completed[0],
         stall.sent[0],
         stall.completed[1],
@@ -518,15 +559,15 @@ pub(crate) fn report(stall: &Stall, ring: &[Sent], registry: Option<&Registry>) 
     for (i, listed) in oldest.lists.iter().enumerate() {
         let record = &*listed.record;
         let views = distinct(record);
-        let looked: Vec<(bool, String)> = views
+        let looked: Vec<(Lies, String)> = views
             .iter()
-            .map(|(bind, _)| match registry.map(|r| placed(r, bind.range())) {
-                Some((true, place)) => (true, format!("OUTSIDE every live buffer; {place}")),
-                Some(inside) => inside,
-                None => (false, "where it lies is not told".to_owned()),
+            .map(|(bind, _)| match registry.map(|r| placed(r, bind.range(), Some(oldest.at))) {
+                Some((lies, place)) => (lies, place_text(lies, &place)),
+                None => (Lies::Inside, "where it lies is not told".to_owned()),
             })
             .collect();
-        let outside = looked.iter().filter(|l| l.0).count();
+        let outside = looked.iter().filter(|l| l.0 == Lies::Outside).count();
+        let reused = looked.iter().filter(|l| l.0 == Lies::Reused).count();
         let pipelines = record.distinct_pipelines();
         let mut names: Vec<String> = pipelines.iter().take(SAID_PIPELINES).map(|p| p.to_string()).collect();
         if pipelines.len() > SAID_PIPELINES {
@@ -534,7 +575,7 @@ pub(crate) fn report(stall: &Stall, ring: &[Sent], registry: Option<&Registry>) 
         }
         lines.push(format!(
             "{P} submission {}, list {} of {}: {}; pipelines [{}]; {} raw root views ({} distinct), {outside} outside every \
-             live buffer{}",
+             live buffer{}{}",
             oldest.number,
             i + 1,
             oldest.lists.len(),
@@ -542,13 +583,15 @@ pub(crate) fn report(stall: &Stall, ring: &[Sent], registry: Option<&Registry>) 
             names.join(", "),
             record.binds().len(),
             views.len(),
+            if reused > 0 { format!(", {reused} in a buffer made after it was sent") } else { String::new() },
             if record.dropped > 0 { format!("; {} more views and pipelines not kept", record.dropped) } else { String::new() },
         ));
         let mut said = [0usize; 2];
         let mut left = [0usize; 2];
         for want_outside in [true, false] {
-            for ((bind, count), (out, place)) in views.iter().zip(&looked) {
-                if *out != want_outside {
+            for ((bind, count), (lies, place)) in views.iter().zip(&looked) {
+                let out = lies.suspect();
+                if out != want_outside {
                     continue;
                 }
                 let k = usize::from(!out);
@@ -574,14 +617,16 @@ pub(crate) fn report(stall: &Stall, ring: &[Sent], registry: Option<&Registry>) 
             pipelines.extend(listed.record.distinct_pipelines().into_iter().cloned());
             for (bind, count) in distinct(&listed.record) {
                 if let Some(r) = registry
-                    && let (true, place) = placed(r, bind.range())
+                    && let (lies, place) = placed(r, bind.range(), Some(next.at))
+                    && lies.suspect()
                 {
-                    outside.push(format!("{}: OUTSIDE every live buffer; {place}", bind_text(&listed.record, &bind, count)));
+                    outside.push(format!("{}: {}", bind_text(&listed.record, &bind, count), place_text(lies, &place)));
                 }
             }
         }
         lines.push(format!(
-            "{P} next, submission {} ({}{}): lists [{}]; {} pipelines; {binds} raw root views, {} outside every live buffer",
+            "{P} next, submission {} ({}{}): lists [{}]; {} pipelines; {binds} raw root views, {} outside every live buffer \
+             or in one made after it was sent",
             next.number,
             next.done_text(),
             if next.unfinished(stall.completed) { ", unfinished" } else { ", finished" },
@@ -829,7 +874,7 @@ mod tests {
             Listed { kind: Kind::Title, label: "", record: Arc::new(title) },
         ];
         let ring = vec![sent(6, [6, 0], Vec::new()), sent(7, [7, 0], lists), sent(8, [8, 0], vec![Listed::plain(Kind::Present, "")]), sent(9, [9, 0], Vec::new()), sent(10, [10, 0], Vec::new())];
-        let stall = Stall { now: 9_000, stuck: 2_300, completed: [6, 0], sent: [10, 0], lost: false };
+        let stall = Stall { failed: None, now: 9_000, stuck: 2_300, completed: [6, 0], sent: [10, 0], lost: false };
         let lines = report(&stall, &ring, Some(&r));
         let expected = [
             "hang report (VICTORY_HANG_REPORT): the card has completed nothing for 2.3 s with work outstanding: the \
@@ -849,20 +894,48 @@ mod tests {
             "hang report (VICTORY_HANG_REPORT):   clamp budget, pipeline ours: indirect clamp, at 0x800000, 0x14 bytes: \
              inside indirect budgets 0x800000..0x800100, made at 1.0 s (alive)",
             "hang report (VICTORY_HANG_REPORT): next, submission 8 (done at direct 8, unfinished): lists [present]; 0 \
-             pipelines; 0 raw root views, 0 outside every live buffer",
+             pipelines; 0 raw root views, 0 outside every live buffer or in one made after it was sent",
             "hang report (VICTORY_HANG_REPORT): next, submission 9 (done at direct 9, unfinished): lists []; 0 \
-             pipelines; 0 raw root views, 0 outside every live buffer",
+             pipelines; 0 raw root views, 0 outside every live buffer or in one made after it was sent",
         ];
         assert_eq!(lines, expected);
         // Negative control: everything kept has run.
-        let stall = Stall { completed: [10, 0], ..stall };
+        let stall = Stall { failed: None, completed: [10, 0], ..stall };
         let lines = report(&stall, &ring, Some(&r));
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("none of the 5 submissions kept, numbers 6..10, is unfinished"), "{}", lines[1]);
         // Without the registry: the work is still named.
-        let stall = Stall { completed: [6, 0], ..stall };
+        let stall = Stall { failed: None, completed: [6, 0], ..stall };
         let lines = report(&stall, &ring, None);
         assert!(lines[1].contains("busy"));
         assert!(lines.iter().any(|l| l.contains("indirect clamp dst, pipeline ours: indirect clamp, at 0x100040")));
+        // A buffer made after the submission was sent, over the addresses of the one its view was given: the view is
+        // not cleared by it.
+        r.made(0xb0, (0x10_0000, 0x20_0000), "staging", 8_500);
+        let lines = report(&stall, &ring, Some(&r));
+        let clamp = lines.iter().find(|l| l.contains("indirect clamp dst")).expect("the view is said");
+        assert!(
+            clamp.ends_with(
+                "NOT IN THE BUFFER IT WAS GIVEN; inside staging 0x100000..0x200000, made at 8.5 s, which was made after \
+                 the submission was sent: the buffer the view was given is gone; it was taken from list scratch \
+                 0x100000..0x500000, made at 1.0 s, gone at 8.0 s"
+            ),
+            "{clamp}"
+        );
+        assert!(lines[4].ends_with("0 outside every live buffer, 1 in a buffer made after it was sent"), "{}", lines[4]);
+        // Negative control: the budget, made before the submission was sent, still clears its view.
+        assert!(lines.iter().any(|l| l.ends_with("inside indirect budgets 0x800000..0x800100, made at 1.0 s (alive)")));
+        // Checked as it is bound (no send time), the new buffer holds it: no finding.
+        let mut checker = Checker::default();
+        assert_eq!(checker.bound(&r, Tag::of("indirect clamp dst"), None, 0x10_0040, 0x100), None);
+        // A failed call is told as such, with the same work.
+        let failed = Stall { failed: Some("a signal after a submission; device removed".into()), ..stall };
+        let lines = report(&failed, &ring, Some(&r));
+        assert_eq!(
+            lines[0],
+            "hang report (VICTORY_HANG_REPORT): a call to the card failed (a signal after a submission; device removed): \
+             the direct queue completed 6 of 10 sent, the compute queue 0 of 0"
+        );
+        assert!(lines[1].contains("the oldest unfinished is submission 7"), "{}", lines[1]);
     }
 }
