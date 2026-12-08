@@ -89,7 +89,8 @@
 //! reads and writes what it was given. The copies made of the buffers placed
 //! in a region (title buffers' and windows', in `crate::shadow`'s tables) hold
 //! those buffers: when the title maps other pages, the caller lets go of the
-//! copies over them at once; when the section goes or the array is demoted,
+//! copies over them at once, and of those over the rest of a page array's
+//! region at the next sweep; when the section goes or the array is demoted,
 //! every copy over the region is let go at the next sweep, before our views
 //! are looked at ([`Regions::let_go`]). Memory that a class on tier 1 holds
 //! (buffer objects, taken buffers) stays that class's ([`claimed`]).
@@ -235,10 +236,14 @@ impl<H, B> Regions<H, B> {
 
     /// The title maps other pages at `[at, end)`: the regions over it are
     /// taken out of use ([`Regions::take_out`]). How many, and what of the
-    /// page arrays'.
+    /// page arrays'. The caller lets go at once of the copies over `[at, end)`;
+    /// what was placed in the rest of a page array's region is let go at the
+    /// next sweep ([`Regions::let_go`]), as on a demotion, so that no copy reads
+    /// through a region that is retired.
     fn forget(&mut self, at: u64, end: u64) -> (usize, Taken) {
         let before = self.open.len();
         let taken = self.take_out(|r| r.end > at && r.start < end);
+        self.let_go.extend(taken.ranges.iter().copied());
         (before - self.open.len(), taken)
     }
 
@@ -1313,9 +1318,10 @@ mod tests {
     /// buffer placed in the region and its heap (as `crate::shadow`'s copies
     /// in place do). When the region's section goes, every copy over it is let
     /// go at the next sweep, as on a demotion, and only then are the views
-    /// unmapped; a region of another section, and one forgotten because the
-    /// title mapped other pages (whose caller lets go of the copies over those
-    /// at once), leave nothing to let go. Left in the tables, the copies would
+    /// unmapped. A region forgotten because the title mapped other pages over
+    /// part of it lets go of the copies over the rest of it the same way (its
+    /// caller lets go of those over the pages mapped at once); a region of
+    /// another section leaves nothing to let go. Left in the tables, the copies would
     /// show the gone section's pages through our view for good, and the view
     /// would never be unmapped.
     #[test]
@@ -1325,17 +1331,19 @@ mod tests {
         let (gone, heap, buffer) = region(&log, "heap", 0x10_0000_0000, 0xa000_0000, 7, 1);
         let (demoted, demoted_heap, demoted_buffer) = region(&log, "demoted heap", 0x10_1000_0000, 0xb000_0000, 8, 2);
         let (stays, stays_heap, stays_buffer) = region(&log, "other heap", 0x10_2000_0000, 0xc000_0000, 9, 3);
-        let (forgotten, ..) = region(&log, "forgotten heap", 0x10_3000_0000, 0xd000_0000, 10, 4);
+        let (forgotten, forgotten_heap, forgotten_buffer) = region(&log, "forgotten heap", 0x10_3000_0000, 0xd000_0000, 10, 4);
         regions.open.extend([gone, demoted, stays, forgotten]);
         // The tables: copies in place of a title buffer and of a window in the
-        // region whose section goes, and of a title buffer in the demoted
-        // array's region and in the region that stays. (The forgotten
-        // region's caller let go of the copies over what the title mapped.)
+        // region whose section goes, of a title buffer in the demoted array's
+        // region and in the region that stays, and of one in the forgotten
+        // region past the pages the title mapped over it (its caller let go of
+        // the copies over those).
         let mut tables = vec![
             (0x10_0000_0000 + 0x80, (heap.clone(), buffer.clone())),
             (0x10_0000_0000 + 2 * K64, (heap, buffer)),
             (0x10_1000_0000 + K64, (demoted_heap, demoted_buffer)),
             (0x10_2000_0000, (stays_heap, stays_buffer)),
+            (0x10_3000_0000 + 2 * K64, (forgotten_heap, forgotten_buffer)),
         ];
         assert_eq!(regions.section_gone(7).ranges, [(0x10_0000_0000, 0x10_0000_0000 + 4 * K64)]);
         assert_eq!(regions.demoted(2).ranges.len(), 1);
@@ -1347,7 +1355,7 @@ mod tests {
         assert_eq!(
             tables.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
             [0x10_2000_0000],
-            "every copy over the regions of the gone section and of the demoted array is let go: {let_go:x?}"
+            "every copy over the regions of the gone section, of the demoted array and of the forgotten region is let go: {let_go:x?}"
         );
         let mut views = Vec::new();
         assert_eq!(regions.sweep(held, held, |view| {
