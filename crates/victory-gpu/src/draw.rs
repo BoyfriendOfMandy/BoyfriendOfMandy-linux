@@ -8548,15 +8548,33 @@ fn describe(view: Option<&View>) -> String {
             u64::from(d[10]) | u64::from(d[11]) << 32
         ),
         // The first four values, as a colour rectangle's constants are.
-        Some(View::Constant(address, size))
-            if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
-        {
-            // SAFETY: 16 committed bytes of title memory.
-            let v = unsafe { (*address as *const [f32; 4]).read_unaligned() };
-            format!("Constant({address:#x}, {size}) {v:?}")
+        Some(v @ View::Constant(address, size)) if *size >= 16 => {
+            constant_text(*address, *size, crate::host::read_into).unwrap_or_else(|| plain(v))
         }
-        Some(v) => format!("{v:?}").chars().take(60).collect(),
+        Some(v) => plain(v),
     }
+}
+
+/// A view as its fields alone (diagnostics builds): [`describe`]'s words for a view it says nothing more of.
+#[cfg(feature = "diagnostics")]
+fn plain(view: &View) -> String {
+    format!("{view:?}").chars().take(60).collect()
+}
+
+/// A constant view's text with its first four values (diagnostics builds), read by `read`
+/// (`crate::host::read_into`: through the kernel, or a copy that takes the fault, so a page that is not there fails
+/// the read); `None` if they could not be read. Never a plain load: the text is made on a list thread, which may run
+/// after the title unmapped the view. A check that the memory was there followed by a load crashed Session X4's run
+/// with device-removed data on (`victory.exe+0x692707`: a read of memory reserved and not committed, on two list
+/// threads at once).
+#[cfg(feature = "diagnostics")]
+fn constant_text(address: u64, size: u32, read: impl Fn(*const u8, &mut [u8]) -> bool) -> Option<String> {
+    let mut bytes = [0u8; 16];
+    if !read(address as *const u8, &mut bytes) {
+        return None;
+    }
+    let v: Vec<f32> = bytes.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    Some(format!("Constant({address:#x}, {size}) {v:?}"))
 }
 
 /// The console's own primitive topologies.
@@ -8687,6 +8705,52 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// A constant view's text takes its values from the reader it is given, and only from it: what the reader cannot
+    /// read gives no text of values, and the caller's plain words stand (Session X4's crash: a load after a check).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_constant_views_values_come_through_the_reader_alone() {
+        let unreadable = super::constant_text(0x18_09c8_7000, 64, |_, _| false);
+        assert_eq!(unreadable, None, "a read that fails gives no values");
+        let values = [1.0f32, -2.5, 0.25, 8.0];
+        let text = super::constant_text(0x1000, 64, |at, to| {
+            assert_eq!(at as usize, 0x1000, "the view's own address is read");
+            assert_eq!(to.len(), 16, "its first four values");
+            for (i, v) in values.iter().enumerate() {
+                to[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            true
+        });
+        assert_eq!(text.as_deref(), Some("Constant(0x1000, 64) [1.0, -2.5, 0.25, 8.0]"));
+    }
+
+    /// A constant view of memory reserved and never committed (where Session X4's two list threads faulted) is
+    /// described without a fault, in its plain words; and one of memory that is there with its values.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_constant_view_of_memory_that_is_not_there_is_described_without_a_fault() {
+        use crate::descriptor::View;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 64 << 10;
+        // SAFETY: a fresh reservation of our own, released below.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(reserved, 0);
+        let view = View::Constant(reserved as u64, 64);
+        assert_eq!(super::describe(Some(&view)), format!("{view:?}").chars().take(60).collect::<String>());
+        // SAFETY: a fresh allocation of our own, released below.
+        let there = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(there, 0);
+        // SAFETY: 16 bytes of the committed allocation.
+        unsafe { (there as *mut [f32; 4]).write_unaligned([0.5, 1.0, 2.0, 4.0]) };
+        let text = super::describe(Some(&View::Constant(there as u64, 64)));
+        assert_eq!(text, format!("Constant({there:#x}, 64) [0.5, 1.0, 2.0, 4.0]"));
+        // SAFETY: our own two reservations.
+        unsafe {
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
+            VirtualFree(there as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     /// A list's Reset leaves no sample mask behind: a mask that leaves pixels
     /// out, set in one recording, does not reach the next recording's draws.
