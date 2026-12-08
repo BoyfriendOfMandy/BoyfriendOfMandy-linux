@@ -191,7 +191,19 @@ pub(super) unsafe fn send(
             }
             slot.list.Close()?;
             let list = slot.list.cast()?;
-            q.queue.ExecuteCommandLists(&[Some(list)]);
+            // With `VICTORY_CARD_SPANS=lists`, between stamps read by the copy
+            // queue's fence, and what the send moves counted.
+            #[cfg(feature = "diagnostics")]
+            let lists = {
+                if super::spans::lists() {
+                    let bytes = straight.iter().map(|s| s.len).sum::<u64>() + total;
+                    super::spans::moved(super::spans::Line::Uploads, straight.len() as u64 + u64::from(total > 0), bytes);
+                }
+                host.spanned(super::spans::Line::Uploads, &q.queue, &q.fence, q.sent + 1, list)
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let lists = [Some(list)];
+            q.queue.ExecuteCommandLists(&lists);
             q.sent += 1;
             // After Execute, failure must never return a live slot to the pool.
             if let Err(e) = q.queue.Signal(&q.fence, q.sent) {

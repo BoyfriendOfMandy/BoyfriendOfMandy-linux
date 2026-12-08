@@ -73,6 +73,51 @@ class Lanes(unittest.TestCase):
         self.assertEqual(by[("gpu", "our preludes")], [2.0, "M"])
         self.assertIn(("the card's compute queue", 1.6), result["walls"])
 
+    def test_the_lists_and_the_copy_queues_are_card_lanes(self):
+        """With VICTORY_CARD_SPANS=lists: the card's time by the kind of list and between lists is a lane, each
+        copy queue a lane and a wall of its own, and what was sent is said; without the lines there are none of
+        them (negative control)."""
+        with tempfile.TemporaryDirectory() as d:
+            log = write_run(d)
+            plain = lanes.lanes(log)
+            with open(log, "a") as f:
+                f.write("2026-12-08T10:00:02Z  INFO victory_gpu::host::spans: the card's own stamps by list per frame: "
+                        "title 22.10 ms, preludes 1.20 ms, sends 3.00 ms, compares 0.40 ms, own steps 0.20 ms, relay "
+                        "fetches 0.00 ms, present 0.30 ms, waits for the copy queue 6.50 ms, other 0.10 ms (lists read "
+                        "per frame: title 120.0, preludes 100.0, sends 40.0, compares 2.0, own steps 9.0, relay "
+                        "fetches 0.0, present 1.0, waits for the copy queue 38.0, other 1.0; "
+                        "VICTORY_CARD_SPANS=lists)\n")
+                f.write("2026-12-08T10:00:02Z  INFO victory_gpu::host::spans: the card's own stamps between lists per "
+                        "frame: 9.40 ms between the lists of one call in 230.0 gaps, 4.25 ms between the calls of a "
+                        "submission in 21.0 gaps; sent 273.0 lists in 102.0 ExecuteCommandLists calls and 40.0 "
+                        "submissions; 0.0 pairs unwritten (VICTORY_CARD_SPANS=lists)\n")
+                for name, working in (("uploads", "12.00"), ("uploads", "14.50"), ("copy-backs", "0.30")):
+                    f.write(f"2026-12-08T10:00:03Z  INFO victory_gpu::host::spans: the card's own stamps on the copy "
+                            f"queue of {name} per frame: 38.0 submissions, working inside their brackets {working} "
+                            "ms, between brackets 30.00 ms (idle, or another queue's turn), the longest 2.00 ms, 0.0 "
+                            "samples skipped, 0.0 pairs unwritten, 3900.0 copies, 24.10 MB (VICTORY_CARD_SPANS=lists)\n")
+            result = lanes.lanes(log)
+            out = lanes.text(result)
+        for lane in ("gpu-lists", "gpu-copy"):
+            self.assertFalse([s for s in plain["steps"] if s[0] == lane], lane)
+        self.assertIsNone(plain["sent"])
+        by = {(s[0], s[1]): s[2] for s in result["steps"]}
+        self.assertEqual(by[("gpu-lists", "title")], [22.1, "M"])
+        self.assertEqual(by[("gpu-lists", "waits for the copy queue")], [6.5, "M"])
+        self.assertEqual(by[("gpu-lists", "own steps")], [0.2, "M"])
+        self.assertEqual(by[("gpu-lists", "between the lists of a call")], [9.4, "M"])
+        self.assertEqual(by[("gpu-lists", "between the calls")], [4.25, "M"])
+        # Each copy queue by its last line.
+        self.assertEqual(by[("gpu-copy", "uploads: working")], [14.5, "M"])
+        self.assertEqual(by[("gpu-copy", "uploads: between submissions")], [30.0, "M"])
+        self.assertEqual(by[("gpu-copy", "copy-backs: working")], [0.3, "M"])
+        self.assertIn(("the card's copy queue of uploads", 14.5), result["walls"])
+        self.assertEqual(result["sent"], {"lists": 273.0, "calls": 102.0, "submissions": 40.0})
+        self.assertIn("sent to the direct queue per frame: 273.0 lists in 102.0 ExecuteCommandLists calls and 40.0 "
+                      "submissions", out)
+        # The direct queue's lane is as before.
+        self.assertEqual(by[("gpu", "working")], [24.2, "M"])
+
     def test_a_run_gives_every_lane_and_the_wall(self):
         with tempfile.TemporaryDirectory() as d:
             result = lanes.lanes(write_run(d))
