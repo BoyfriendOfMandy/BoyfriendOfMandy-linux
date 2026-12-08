@@ -263,6 +263,9 @@ switches on as it finds them.
   - the line: `VICTORY_PLAN_SKIP`, `VICTORY_RELAY_SHORT`,
     `VICTORY_CHUNKED_SEND`;
   - the card: `VICTORY_BARRIER_ELIDE`.
+- `new` leaves `VICTORY_IN_PLACE_PAGES` off: it is on only when set to `1`
+  (row `archinplace`). After Session X4 every run in which the card faulted
+  had demoted a page array first.
 - Parts with a level take their own value first, then their value under
   `new`:
 
@@ -270,9 +273,12 @@ switches on as it finds them.
   |---|---|
   | `VICTORY_INDIRECT_MERGE` | `2` |
   | `VICTORY_CLAMP_ONCE` | `2` |
-  | `VICTORY_PAIRED_FOR` | `all` |
-  | `VICTORY_ASYNC_QUEUE` | `on` |
+  | `VICTORY_PAIRED_FOR` | the two programs `play.sh` names (`all` is row `archpairedall`) |
   | `VICTORY_THIN_THREADS` | `16` |
+
+  `VICTORY_ASYNC_QUEUE` is unset under `new` since Session X4 (row
+  `archasync` sets `on`): its queue did 1.0 ms of the card's work a frame
+  against waits between the queues on nearly every submission.
 
   A level not built yet is read as the one below it, and the log says so once.
 - The card's parts:

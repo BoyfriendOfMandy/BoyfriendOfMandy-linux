@@ -229,10 +229,11 @@ mod tests {
         assert_eq!(clamp(Some("1"), Arch::Old), (1, false), "level 1, as before");
         assert_eq!(clamp(None, Arch::New), (2, false), "2 under new, now built");
         assert_eq!(clamp(Some("0"), Arch::New), (0, false));
-        // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on`, under new, is the compute queue, build plan D5:
-        // `crate::host::two_queues::mode_from`).
+        // `VICTORY_ASYNC_QUEUE` (`plan` plans; `on` is the compute queue, build plan D5:
+        // `crate::host::two_queues::mode_from`). Left out of `new` after Session X4: unset there too, on by its row.
         assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::Old), None);
-        assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::New).as_deref(), Some("on"));
+        assert_eq!(level("VICTORY_ASYNC_QUEUE", None, Arch::New), None);
+        assert_eq!(level("VICTORY_ASYNC_QUEUE", Some("on"), Arch::New).as_deref(), Some("on"));
         assert_eq!(level("VICTORY_ASYNC_QUEUE", Some("plan"), Arch::New).as_deref(), Some("plan"));
         // `VICTORY_RELAY` (not one the plan sets: unset under new too).
         assert_eq!(level("VICTORY_RELAY", None, Arch::New), None);

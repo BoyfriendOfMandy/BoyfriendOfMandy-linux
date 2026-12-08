@@ -835,8 +835,12 @@ mod tests {
         for junk in ["0", "", "yes", "2", "off"] {
             assert_eq!(mode_from(Some(junk)), Mode::Off, "{junk:?}");
         }
-        // Under `VICTORY_ARCH=new` the value is `on` (`crate::switch`'s test): the queue.
+        // Under `VICTORY_ARCH=new` the value is unset since Session X4 (`crate::switch`'s test): off, as under old;
+        // its own row names it.
         let level = victory_core::arch::level_from(None, victory_core::arch::Arch::New, "VICTORY_ASYNC_QUEUE");
+        assert_eq!(mode_from(level.as_deref()), Mode::Off);
+        let on = Some(std::ffi::OsStr::new("on"));
+        let level = victory_core::arch::level_from(on, victory_core::arch::Arch::New, "VICTORY_ASYNC_QUEUE");
         assert_eq!(mode_from(level.as_deref()), Mode::Queue);
         let level = victory_core::arch::level_from(None, victory_core::arch::Arch::Old, "VICTORY_ASYNC_QUEUE");
         assert_eq!(mode_from(level.as_deref()), Mode::Off);

@@ -82,7 +82,10 @@
 //! on the title's thread. It leaves a note on a ring of its thread's own,
 //! and a drain does the copies: ahead of each submission, on a worker of
 //! ours in between, and before the card's own ranges change ([`notes`]).
-//! A full ring copies in place, as before. Read once, as the feed is.
+//! A full ring copies in place, as before. Read once, as the feed is. A
+//! drain ahead of a submission that finds no note waiting still waits for a
+//! drain in progress (the worker's, which took the notes and may still be
+//! copying them), so that the submission carries what that drain copies.
 //!
 //! **What lists touch** (part A2, `VICTORY_COPY_SEND`, `crate::host`'s
 //! `upq`): what each list reads or writes of the fed copy, by 64 KiB block
@@ -427,7 +430,11 @@ const DRAINS: usize = REFUSED_RANGES + 16;
 const DRAINED: usize = DRAINS + DRAIN_KINDS;
 const DRAIN_COPIES: usize = DRAINED + 1;
 const DRAIN_NS: usize = DRAINED + 2;
-const COUNT: usize = DRAINED + 3;
+/// Submissions whose drain found the feed's lock held and waited for it,
+/// most often for the worker's drain in progress, which had taken the notes
+/// and was still copying them (`card::drain_into`).
+const DRAIN_WAITED: usize = DRAINED + 3;
+const COUNT: usize = DRAINED + 4;
 
 /// Where a drain of the notes ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,7 +490,7 @@ fn line(c: &[u64; COUNT], frames: f64, state: &str) -> String {
          ranges ({:.3} MB); before the copy was made {:.2} ({:.3} MB); shader writes left on the card {:.1} ({:.1} \
          MB); refreshes that copied nothing {:.0}; asks across the heap's edge {:.2}; table constants bound in the card \
          buffer {:.0}, filled from title memory {:.0}, of the card's own ranges filled {:.2}; the feed's lock held \
-         {:.0} us; flips {:.2}",
+         {:.0} us; flips {:.2}; submissions whose drain waited for the feed's lock {:.2}",
         n(ranges),
         mb(bytes),
         n(stated),
@@ -502,6 +509,7 @@ fn line(c: &[u64; COUNT], frames: f64, state: &str) -> String {
         n(c[OWN_FILLED]),
         c[HELD_NS] as f64 / 1e3 / f,
         n(c[FLIPS]),
+        n(c[DRAIN_WAITED]),
     )
 }
 
@@ -847,21 +855,62 @@ mod card {
 
     /// The notes of every thread copied into the fed copy (`at`: where the
     /// drain runs; counted), under the feed's lock. Nothing without the
-    /// switch, or with no note waiting.
+    /// switch. With no note waiting, nothing but the wait for a drain in
+    /// progress that a drain ahead of a submission or for the check makes
+    /// ([`drain_into`]).
     pub(crate) fn drain(at: Drained) {
         if notes_on() {
             drain_into(&NOTES, &FEED, &FILL, at);
         }
     }
 
+    /// Whether a drain at `at` that finds no note waiting still waits for a
+    /// drain in progress: one ahead of a submission, or for the check, whose
+    /// caller reads what the drains copied as soon as it returns. The
+    /// worker's drains, and those before the card's own ranges change, keep
+    /// their way.
+    fn waits_out(at: Drained) -> bool {
+        matches!(at, Drained::Submission | Drained::Check)
+    }
+
+    /// The lock of `feed`, and whether it was held by another when asked for
+    /// (and so waited for).
+    fn lock_feed(feed: &Mutex<Feed>) -> (std::sync::MutexGuard<'_, Feed>, bool) {
+        match feed.try_lock() {
+            Ok(held) => (held, false),
+            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+            Err(std::sync::TryLockError::WouldBlock) => (feed.lock().unwrap_or_else(|e| e.into_inner()), true),
+        }
+    }
+
     /// [`drain`] of `notes` into `feed`, whose first fill's number `fill`
     /// holds (read under the feed's lock, which the fill holds).
+    ///
+    /// A drain ahead of a submission or for the check that finds no note
+    /// waiting still takes the feed's lock once before it returns
+    /// ([`waits_out`]). Another drain (the worker's, most often) may have
+    /// taken the notes already and still be copying them under that lock;
+    /// what the caller takes next (`crate::shadow::card_dirty` in
+    /// `crate::host` `card_before`, or the check's model) must hold those
+    /// copies, or the card reads the old bytes for this submission and the
+    /// new ones a submission late. This adds no order of locks: it is the
+    /// lock these drains take when notes wait, here taken alone and let go.
+    /// A submission's drain that finds it held is counted.
     pub(super) fn drain_into(notes: &notes::Notes, feed: &Mutex<Feed>, fill: &AtomicU64, at: Drained) {
-        if !notes.waiting() {
+        let waiting = notes.waiting();
+        if !waiting && !waits_out(at) {
             return;
         }
         let began = std::time::Instant::now();
-        let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut feed, waited) = lock_feed(feed);
+        if waited && at == Drained::Submission {
+            COUNTS.add(DRAIN_WAITED, 1);
+        }
+        if !waiting {
+            // (The drain in progress, if any, is done: what it copied is
+            // marked for the card.)
+            return;
+        }
         let mut taken = Vec::new();
         notes.take(&mut taken);
         if taken.is_empty() {
@@ -902,8 +951,9 @@ mod card {
     }
 
     /// Ahead of a submission (`crate::host` `card_before`): every note so
-    /// far drained, so that what the submission's lists read of the fed
-    /// buffer goes up with it. Nothing without the switch.
+    /// far drained, a drain in progress waited for, so that what the
+    /// submission's lists read of the fed buffer goes up with it. Nothing
+    /// without the switch.
     pub(crate) fn drain_before_submission() {
         let draining = std::time::Instant::now();
         let _span = crate::timeline::span("fed heap: notes drained ahead of a submission (A1)");
@@ -1519,6 +1569,7 @@ mod tests {
         c[REFUSED_RANGES] = 3;
         c[IN_PLACE] = 3000;
         c[FLIPS] = 300;
+        c[DRAIN_WAITED] = 6;
         let text = line(&c, 300.0, "fed: 0x34e10000+0xae00000 in the card's memory");
         assert!(text.contains("fed: 0x34e10000"), "{text}");
         assert!(text.contains("3.0 ranges fed, 1.10 MB"), "{text}");
@@ -1527,6 +1578,7 @@ mod tests {
         assert!(text.contains("refused in the card's own memory 0.01 ranges"), "{text}");
         assert!(text.contains("bound in the card buffer 10"), "{text}");
         assert!(text.contains("flips 1.00"), "{text}");
+        assert!(text.ends_with("; flips 1.00; submissions whose drain waited for the feed's lock 0.02"), "{text}");
         assert!(line(&[0; COUNT], 0.0, "x").contains("0.0 ranges fed"));
     }
 
@@ -1849,6 +1901,71 @@ mod tests {
         card::drain_into(&notes, &feed, &fill, Drained::Submission);
         assert_eq!(copy.take_dirty(), [(0x800, 0x900)]);
         assert_eq!(side[0x800..0x900], title[0x800..0x900]);
+    }
+
+    /// The worker's drain has taken every note and holds the feed's lock
+    /// part of the way through its copies when a submission drains: that
+    /// drain finds nothing waiting, yet must not return before the worker's
+    /// copies are done, so that what changed, taken right after it (as
+    /// `crate::host` `card_before` takes it, `crate::shadow::card_dirty`),
+    /// holds every run the worker copies. Else the card reads the old bytes
+    /// for that submission, and the new ones a submission late.
+    #[cfg(windows)]
+    #[test]
+    fn a_submission_waits_for_a_drain_in_progress() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        let notes = notes::Notes::new(8);
+        let (mut title, side, copy, feed, fill) = fed_test_copy(0x2000, &notes);
+        let start = title.as_ptr() as usize;
+        // The title writes two places apart and states each.
+        title[0x400..0x500].fill(0x11);
+        title[0x1400..0x1500].fill(0x22);
+        assert!(card::noted(&notes, start + 0x400, 0x100, Event::DrawPacket));
+        assert!(card::noted(&notes, start + 0x1400, 0x100, Event::DrawPacket));
+        // Set by the worker under the feed's lock once its last copy is done.
+        let copied = AtomicBool::new(false);
+        let (mid_said, mid) = mpsc::channel::<()>();
+        let (go_said, go) = mpsc::channel::<()>();
+        let (returned_said, returned) = mpsc::channel::<(bool, Vec<(usize, usize)>)>();
+        let (notes, feed, fill, copy, copied) = (&notes, &feed, &fill, &copy, &copied);
+        std::thread::scope(|scope| {
+            // The worker's drain as `card::drain_into` does it: the feed's
+            // lock, every note taken, then the copies. It stops after the
+            // first copy until it is told to go on.
+            scope.spawn(move || {
+                let mut held = feed.lock().unwrap();
+                let mut taken = Vec::new();
+                notes.take(&mut taken);
+                taken.sort_unstable_by_key(|note| note.start);
+                held.drain(&taken[..1], fill.load(Relaxed), &[], &Counts::new());
+                mid_said.send(()).unwrap();
+                let _ = go.recv();
+                held.drain(&taken[1..], fill.load(Relaxed), &[], &Counts::new());
+                copied.store(true, Relaxed);
+                drop(held);
+            });
+            mid.recv().unwrap();
+            assert!(!notes.waiting(), "the worker took every note");
+            // The submission's drain on a thread of its own, and what changed
+            // taken as soon as it returns.
+            scope.spawn(move || {
+                card::drain_into(notes, feed, fill, Drained::Submission);
+                let done = copied.load(Relaxed);
+                returned_said.send((done, copy.take_dirty())).unwrap();
+            });
+            // What it took, if it returns while the worker is mid-copy; the
+            // worker goes on either way. (The wait only bounds how long the
+            // worker stays mid-copy: a drain that waits for it cannot return
+            // before its copies are done, however long that is.)
+            let early = returned.recv_timeout(std::time::Duration::from_millis(250)).ok();
+            go_said.send(()).unwrap();
+            let (done, mut dirty) = early.unwrap_or_else(|| returned.recv().unwrap());
+            dirty.sort_unstable();
+            assert!(done, "the submission's drain returned while the worker's drain was still copying; it took {dirty:x?}");
+            assert_eq!(dirty, [(0x400, 0x500), (0x1400, 0x1500)], "what changed holds every run the worker copied");
+        });
+        assert_eq!(side, title, "every statement is in the copy");
     }
 
     /// A drain cuts each note as its statement would have been cut (the
