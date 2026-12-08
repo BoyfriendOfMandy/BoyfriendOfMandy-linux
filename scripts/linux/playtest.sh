@@ -368,8 +368,8 @@ archdred|VICTORY_ARCH=new VICTORY_D3D12_DRED=light|no|arch with the breadcrumbs 
 archspans|VICTORY_ARCH=new VICTORY_CARD_SPANS=1|no|arch with the own stamps of the card around each submission (not timed): its work inside our submissions and the longest one, the reference of the archspans rows of the same batch|-
 archspansold|VICTORY_ARCH=old VICTORY_CARD_SPANS=1|no|archold with the stamps of the card (not timed): the card work of the layer of today, against archspans|-
 archspansnocuts|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_LIST_CUTS=0|no|archspans without list cuts (not timed): whether the extra card work of the new layer goes with them|-
-archspansnomerge|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_INDIRECT_MERGE=0|no|archspans with executions joined by the rule of today (not timed): whether the extra card work goes with merge level 2|-
-archspansnoclamp|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_CLAMP_ONCE=0|no|archspans with each batch of clamps as today (not timed): whether the extra card work goes with clamp once 2|-
+archspansmerge2|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_INDIRECT_MERGE=2|no|archspans with executions joined at level 2, out of new since Session X5 (not timed): its card work|-
+archspansclamp2|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_CLAMP_ONCE=2|no|archspans with the clamp after the writing pass, level 2, out of new since Session X5 (not timed): its card work|-
 archspansnotextures|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_TEXTURES=0|no|archspans with textures and the pager the old way (not timed): whether the extra card work goes with them|-
 archspansnocopyback|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_COPYBACK=0|no|archspans with read-backs the old way (not timed): whether the extra card work goes with them|-
 archspansnoheapfeed|VICTORY_ARCH=new VICTORY_CARD_SPANS=1 VICTORY_HEAP_FEED=0|no|archspans without the fed graphics heap (not timed): whether the extra card work goes with it|-
@@ -413,11 +413,11 @@ archnoelide|VICTORY_ARCH=new VICTORY_BARRIER_ELIDE=0|no|arch without one part (V
 archnorootsizes|VICTORY_ARCH=new VICTORY_ROOT_SIZES=0|no|arch without one of the parts ported from the larp project, root view sizes from the engine setters (VICTORY_ROOT_SIZES=0): what that part gives inside the whole|arch
 archnofinals|VICTORY_ARCH=new VICTORY_FINALS=0|no|arch without one of the parts ported from the larp project, the final copy classes of the write-combined heap (VICTORY_FINALS=0): what that part gives inside the whole|arch
 archnobufobj|VICTORY_ARCH=new VICTORY_BUFOBJ=0|no|arch without one of the parts ported from the larp project, the buffer objects (VICTORY_BUFOBJ=0): what that part gives inside the whole|arch
-archnotakenrings|VICTORY_ARCH=new VICTORY_TAKEN_RINGS=0|no|arch without one of the parts ported from the larp project, the buffers only the card writes (VICTORY_TAKEN_RINGS=0): what that part gives inside the whole|arch
+archtakenrings|VICTORY_ARCH=new VICTORY_TAKEN_RINGS=1|no|arch with the buffers taken for the card at their creation (larp port), out of new since Session X5 (754 such ranges changed by the title with no event: the flashing): whether the flashing comes back|arch
 archnoheapfeed|VICTORY_ARCH=new VICTORY_HEAP_FEED=0|no|arch without one of the parts ported from the larp project, the fed graphics heap (VICTORY_HEAP_FEED=0): what that part gives inside the whole|arch
 archnopager|VICTORY_ARCH=new VICTORY_PAGER=0|no|arch without one of the parts ported from the larp project, the pager and pieces (and so the textures part, which needs it) (VICTORY_PAGER=0): what that part gives inside the whole|arch
-archnomerge2|VICTORY_ARCH=new VICTORY_INDIRECT_MERGE=0|no|arch with VICTORY_INDIRECT_MERGE at the value of today (0): what that part gives inside the whole|arch
-archnoclamp2|VICTORY_ARCH=new VICTORY_CLAMP_ONCE=0|no|arch with VICTORY_CLAMP_ONCE at the value of today (0): what that part gives inside the whole|arch
+archmerge2|VICTORY_ARCH=new VICTORY_INDIRECT_MERGE=2|no|arch with executions joined at level 2, out of new since Session X5 (it joined 10 of about 5500 a frame): what it gives inside the whole|arch
+archclamp2|VICTORY_ARCH=new VICTORY_CLAMP_ONCE=2|no|arch with the clamp after the writing pass, level 2, out of new since Session X5 as the first suspect of the card faults (Xid 13): run 3 minutes walking; a fault here and none in arch names it|arch
 archpairedall|VICTORY_ARCH=new VICTORY_PAIRED_FOR=all|no|arch with the paired form for every program that reaches the wave-wide or exchange forms (taken out of new after Session X3, where the card took 53 ms a frame: under new the two programs of before): what it gives inside the whole (needs a preload; card busy, the picture)|arch
 archasync|VICTORY_ARCH=new VICTORY_ASYNC_QUEUE=on|no|arch with the host compute queue (D5), left out of new after Session X4: what that part gives or costs inside the whole|arch
 archnocutsmerge|VICTORY_ARCH=new VICTORY_LIST_CUTS=0 VICTORY_INDIRECT_MERGE=0|no|arch without list cuts and with executions joined by the rule of today: if the two share the extra card time of the new layer, neither row alone shows it|arch
@@ -429,8 +429,8 @@ abarchlistcuts|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_LIST_CUTS|no|inside one ar
 abarchplanskip|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_PLAN_SKIP|no|inside one arch run, VICTORY_PLAN_SKIP on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
 abarchrelayshort|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_RELAY_SHORT|no|inside one arch run, VICTORY_RELAY_SHORT on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
 abarchelide|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_BARRIER_ELIDE|no|inside one arch run, VICTORY_BARRIER_ELIDE on and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
-abarchmerge2|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_INDIRECT_MERGE|no|inside one arch run, VICTORY_INDIRECT_MERGE between 2 and the level of today every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
-abarchclamp2|VICTORY_ARCH=new VICTORY_AB=10,VICTORY_CLAMP_ONCE|no|inside one arch run, VICTORY_CLAMP_ONCE between 2 and the level of today every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report
+abarchmerge2|VICTORY_ARCH=new VICTORY_INDIRECT_MERGE=2 VICTORY_AB=10,VICTORY_INDIRECT_MERGE|no|inside one arch run, VICTORY_INDIRECT_MERGE between 2 and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report|arch
+abarchclamp2|VICTORY_ARCH=new VICTORY_CLAMP_ONCE=2 VICTORY_AB=10,VICTORY_CLAMP_ONCE|no|inside one arch run, VICTORY_CLAMP_ONCE between 2 and off every 10 s: stay 5 minutes in the world on the street; the A/B turns lines of the report|arch
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
